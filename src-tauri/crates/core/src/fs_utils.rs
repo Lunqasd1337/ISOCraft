@@ -522,6 +522,79 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Validates that `path` (if it exists) is a regular file and not a symlink/reparse point or
+/// directory, and clears `ReadOnly`, `Hidden`, and `System` attributes so it can be overwritten.
+#[allow(clippy::permissions_set_readonly_false)]
+pub fn prepare_file_for_overwrite(path: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Failed inspecting '{}': {e}", path.display())),
+    };
+
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "Refusing to overwrite symlink or reparse point at '{}'.",
+            path.display()
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Target path collides with existing directory: '{}'",
+            path.display()
+        ));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+            FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
+        };
+        use windows::core::PCWSTR;
+
+        const BLOCKING_MASK: u32 =
+            FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+        let attrs = meta.file_attributes();
+        if (attrs & BLOCKING_MASK) != 0 {
+            let cleared = attrs & !BLOCKING_MASK;
+            let new_attrs = if cleared == 0 {
+                FILE_ATTRIBUTE_NORMAL.0
+            } else {
+                cleared
+            };
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(new_attrs))
+            }
+            .map_err(|e| {
+                format!(
+                    "Failed clearing file attributes on '{}': {e}",
+                    path.display()
+                )
+            })?;
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms)
+                .map_err(|e| format!("Failed clearing readonly on '{}': {e}", path.display()))?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Strictly checks whether `path` resides inside (or equals) `dir` on the real filesystem,
 /// resolving symlinks/NTFS junctions and blocking broken reparse points or non-existent tails
 /// underneath symlinks/junctions. Use for allow-checks (security containment).
@@ -919,6 +992,50 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmps.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_file_for_overwrite_checks_type_and_clears_blocking_attrs() {
+        let dir = make_temp_dir("prepare_overwrite");
+        let missing = dir.join("missing.cmd");
+        prepare_file_for_overwrite(&missing).unwrap();
+
+        let sub_dir = dir.join("existing_dir");
+        fs::create_dir(&sub_dir).unwrap();
+        assert!(prepare_file_for_overwrite(&sub_dir).is_err());
+
+        let target = dir.join("SetupComplete.cmd");
+        fs::write(&target, b"old").unwrap();
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::fs::MetadataExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+                FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
+            };
+            use windows::core::PCWSTR;
+
+            let wide: Vec<u16> = target
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mask =
+                FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+            unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(mask)) }
+                .unwrap();
+
+            assert!(fs::write(&target, b"fail").is_err());
+            prepare_file_for_overwrite(&target).unwrap();
+            let attrs = fs::symlink_metadata(&target).unwrap().file_attributes();
+            assert_eq!(attrs & mask, 0);
+            fs::write(&target, b"new").unwrap();
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
