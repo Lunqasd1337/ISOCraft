@@ -32,6 +32,7 @@ use isocraft_core::preset::{
 };
 use isocraft_core::process::OperationKind;
 use isocraft_core::reg_parser::{RegFilePreview, preview_reg_file as core_preview_reg_file};
+use isocraft_core::registry::unload_hive_by_name;
 use isocraft_core::settings::{
     AppSettings, default_workspace_dir, save_settings_to_disk, validate_workspace_dir,
 };
@@ -41,10 +42,10 @@ use isocraft_core::updates::{
     inspect_update_path as core_inspect_update_path,
     search_microsoft_catalog as core_search_microsoft_catalog,
 };
-use isocraft_core::wim::{read_workspace_state_status, recover_workspace_async};
 use isocraft_core::winget_catalog::{
     DEFAULT_SEARCH_LIMIT, WingetSearchResponse, search_winget_catalog as core_search_winget_catalog,
 };
+use isocraft_core::workspace_state::{read_workspace_state_status, recover_workspace_async};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1105,7 +1106,7 @@ pub(crate) async fn recover_workspace(
         "Starting workspace recovery (DISM cleanup & state reset)...",
     );
 
-    recover_workspace_async(&dism_path, &workspace_dir, |msg| {
+    recover_workspace_async(&dism_path, &workspace_dir, unload_hive_by_name, |msg| {
         log_and_emit(&state, &app, "info", msg);
     })
     .await?;

@@ -10,7 +10,8 @@ use crate::image::{
 use crate::process::ProcessGuard;
 use crate::registry::read_offline_services_from_mount;
 use crate::services::{WindowsServiceInfo, build_services_from_raw, reclassify_services};
-use crate::wim::{export_single_edition, mount_wim, read_workspace_state_status, unmount_wim};
+use crate::wim::{export_single_edition, mount_wim, unmount_wim};
+use crate::workspace_state::read_workspace_state_status;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
