@@ -42,28 +42,28 @@
 - [x] В `recover_workspace_async` при повреждённом `workspace_state.json` (`is_corrupted == true`) объединять список с активными DISM-маунтами из `query_dism_mounted_dirs`, строго лежащими внутри `workspace_dir`; сохранять отсутствующие директории маунтов в `remaining_mounts`, если `DISM /Cleanup-Wim` завершился ошибкой.
 
 ### 1.4. Образы, DISM, WIM, ISO, окружение и логирование
-- [ ] **Разрыв цикла `image.rs ↔ wim.rs`:** перенести `run_wimlib_command` в [`wim.rs`](src-tauri/crates/core/src/wim.rs).
-- [ ] **[`dism.rs`](src-tauri/crates/core/src/dism.rs):**
+- [x] **Разрыв цикла `image.rs ↔ wim.rs`:** перенести `run_wimlib_command` в [`wim.rs`](src-tauri/crates/core/src/wim.rs).
+- [x] **[`dism.rs`](src-tauri/crates/core/src/dism.rs):**
   - перевести очистку `ro_temp.wim` на RAII-гард (устраняет утечку при отмене/ошибке на [`#L465-L523`](src-tauri/crates/core/src/dism.rs#L465-L523) и [`#L654`](src-tauri/crates/core/src/dism.rs#L654));
   - включить `preferred_lang` в ключ дискового кеша каталога (`v4` на [`#L79`](src-tauri/crates/core/src/dism.rs#L79));
   - не сохранять в кеш пустой список служб при ошибке чтения куста ([`#L608-L636`](src-tauri/crates/core/src/dism.rs#L608-L636));
   - добавить `-ErrorAction Stop` и маркеры обрамления JSON в PowerShell-скрипты;
   - добавить проверку `is_symlink_or_reparse` для `source_path` ([`#L394`](src-tauri/crates/core/src/dism.rs#L394)) и предварительную очистку старого/грязного `ro_mount_dir`;
   - переиспользовать `map_raw_*` в `parse_ps_*_json` ([`#L191-L281`](src-tauri/crates/core/src/dism.rs#L191-L281)), логировать `"Catalog cached"` только при успешной записи и декомпозировать `load_image_catalog` ([`#L379-L659`](src-tauri/crates/core/src/dism.rs#L379-L659), 281 строка).
-- [ ] **[`image.rs`](src-tauri/crates/core/src/image.rs):**
+- [x] **[`image.rs`](src-tauri/crates/core/src/image.rs):**
   - добавить retry-ожидание появления `DriveLetter` в `mount_iso_drive_letter` ([`#L566-L598`](src-tauri/crates/core/src/image.rs#L566-L598)) и никогда не вызывать `dismount_iso` при ошибке на ISO, который уже был смонтирован пользователем до операции;
   - выделить общий хелпер + RAII-размонтирование ISO для `extract_iso_to_workspace` (утечка маунта при панике/ошибке на [`#L827`](src-tauri/crates/core/src/image.rs#L827)) и `extract_iso_and_export_edition`;
   - отклонять `INDEX=0` и поддержать `Event::CData` в `parse_wim_xml`; улучшить эвристику определения UTF-16LE для не-ASCII текста в `decode_text_bytes`.
-- [ ] **[`wim.rs`](src-tauri/crates/core/src/wim.rs):**
+- [x] **[`wim.rs`](src-tauri/crates/core/src/wim.rs):**
   - проверять ошибки `remove_file` и сравнивать `src_wim != target_file` регистронезависимо в `package_install_image_impl` ([`#L643-L654`](src-tauri/crates/core/src/wim.rs#L643-L654), защита от случайного добавления Index 2 в `wimlib`);
   - выровнять постусловие `skip_recompress_wim`; ужесточить `parse_dism_progress`.
-- [ ] **[`iso.rs`](src-tauri/crates/core/src/iso.rs):**
+- [x] **[`iso.rs`](src-tauri/crates/core/src/iso.rs):**
   - проверять доступность и доверие `oscdimg` / `xorriso` ДО удаления существующего `output_iso` ([`#L379-L386`](src-tauri/crates/core/src/iso.rs#L379-L386) vs [`#L409-L483`](src-tauri/crates/core/src/iso.rs#L409-L483));
   - логировать причину fallback с недоверенного `oscdimg`; приводить `opts.iso_root` к абсолютному пути;
   - исправить `to_cygwin_path` для длинных verbatim-путей;
   - доработать `validate_autounattend_str` (префиксы пространств имён, текст в хвосте XML, дедупликация веток `Event::Start` и `Event::Empty`);
   - перевести запись `autounattend.xml` и `ei.cfg` на `write_file_atomic`.
-- [ ] **[`env.rs`](src-tauri/crates/core/src/env.rs), [`settings.rs`](src-tauri/crates/core/src/settings.rs), [`logger.rs`](src-tauri/crates/core/src/logger.rs):**
+- [x] **[`env.rs`](src-tauri/crates/core/src/env.rs), [`settings.rs`](src-tauri/crates/core/src/settings.rs), [`logger.rs`](src-tauri/crates/core/src/logger.rs):**
   - разделить [`env.rs`](src-tauri/crates/core/src/env.rs) (990 строк) на `env.rs`, `authenticode.rs` и `storage.rs`;
   - искать `oscdimg.exe` через переменные окружения `ProgramFiles` / `ProgramFiles(x86)` вместо хардкода `C:\`;
   - усилить проверку `verify_microsoft_authenticode` (отказ от `#[cfg(all(windows, not(test)))]`, проверка корня Microsoft / EKU) и покрыть тестами;

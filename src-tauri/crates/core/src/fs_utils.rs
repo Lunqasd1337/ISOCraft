@@ -233,6 +233,49 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     }
 }
 
+pub(crate) fn strip_windows_verbatim_prefix_unbounded(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    match strip_verbatim_str(raw, None) {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path.to_path_buf(),
+    }
+}
+
+/// Returns the Windows system root directory (e.g. `C:\Windows`).
+#[cfg(windows)]
+pub fn system_windows_dir() -> PathBuf {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len > 0 && len < buf.len() {
+        return PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+    }
+    if len >= buf.len() {
+        let mut larger = vec![0u16; len + 1];
+        let len2 = unsafe { GetSystemWindowsDirectoryW(Some(&mut larger)) } as usize;
+        if len2 > 0 && len2 < larger.len() {
+            return PathBuf::from(String::from_utf16_lossy(&larger[..len2]));
+        }
+    }
+
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+/// Returns the Windows system root directory (fallback for non-Windows targets).
+#[cfg(not(windows))]
+pub fn system_windows_dir() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
 fn strip_verbatim_for_compare(raw: &str) -> String {
     strip_verbatim_str(raw, None).unwrap_or_else(|| raw.to_string())
 }

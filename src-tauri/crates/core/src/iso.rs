@@ -1,12 +1,16 @@
-use crate::env::{is_trusted_oscdimg_path, strip_windows_verbatim_prefix};
-use crate::fs_utils::{is_unc_or_device_path, read_file_bounded};
+use crate::authenticode::is_trusted_oscdimg_path;
+use crate::fs_utils::{
+    is_symlink_or_reparse, is_unc_or_device_path, read_file_bounded,
+    strip_windows_verbatim_prefix_unbounded, write_file_atomic,
+};
 use crate::image::decode_text_bytes;
 use crate::process::{ProcessGuard, run_tracked_command};
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use quick_xml::events::attributes::Attributes;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_AUTOUNATTEND_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -65,6 +69,90 @@ pub fn validate_autounattend_with_bytes(path: &Path) -> (AutounattendValidation,
     (validation, out_bytes)
 }
 
+fn xml_error(
+    root_element: Option<String>,
+    passes: Vec<String>,
+    message: impl Into<String>,
+) -> AutounattendValidation {
+    AutounattendValidation {
+        valid: false,
+        root_element,
+        passes,
+        error: Some(message.into()),
+    }
+}
+
+fn split_qualified_xml_name(qname: &str) -> Result<(String, String), String> {
+    if let Some((prefix, local)) = qname.split_once(':') {
+        if prefix.is_empty() || local.is_empty() || local.contains(':') {
+            return Err(format!(
+                "Invalid XML syntax: malformed qualified tag <{qname}>."
+            ));
+        }
+        Ok((qname.to_string(), local.to_string()))
+    } else {
+        Ok((qname.to_string(), qname.to_string()))
+    }
+}
+
+fn process_open_tag(
+    qname: &str,
+    attrs: Attributes<'_>,
+    is_empty: bool,
+    root_element: &mut Option<String>,
+    completed_root: &mut bool,
+    passes: &mut Vec<String>,
+    open_tags: &mut Vec<String>,
+) -> Result<(), AutounattendValidation> {
+    let (qname, local) = split_qualified_xml_name(qname)
+        .map_err(|msg| xml_error(root_element.clone(), passes.clone(), msg))?;
+
+    if *completed_root {
+        return Err(xml_error(
+            root_element.clone(),
+            passes.clone(),
+            format!("Unexpected second root XML element <{qname}>."),
+        ));
+    }
+
+    if root_element.is_none() {
+        *root_element = Some(local.clone());
+        if !local.eq_ignore_ascii_case("unattend") {
+            return Err(xml_error(
+                root_element.clone(),
+                passes.clone(),
+                format!("Expected root XML element <unattend>, found <{local}>."),
+            ));
+        }
+    }
+
+    for attr_res in attrs {
+        let attr = attr_res.map_err(|err| {
+            xml_error(
+                root_element.clone(),
+                passes.clone(),
+                format!("Invalid XML attribute: {err}"),
+            )
+        })?;
+        if local.eq_ignore_ascii_case("settings") && attr.key.as_ref().eq_ignore_ascii_case("pass")
+        {
+            let pass_val = attr.value.trim().to_string();
+            if !pass_val.is_empty() && !passes.contains(&pass_val) {
+                passes.push(pass_val);
+            }
+        }
+    }
+
+    if is_empty {
+        if open_tags.is_empty() {
+            *completed_root = true;
+        }
+    } else {
+        open_tags.push(qname);
+    }
+    Ok(())
+}
+
 pub fn validate_autounattend_str(content: &str) -> AutounattendValidation {
     let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
@@ -77,166 +165,94 @@ pub fn validate_autounattend_str(content: &str) -> AutounattendValidation {
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = e.name().as_ref().to_string();
-                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
-
-                if completed_root {
-                    return AutounattendValidation {
-                        valid: false,
-                        root_element,
-                        passes,
-                        error: Some(format!("Unexpected second root XML element <{local}>.")),
-                    };
+                if let Err(err_val) = process_open_tag(
+                    e.name().as_ref(),
+                    e.attributes(),
+                    false,
+                    &mut root_element,
+                    &mut completed_root,
+                    &mut passes,
+                    &mut open_tags,
+                ) {
+                    return err_val;
                 }
-
-                if root_element.is_none() {
-                    root_element = Some(local.clone());
-                    if !local.eq_ignore_ascii_case("unattend") {
-                        return AutounattendValidation {
-                            valid: false,
-                            root_element,
-                            passes,
-                            error: Some(format!(
-                                "Expected root XML element <unattend>, found <{local}>."
-                            )),
-                        };
-                    }
-                }
-
-                for attr_res in e.attributes() {
-                    let attr = match attr_res {
-                        Ok(a) => a,
-                        Err(err) => {
-                            return AutounattendValidation {
-                                valid: false,
-                                root_element,
-                                passes,
-                                error: Some(format!("Invalid XML attribute: {err}")),
-                            };
-                        }
-                    };
-                    if local.eq_ignore_ascii_case("settings")
-                        && attr.key.as_ref().eq_ignore_ascii_case("pass")
-                    {
-                        let pass_val = attr.value.trim().to_string();
-                        if !pass_val.is_empty() && !passes.contains(&pass_val) {
-                            passes.push(pass_val);
-                        }
-                    }
-                }
-                open_tags.push(local);
             }
             Ok(Event::Empty(e)) => {
-                let name = e.name().as_ref().to_string();
-                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
-
-                if completed_root {
-                    return AutounattendValidation {
-                        valid: false,
+                if let Err(err_val) = process_open_tag(
+                    e.name().as_ref(),
+                    e.attributes(),
+                    true,
+                    &mut root_element,
+                    &mut completed_root,
+                    &mut passes,
+                    &mut open_tags,
+                ) {
+                    return err_val;
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if open_tags.is_empty() && !t.as_ref().trim().is_empty() {
+                    return xml_error(
                         root_element,
                         passes,
-                        error: Some(format!("Unexpected second root XML element <{local}>.")),
-                    };
+                        "Invalid XML syntax: unexpected character data outside root element.",
+                    );
                 }
-
-                if root_element.is_none() {
-                    root_element = Some(local.clone());
-                    if !local.eq_ignore_ascii_case("unattend") {
-                        return AutounattendValidation {
-                            valid: false,
-                            root_element,
-                            passes,
-                            error: Some(format!(
-                                "Expected root XML element <unattend>, found <{local}>."
-                            )),
-                        };
-                    }
-                }
-
-                for attr_res in e.attributes() {
-                    let attr = match attr_res {
-                        Ok(a) => a,
-                        Err(err) => {
-                            return AutounattendValidation {
-                                valid: false,
-                                root_element,
-                                passes,
-                                error: Some(format!("Invalid XML attribute: {err}")),
-                            };
-                        }
-                    };
-                    if local.eq_ignore_ascii_case("settings")
-                        && attr.key.as_ref().eq_ignore_ascii_case("pass")
-                    {
-                        let pass_val = attr.value.trim().to_string();
-                        if !pass_val.is_empty() && !passes.contains(&pass_val) {
-                            passes.push(pass_val);
-                        }
-                    }
-                }
-
+            }
+            Ok(Event::CData(_)) | Ok(Event::GeneralRef(_)) => {
                 if open_tags.is_empty() {
-                    completed_root = true;
+                    return xml_error(
+                        root_element,
+                        passes,
+                        "Invalid XML syntax: unexpected character data outside root element.",
+                    );
                 }
             }
             Ok(Event::End(e)) => {
-                let name = e.name().as_ref().to_string();
-                let local = name.rsplit(':').next().unwrap_or(&name).to_string();
+                let (qname, _) = match split_qualified_xml_name(e.name().as_ref()) {
+                    Ok(v) => v,
+                    Err(msg) => return xml_error(root_element, passes, msg),
+                };
                 match open_tags.pop() {
-                    Some(expected) if expected == local => {
+                    Some(expected) if expected == qname => {
                         if open_tags.is_empty() {
                             completed_root = true;
                         }
                     }
                     Some(expected) => {
-                        return AutounattendValidation {
-                            valid: false,
+                        return xml_error(
                             root_element,
                             passes,
-                            error: Some(format!(
-                                "Mismatched closing tag </{local}>, expected </{expected}>."
-                            )),
-                        };
+                            format!("Mismatched closing tag </{qname}>, expected </{expected}>."),
+                        );
                     }
                     None => {
-                        return AutounattendValidation {
-                            valid: false,
+                        return xml_error(
                             root_element,
                             passes,
-                            error: Some(format!("Unexpected closing tag </{local}>.")),
-                        };
+                            format!("Unexpected closing tag </{qname}>."),
+                        );
                     }
                 }
             }
             Ok(Event::Eof) => break,
             Err(e) => {
-                return AutounattendValidation {
-                    valid: false,
-                    root_element,
-                    passes,
-                    error: Some(format!("Invalid XML syntax: {e}")),
-                };
+                return xml_error(root_element, passes, format!("Invalid XML syntax: {e}"));
             }
             _ => {}
         }
     }
 
     if !open_tags.is_empty() {
-        return AutounattendValidation {
-            valid: false,
+        return xml_error(
             root_element,
             passes,
-            error: Some(format!("Unclosed XML element(s): {}", open_tags.join(", "))),
-        };
+            format!("Unclosed XML element(s): {}", open_tags.join(", ")),
+        );
     }
 
     if root_element.is_none() {
-        return AutounattendValidation {
-            valid: false,
-            root_element: None,
-            passes,
-            error: Some("XML file contains no root element.".to_string()),
-        };
+        return xml_error(None, passes, "XML file contains no root element.");
     }
 
     AutounattendValidation {
@@ -252,11 +268,12 @@ pub fn write_generic_ei_cfg(iso_root: &Path) -> Result<(), String> {
     fs::create_dir_all(&sources).map_err(|e| format!("Failed creating sources directory: {e}"))?;
     let ei_path = sources.join("ei.cfg");
     let content = "[Channel]\r\nRetail\r\n[VL]\r\n0\r\n";
-    fs::write(&ei_path, content).map_err(|e| format!("Failed writing '{}': {e}", ei_path.display()))
+    write_file_atomic(&ei_path, content.as_bytes())
+        .map_err(|e| format!("Failed writing '{}': {e}", ei_path.display()))
 }
 
 pub fn to_cygwin_path(win_path: &Path) -> String {
-    let cleaned = strip_windows_verbatim_prefix(win_path);
+    let cleaned = strip_windows_verbatim_prefix_unbounded(win_path);
     let raw = cleaned.to_string_lossy().replace('\\', "/");
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
@@ -285,6 +302,21 @@ pub struct IsoBuildOptions<'a> {
     pub xorriso_path: Option<&'a Path>,
 }
 
+enum SelectedIsoBuilder<'a> {
+    Oscdimg(&'a Path),
+    Xorriso(&'a Path),
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub async fn build_bootable_iso<F>(
     opts: IsoBuildOptions<'_>,
     guard: Option<&ProcessGuard>,
@@ -293,6 +325,8 @@ pub async fn build_bootable_iso<F>(
 where
     F: FnMut(&str) + Send,
 {
+    let iso_root_abs = absolutize_path(opts.iso_root);
+
     if let Some(xml_bytes) = opts.autounattend_xml_override {
         let validation = validate_autounattend_bytes(xml_bytes);
         if !validation.valid {
@@ -303,9 +337,12 @@ where
                     .unwrap_or_else(|| "unknown XML error".to_string())
             ));
         }
-        let dest = opts.iso_root.join("autounattend.xml");
-        tokio::fs::write(&dest, xml_bytes)
+        let dest = iso_root_abs.join("autounattend.xml");
+        let dest_clone = dest.clone();
+        let bytes_owned = xml_bytes.to_vec();
+        tokio::task::spawn_blocking(move || write_file_atomic(&dest_clone, &bytes_owned))
             .await
+            .map_err(|e| format!("Failed writing autounattend.xml task: {e}"))?
             .map_err(|e| format!("Failed writing autounattend.xml into ISO root: {e}"))?;
         on_log(&format!("Written autounattend.xml to '{}'", dest.display()));
     } else if let Some(autounattend) = opts.autounattend_path {
@@ -320,20 +357,22 @@ where
         }
         let bytes =
             bytes_opt.ok_or_else(|| "Failed reading validated autounattend.xml.".to_string())?;
-        let dest = opts.iso_root.join("autounattend.xml");
-        tokio::fs::write(&dest, &bytes)
+        let dest = iso_root_abs.join("autounattend.xml");
+        let dest_clone = dest.clone();
+        tokio::task::spawn_blocking(move || write_file_atomic(&dest_clone, &bytes))
             .await
+            .map_err(|e| format!("Failed copying autounattend.xml task: {e}"))?
             .map_err(|e| format!("Failed copying autounattend.xml into ISO root: {e}"))?;
         on_log(&format!("Copied autounattend.xml to '{}'", dest.display()));
     }
 
     if opts.add_generic_ei_cfg {
-        write_generic_ei_cfg(opts.iso_root)?;
+        write_generic_ei_cfg(&iso_root_abs)?;
         on_log("Generated sources\\ei.cfg (Retail).");
     }
 
     let bios_boot_rel = "boot/etfsboot.com";
-    let bios_boot_abs = opts.iso_root.join("boot").join("etfsboot.com");
+    let bios_boot_abs = iso_root_abs.join("boot").join("etfsboot.com");
     if !bios_boot_abs.is_file() {
         return Err(format!(
             "BIOS boot image missing in ISO root: {}",
@@ -341,14 +380,12 @@ where
         ));
     }
 
-    let efi_noprompt_abs = opts
-        .iso_root
+    let efi_noprompt_abs = iso_root_abs
         .join("efi")
         .join("microsoft")
         .join("boot")
         .join("efisys_noprompt.bin");
-    let efi_prompt_abs = opts
-        .iso_root
+    let efi_prompt_abs = iso_root_abs
         .join("efi")
         .join("microsoft")
         .join("boot")
@@ -364,8 +401,43 @@ where
         );
     };
 
-    if let Some(parent) = opts
-        .output_iso
+    // Select and trust-verify the ISO builder BEFORE removing any existing output_iso
+    let builder = if let Some(oscdimg) = opts.oscdimg_path {
+        if is_trusted_oscdimg_path(oscdimg) {
+            SelectedIsoBuilder::Oscdimg(oscdimg)
+        } else {
+            on_log(&format!(
+                "Warning: skipping untrusted or missing oscdimg.exe ('{}'); falling back to xorriso.",
+                oscdimg.display()
+            ));
+            if let Some(xorriso) = opts.xorriso_path.filter(|p| p.is_file()) {
+                SelectedIsoBuilder::Xorriso(xorriso)
+            } else {
+                return Err(
+                    "Neither oscdimg.exe nor xorriso.exe is available to build the ISO."
+                        .to_string(),
+                );
+            }
+        }
+    } else if let Some(xorriso) = opts.xorriso_path.filter(|p| p.is_file()) {
+        SelectedIsoBuilder::Xorriso(xorriso)
+    } else {
+        return Err(
+            "Neither oscdimg.exe nor xorriso.exe is available to build the ISO.".to_string(),
+        );
+    };
+
+    let output_iso_abs = absolutize_path(opts.output_iso);
+    if let Ok(out_meta) = fs::symlink_metadata(&output_iso_abs)
+        && is_symlink_or_reparse(&out_meta)
+    {
+        return Err(format!(
+            "Refusing to overwrite symlink or reparse point at '{}'.",
+            output_iso_abs.display()
+        ));
+    }
+
+    if let Some(parent) = output_iso_abs
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
     {
@@ -376,22 +448,14 @@ where
             )
         })?;
     }
-    if opts.output_iso.exists() {
-        tokio::fs::remove_file(opts.output_iso).await.map_err(|e| {
+    if output_iso_abs.exists() {
+        tokio::fs::remove_file(&output_iso_abs).await.map_err(|e| {
             format!(
                 "Failed removing existing ISO '{}': {e}",
-                opts.output_iso.display()
+                output_iso_abs.display()
             )
         })?;
     }
-
-    let output_iso_abs = if opts.output_iso.is_relative() {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(opts.output_iso))
-            .unwrap_or_else(|_| opts.output_iso.to_path_buf())
-    } else {
-        opts.output_iso.to_path_buf()
-    };
 
     let clean_label: String = opts
         .volume_label
@@ -406,81 +470,80 @@ where
         clean_label
     };
 
-    if let Some(oscdimg) = opts.oscdimg_path.filter(|p| is_trusted_oscdimg_path(p)) {
-        on_log(&format!(
-            "Building ISO using oscdimg.exe: {}",
-            oscdimg.display()
-        ));
-        let bios_boot_rel_win = Path::new(r"boot\etfsboot.com");
-        let uefi_boot_rel_win = if uefi_boot_rel.ends_with("efisys_noprompt.bin") {
-            Path::new(r"efi\microsoft\boot\efisys_noprompt.bin")
-        } else {
-            Path::new(r"efi\microsoft\boot\efisys.bin")
-        };
-        let args = build_oscdimg_args(
-            opts.iso_root,
-            &output_iso_abs,
-            bios_boot_rel_win,
-            uefi_boot_rel_win,
-            &label,
-        );
+    match builder {
+        SelectedIsoBuilder::Oscdimg(oscdimg) => {
+            on_log(&format!(
+                "Building ISO using oscdimg.exe: {}",
+                oscdimg.display()
+            ));
+            let bios_boot_rel_win = Path::new(r"boot\etfsboot.com");
+            let uefi_boot_rel_win = if uefi_boot_rel.ends_with("efisys_noprompt.bin") {
+                Path::new(r"efi\microsoft\boot\efisys_noprompt.bin")
+            } else {
+                Path::new(r"efi\microsoft\boot\efisys.bin")
+            };
+            let args = build_oscdimg_args(
+                &iso_root_abs,
+                &output_iso_abs,
+                bios_boot_rel_win,
+                uefi_boot_rel_win,
+                &label,
+            );
 
-        let out = run_tracked_command(
-            &oscdimg.to_string_lossy(),
-            &args,
-            Some(opts.iso_root),
-            guard,
-            |line| {
+            let out = run_tracked_command(
+                &oscdimg.to_string_lossy(),
+                &args,
+                Some(&iso_root_abs),
+                guard,
+                |line| {
+                    if !line.trim().is_empty() {
+                        on_log(line);
+                    }
+                },
+            )
+            .await?;
+
+            if out.exit_code != 0 {
+                return Err(format!(
+                    "oscdimg.exe failed (code {}): {} {}",
+                    out.exit_code,
+                    out.stdout.trim(),
+                    out.stderr.trim()
+                ));
+            }
+            Ok("oscdimg".to_string())
+        }
+        SelectedIsoBuilder::Xorriso(xorriso) => {
+            on_log(&format!(
+                "Building ISO using xorriso fallback: {}",
+                xorriso.display()
+            ));
+            let args = build_xorriso_args(
+                &iso_root_abs,
+                &output_iso_abs,
+                bios_boot_rel,
+                uefi_boot_rel,
+                &label,
+            );
+
+            let out = run_tracked_command(&xorriso.to_string_lossy(), &args, None, guard, |line| {
                 if !line.trim().is_empty() {
                     on_log(line);
                 }
-            },
-        )
-        .await?;
+            })
+            .await?;
 
-        if out.exit_code != 0 {
-            return Err(format!(
-                "oscdimg.exe failed (code {}): {} {}",
-                out.exit_code,
-                out.stdout.trim(),
-                out.stderr.trim()
-            ));
-        }
-        return Ok("oscdimg".to_string());
-    }
-
-    if let Some(xorriso) = opts.xorriso_path.filter(|p| p.is_file()) {
-        on_log(&format!(
-            "Building ISO using xorriso fallback: {}",
-            xorriso.display()
-        ));
-        let args = build_xorriso_args(
-            opts.iso_root,
-            &output_iso_abs,
-            bios_boot_rel,
-            uefi_boot_rel,
-            &label,
-        );
-
-        let out = run_tracked_command(&xorriso.to_string_lossy(), &args, None, guard, |line| {
-            if !line.trim().is_empty() {
-                on_log(line);
+            if out.exit_code != 0 {
+                return Err(format!(
+                    "xorriso failed (code {}): {} {}",
+                    out.exit_code,
+                    out.stdout.trim(),
+                    out.stderr.trim()
+                ));
             }
-        })
-        .await?;
-
-        if out.exit_code != 0 {
-            return Err(format!(
-                "xorriso failed (code {}): {} {}",
-                out.exit_code,
-                out.stdout.trim(),
-                out.stderr.trim()
-            ));
+            Ok("xorriso".to_string())
         }
-        return Ok("xorriso".to_string());
     }
-
-    Err("Neither oscdimg.exe nor xorriso.exe is available to build the ISO.".to_string())
 }
 
 pub fn build_oscdimg_args(
@@ -556,6 +619,13 @@ mod tests {
             "/cygdrive/c/Projects/ISOCraft App/Образ 24H2/out.iso"
         );
         assert_eq!(to_cygwin_path(Path::new(r"D:\")), "/cygdrive/d");
+
+        let long_tail = "a".repeat(270);
+        let long_verbatim = format!(r"\\?\E:\{long_tail}\out.iso");
+        assert_eq!(
+            to_cygwin_path(Path::new(&long_verbatim)),
+            format!("/cygdrive/e/{long_tail}/out.iso")
+        );
     }
 
     #[test]
@@ -592,6 +662,23 @@ mod tests {
         fs::write(&multi_root, "<unattend></unattend><extra/>").unwrap();
         let res_multi = validate_autounattend(&multi_root);
         assert!(!res_multi.valid);
+
+        // Namespace prefix mismatch must be rejected
+        let ns_mismatch = validate_autounattend_str(
+            r#"<a:unattend xmlns:a="urn:schemas-microsoft-com:unattend"></b:unattend>"#,
+        );
+        assert!(!ns_mismatch.valid);
+        assert!(ns_mismatch.error.is_some());
+
+        // Trailing and leading character data / CDATA outside root must be rejected
+        let trailing_text = validate_autounattend_str("<unattend></unattend>junk");
+        assert!(!trailing_text.valid);
+        let leading_text = validate_autounattend_str("junk<unattend></unattend>");
+        assert!(!leading_text.valid);
+        let trailing_after_empty = validate_autounattend_str("<unattend/>trailing");
+        assert!(!trailing_after_empty.valid);
+        let trailing_cdata = validate_autounattend_str("<unattend/><![CDATA[junk]]>");
+        assert!(!trailing_cdata.valid);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -658,5 +745,55 @@ mod tests {
             args[args.len() - 1],
             "/cygdrive/c/Мои проекты/ISOCraft App/iso_root"
         );
+    }
+
+    #[tokio::test]
+    async fn build_bootable_iso_preserves_existing_iso_when_no_builder_is_available() {
+        let dir = std::env::temp_dir().join(format!("w11_iso_pres_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let iso_root = dir.join("iso_root");
+        fs::create_dir_all(iso_root.join("boot")).unwrap();
+        fs::create_dir_all(iso_root.join("efi").join("microsoft").join("boot")).unwrap();
+        fs::write(iso_root.join("boot").join("etfsboot.com"), b"bios").unwrap();
+        fs::write(
+            iso_root
+                .join("efi")
+                .join("microsoft")
+                .join("boot")
+                .join("efisys_noprompt.bin"),
+            b"uefi",
+        )
+        .unwrap();
+
+        let existing_out = dir.join("existing.iso");
+        fs::write(&existing_out, b"KEEP_THIS_ISO").unwrap();
+
+        let untrusted_oscdimg = dir.join("oscdimg.exe");
+        fs::write(&untrusted_oscdimg, b"fake").unwrap();
+
+        let mut logs = Vec::new();
+        let err = build_bootable_iso(
+            IsoBuildOptions {
+                iso_root: &iso_root,
+                output_iso: &existing_out,
+                volume_label: "WIN11",
+                uefi_no_prompt: true,
+                autounattend_path: None,
+                autounattend_xml_override: None,
+                add_generic_ei_cfg: false,
+                oscdimg_path: Some(&untrusted_oscdimg),
+                xorriso_path: None,
+            },
+            None,
+            |msg| logs.push(msg.to_string()),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.contains("Neither oscdimg.exe nor xorriso.exe"));
+        assert_eq!(fs::read(&existing_out).unwrap(), b"KEEP_THIS_ISO");
+        assert!(logs.iter().any(|l| l.contains("falling back to xorriso")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

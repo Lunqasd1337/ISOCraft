@@ -2,6 +2,7 @@ use crate::state::{
     AppState, BuildConfig, apply_window_theme, cleanup_session_dir_if_clean, log_and_emit,
 };
 use isocraft_core::apps::{DependencyScanResult, scan_appx_dependencies as core_scan_deps};
+use isocraft_core::authenticode::is_trusted_oscdimg_path;
 use isocraft_core::dism::{ImageCatalog, load_image_catalog as core_load_catalog};
 use isocraft_core::drivers::{
     DriverScanResult, HostDriverExportRequest, HostDriverExportResult, InstalledDriverInfo,
@@ -9,10 +10,8 @@ use isocraft_core::drivers::{
     scan_driver_path as core_scan_driver_path,
 };
 use isocraft_core::env::{
-    EnvironmentStatus, WorkspaceStorageStats, check_environment_status,
-    clear_workspace_storage as core_clear_workspace_storage, compute_workspace_storage_stats,
-    find_bundled_or_path, find_curl, find_dism, find_explorer, find_pnputil, find_tar,
-    find_winsqlite3, is_trusted_oscdimg_path, strip_windows_verbatim_prefix,
+    EnvironmentStatus, check_environment_status, find_bundled_or_path, find_curl, find_dism,
+    find_explorer, find_pnputil, find_tar, find_winsqlite3, strip_windows_verbatim_prefix,
 };
 use isocraft_core::files::{FileScanResult, scan_custom_file_path as core_scan_custom_file_path};
 use isocraft_core::image::{
@@ -35,6 +34,10 @@ use isocraft_core::reg_parser::{RegFilePreview, preview_reg_file as core_preview
 use isocraft_core::registry::unload_hive_by_name;
 use isocraft_core::settings::{
     AppSettings, default_workspace_dir, save_settings_to_disk, validate_workspace_dir,
+};
+use isocraft_core::storage::{
+    WorkspaceStorageStats, clear_workspace_storage as core_clear_workspace_storage,
+    compute_workspace_storage_stats,
 };
 use isocraft_core::updates::{
     CatalogDownloadResult, CatalogUpdateEntry, UpdateScanInfo,

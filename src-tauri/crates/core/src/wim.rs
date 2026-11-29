@@ -1,5 +1,4 @@
-use crate::fs_utils::copy_file_cancellable;
-use crate::image::run_wimlib_command;
+use crate::fs_utils::{copy_file_cancellable, is_symlink_or_reparse, normalize_path_for_prefix};
 use crate::process::{ProcessGuard, run_tracked_command};
 use crate::workspace_state::{
     is_mount_registered_in_state, query_dism_mounted_dirs, register_mount_in_state,
@@ -7,6 +6,7 @@ use crate::workspace_state::{
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -16,19 +16,89 @@ pub enum InstallOutputFormat {
     Esd,
 }
 
+fn is_strict_percent_token(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut parts = s.split('.');
+    let Some(int_part) = parts.next() else {
+        return false;
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if let Some(frac_part) = parts.next() {
+        if frac_part.is_empty() || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if parts.next().is_some() {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn parse_dism_progress(line: &str) -> Option<f32> {
     // Matches DISM progress bar lines like: "[==========================100.0%==========================]"
-    // or " 45.2% " or localized prefixes ending directly before digits.
-    let pct_idx = line.find('%')?;
-    let prefix = &line[..pct_idx];
-    let num_start = prefix
+    // or short progress lines like "45.2%" / "Progress: 45.2%" / "Прогресс45.5%".
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.matches('%').count() != 1 {
+        return None;
+    }
+
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let (before_pct, after_pct) = inner.split_once('%')?;
+        if !after_pct.chars().all(|c| c == '=' || c.is_whitespace()) {
+            return None;
+        }
+        let before_trimmed = before_pct.trim_end();
+        let num_start = before_trimmed
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !c.is_ascii_digit() && c != '.')
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        let prefix = &before_trimmed[..num_start];
+        if !prefix.chars().all(|c| c == '=' || c.is_whitespace()) {
+            return None;
+        }
+        let num_str = &before_trimmed[num_start..];
+        if !is_strict_percent_token(num_str) {
+            return None;
+        }
+        let val = num_str.parse::<f32>().ok()?;
+        return if (0.0..=100.0).contains(&val) {
+            Some(val)
+        } else {
+            None
+        };
+    }
+
+    let before_pct = trimmed.strip_suffix('%')?;
+    if before_pct
+        .chars()
+        .any(|c| matches!(c, '\\' | '/' | '(' | ')' | '=' | '"' | '\''))
+    {
+        return None;
+    }
+    let before_trimmed = before_pct.trim_end();
+    let num_start = before_trimmed
         .char_indices()
         .rev()
         .find(|&(_, c)| !c.is_ascii_digit() && c != '.')
         .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
-    let num_str = prefix[num_start..].trim();
-    if num_str.is_empty() {
+    let prefix = before_trimmed[..num_start].trim();
+    if !prefix.is_empty()
+        && (prefix.chars().count() > 32
+            || !prefix
+                .chars()
+                .all(|c| c.is_alphabetic() || c == ':' || c == '_'))
+    {
+        return None;
+    }
+    let num_str = &before_trimmed[num_start..];
+    if !is_strict_percent_token(num_str) {
         return None;
     }
     let val = num_str.parse::<f32>().ok()?;
@@ -52,6 +122,29 @@ pub fn parse_wimlib_progress(line: &str) -> Option<f32> {
         }
     }
     None
+}
+
+/// Helper to run wimlib-imagex with progress tracking when exporting/splitting
+pub async fn run_wimlib_command<F>(
+    wimlib_path: &Path,
+    args: &[String],
+    guard: Option<&ProcessGuard>,
+    on_line: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) + Send,
+{
+    let out =
+        run_tracked_command(&wimlib_path.to_string_lossy(), args, None, guard, on_line).await?;
+
+    if out.exit_code != 0 {
+        return Err(format!(
+            "wimlib-imagex failed (exit code {}): {}",
+            out.exit_code,
+            out.stderr.trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Exports ONLY the chosen edition index from source `.wim` or `.esd` into a single-edition
@@ -271,6 +364,74 @@ pub fn is_swm_part_for_stem(file_name: &str, stem: &str) -> bool {
     num_part.is_empty() || num_part.chars().all(|c| c.is_ascii_digit())
 }
 
+fn normalize_path_key(path: &Path) -> String {
+    let norm = normalize_path_for_prefix(path)
+        .to_string_lossy()
+        .into_owned();
+    #[cfg(windows)]
+    {
+        norm.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
+}
+
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if normalize_path_key(a) == normalize_path_key(b) {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
+        return normalize_path_key(&ca) == normalize_path_key(&cb);
+    }
+    false
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn remove_regular_file_strict(path: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Failed inspecting existing image '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+    if is_symlink_or_reparse(&meta) {
+        return Err(format!(
+            "Refusing to overwrite symlink or reparse point at '{}'.",
+            path.display()
+        ));
+    }
+    if meta.is_dir() {
+        return Err(format!(
+            "Output path '{}' points to an existing directory.",
+            path.display()
+        ));
+    }
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        fs::set_permissions(path, perms).map_err(|e| {
+            format!(
+                "Failed clearing ReadOnly on existing '{}': {e}",
+                path.display()
+            )
+        })?;
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Failed removing existing image '{}': {e}",
+            path.display()
+        )),
+    }
+}
+
 /// Packages a single-index `install.wim` into `dest_dir` with standard `install.{wim,esd}` naming
 /// (used for `iso_root\sources`), removing stale `install.*` artifacts in `dest_dir` first.
 #[allow(clippy::too_many_arguments)]
@@ -357,26 +518,57 @@ where
         )
     })?;
 
+    if let Ok(meta) = fs::symlink_metadata(target_file)
+        && is_symlink_or_reparse(&meta)
+    {
+        return Err(format!(
+            "Refusing to overwrite symlink or reparse point at '{}'.",
+            target_file.display()
+        ));
+    }
+
+    let same_file = paths_refer_to_same_file(src_wim, target_file);
+
     if clean_all_install_artifacts {
-        // Clean any pre-existing install.* artifacts in dest_dir (when packaging inside iso_root\sources)
-        if let Ok(mut entries) = tokio::fs::read_dir(dest_dir).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
+        let dest_clone = dest_dir.to_path_buf();
+        let src_clone = src_wim.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let entries = fs::read_dir(&dest_clone).map_err(|e| {
+                format!(
+                    "Failed reading destination dir '{}': {e}",
+                    dest_clone.display()
+                )
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    format!(
+                        "Failed iterating destination dir '{}': {e}",
+                        dest_clone.display()
+                    )
+                })?;
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                 let is_install_art = name == "install.wim"
                     || name == "install.esd"
                     || is_swm_part_for_stem(&name, "install");
-                if is_install_art && entry.path() != src_wim {
-                    let _ = tokio::fs::remove_file(entry.path()).await;
+                let entry_path = entry.path();
+                if is_install_art && !paths_refer_to_same_file(&entry_path, &src_clone) {
+                    remove_regular_file_strict(&entry_path)?;
                 }
             }
-        }
-    } else if target_file.exists() && target_file != src_wim {
-        let _ = tokio::fs::remove_file(target_file).await;
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Cleanup destination dir task failed: {e}"))??;
+    } else if !same_file {
+        let target_clone = target_file.to_path_buf();
+        tokio::task::spawn_blocking(move || remove_regular_file_strict(&target_clone))
+            .await
+            .map_err(|e| format!("Cleanup existing output task failed: {e}"))??;
     }
 
     match format {
         InstallOutputFormat::Wim => {
-            if src_wim != target_file {
+            if !same_file {
                 if skip_recompress_wim {
                     on_log(&format!(
                         "Moving unmodified single-edition WIM image to '{}'...",
@@ -395,6 +587,10 @@ where
                         })
                         .await
                         .map_err(|e| format!("WIM copy task failed: {e}"))??;
+                        let s_del = src_wim.to_path_buf();
+                        let _ =
+                            tokio::task::spawn_blocking(move || remove_regular_file_strict(&s_del))
+                                .await;
                     }
                 } else {
                     on_log(&format!(
@@ -419,6 +615,12 @@ where
             Ok(vec![target_file.to_path_buf()])
         }
         InstallOutputFormat::Esd => {
+            if same_file {
+                return Err(format!(
+                    "Source WIM and target ESD cannot be the same file '{}'.",
+                    target_file.display()
+                ));
+            }
             on_log(&format!(
                 "Compressing to ESD (LZMS solid) at '{}'...",
                 target_file.display()
@@ -457,10 +659,23 @@ mod tests {
             Some(100.0)
         );
         assert_eq!(parse_dism_progress("Прогресс45.5%"), Some(45.5));
+        assert_eq!(parse_dism_progress("Progress: 72.5%"), Some(72.5));
         assert_eq!(
             parse_dism_progress("Deployment Image Servicing and Management tool"),
             None
         );
+    }
+
+    #[test]
+    fn rejects_false_positive_dism_progress_lines() {
+        assert_eq!(parse_dism_progress(r"Error processing C:\50%path"), None);
+        assert_eq!(parse_dism_progress("Failed with 50% complete"), None);
+        assert_eq!(parse_dism_progress("Operation failed: 12.5%"), None);
+        assert_eq!(parse_dism_progress("[== 50% == 60% ==]"), None);
+        assert_eq!(parse_dism_progress("[error 50%]"), None);
+        assert_eq!(parse_dism_progress(".5%"), None);
+        assert_eq!(parse_dism_progress("50.%"), None);
+        assert_eq!(parse_dism_progress("1..0%"), None);
     }
 
     #[test]
@@ -504,5 +719,53 @@ mod tests {
         assert!(!is_swm_part_for_stem("install_backup.swm", "install"));
         assert!(!is_swm_part_for_stem("install.wim", "install"));
         assert!(!is_swm_part_for_stem("other2.swm", "install"));
+    }
+
+    #[tokio::test]
+    async fn package_install_image_preserves_case_identical_src_and_propagates_dir_blocking() {
+        let dir =
+            std::env::temp_dir().join(format!("isocraft_wim_pkg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_wim = dir.join("install.wim");
+        fs::write(&src_wim, b"WIM_PAYLOAD").unwrap();
+
+        #[cfg(windows)]
+        let target_diff_case = dir.join("INSTALL.WIM");
+        #[cfg(not(windows))]
+        let target_diff_case = src_wim.clone();
+
+        let out = package_install_image_to_path(
+            Path::new("wimlib-imagex.exe"),
+            &src_wim,
+            &target_diff_case,
+            &InstallOutputFormat::Wim,
+            true,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, vec![target_diff_case]);
+        assert!(src_wim.exists());
+
+        // Blocking directory at target must return an explicit error instead of letting wimlib fail/append
+        let blocking_dir = dir.join("blocked_out.wim");
+        fs::create_dir_all(&blocking_dir).unwrap();
+        let err = package_install_image_to_path(
+            Path::new("wimlib-imagex.exe"),
+            &src_wim,
+            &blocking_dir,
+            &InstallOutputFormat::Wim,
+            true,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("existing directory"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
