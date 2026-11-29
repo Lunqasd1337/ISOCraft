@@ -39,14 +39,6 @@ pub struct WorkspaceStorageStats {
     pub downloads_files: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceState {
-    pub active_mounts: Vec<String>,
-    pub loaded_hives: Vec<String>,
-    pub updated_at: String,
-}
-
 pub fn check_environment_status(
     resource_dir: Option<&Path>,
     settings: &AppSettings,
@@ -56,7 +48,7 @@ pub fn check_environment_status(
     let (free_space_bytes, free_space_gb) = space_opt.unwrap_or((0, 0.0));
     let low_space_warning = matches!(space_opt, Some((_, gb)) if gb < 40.0);
 
-    let (ws, is_corrupted) = crate::wim::read_workspace_state_status(&workspace_path);
+    let (ws, is_corrupted) = crate::workspace_state::read_workspace_state_status(&workspace_path);
     let (has_dirty_workspace, dirty_mounts_count, dirty_hives_count, dirty_workspace_details) =
         if is_corrupted {
             (
@@ -336,7 +328,7 @@ pub fn compute_workspace_storage_stats(workspace_dir: &Path) -> WorkspaceStorage
 pub fn clear_workspace_storage(workspace_dir: &Path, target: &str) -> Result<u64, String> {
     validate_workspace_dir(workspace_dir)?;
 
-    let (ws, is_corrupted) = crate::wim::read_workspace_state_status(workspace_dir);
+    let (ws, is_corrupted) = crate::workspace_state::read_workspace_state_status(workspace_dir);
     if is_corrupted || !ws.active_mounts.is_empty() || !ws.loaded_hives.is_empty() {
         return Err(
             "Cannot clear workspace storage while mounts or registry hives are active. Run workspace recovery first."
@@ -736,6 +728,7 @@ fn free_space_to_gb(bytes: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace_state::WorkspaceState;
 
     #[test]
     fn converts_bytes_to_gb_accurately() {

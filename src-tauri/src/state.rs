@@ -10,9 +10,8 @@ use isocraft_core::registry::RegistryBuildPlan;
 use isocraft_core::services::ServicesBuildPlan;
 use isocraft_core::settings::AppSettings;
 use isocraft_core::updates::UpdatesBuildPlan;
-use isocraft_core::wim::{
-    InstallOutputFormat, parse_dism_progress, parse_wimlib_progress, read_workspace_state,
-};
+use isocraft_core::wim::{InstallOutputFormat, parse_dism_progress, parse_wimlib_progress};
+use isocraft_core::workspace_state::read_workspace_state_status;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
@@ -153,8 +152,8 @@ pub(crate) async fn cleanup_session_dir_if_clean(
     workspace_dir: &Path,
     session_dir: &Path,
 ) {
-    let ws = read_workspace_state(workspace_dir);
-    if !ws.active_mounts.is_empty() || !ws.loaded_hives.is_empty() {
+    let (ws, is_corrupted) = read_workspace_state_status(workspace_dir);
+    if is_corrupted || ws.is_dirty() {
         log_and_emit(
             state,
             app,

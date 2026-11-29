@@ -34,8 +34,9 @@ use isocraft_core::services::validate_services_plan;
 use isocraft_core::updates::{apply_updates, inspect_update_path, run_component_cleanup};
 use isocraft_core::wim::{
     export_single_edition, mount_wim, package_install_image, package_install_image_to_path,
-    read_workspace_state_status, unmount_wim,
+    unmount_wim,
 };
+use isocraft_core::workspace_state::read_workspace_state_status;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, State};

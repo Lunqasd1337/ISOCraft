@@ -19,3 +19,4 @@ pub mod update_catalog;
 pub mod updates;
 pub mod wim;
 pub mod winget_catalog;
+pub mod workspace_state;

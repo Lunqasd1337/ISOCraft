@@ -55,7 +55,7 @@ pub fn is_protected_root_delete(hive: OfflineHive, resolved_subkey: &str) -> boo
 #[cfg(windows)]
 mod win32_impl {
     use super::*;
-    use crate::wim::{register_hive_in_state, unregister_hive_in_state};
+    use crate::workspace_state::{register_hive_in_state, unregister_hive_in_state};
     use std::ffi::c_void;
     use std::time::Duration;
     use windows::Win32::Foundation::{

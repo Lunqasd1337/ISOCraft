@@ -37,9 +37,9 @@
 - [x] В `run_tracked_command_with_env` ([`process.rs`](src-tauri/crates/core/src/process.rs#L421-L485)) включить `kill_on_drop(true)`, ограниченный `mpsc::channel` (backpressure), ветку отмены в `tokio::select!` при `rx.recv().await` и RAII-снятие `unregister_pid`.
 
 ### 1.3. Выделение `workspace_state.rs` (разрыв цикла `env.rs ↔ wim.rs ↔ registry.rs`)
-- [ ] Вынести `WorkspaceState` ([`env.rs`](src-tauri/crates/core/src/env.rs#L43-L47)), `WORKSPACE_STATE_LOCK`, функции чтения/записи/регистрации/снятия и `recover_workspace_async` ([`wim.rs`](src-tauri/crates/core/src/wim.rs#L12-L175), [`#L380-L535`](src-tauri/crates/core/src/wim.rs#L380-L535)) в отдельный модуль `src-tauri/crates/core/src/workspace_state.rs`.
-- [ ] Сделать `register_mount_in_state` регистронезависимым; перед снятием регистрации неудачного `mount_wim` ([`wim.rs`](src-tauri/crates/core/src/wim.rs#L283-L298)) проверять реальное состояние через `DISM /Get-MountedImageInfo`.
-- [ ] В `recover_workspace_async` при повреждённом `workspace_state.json` (`is_corrupted == true`) объединять список с активными DISM-маунтами из `query_dism_mounted_dirs`, строго лежащими внутри `workspace_dir`; сохранять отсутствующие директории маунтов в `remaining_mounts`, если `DISM /Cleanup-Wim` завершился ошибкой.
+- [x] Вынести `WorkspaceState` ([`env.rs`](src-tauri/crates/core/src/env.rs#L43-L47)), `WORKSPACE_STATE_LOCK`, функции чтения/записи/регистрации/снятия и `recover_workspace_async` ([`wim.rs`](src-tauri/crates/core/src/wim.rs#L12-L175), [`#L380-L535`](src-tauri/crates/core/src/wim.rs#L380-L535)) в отдельный модуль `src-tauri/crates/core/src/workspace_state.rs`.
+- [x] Сделать `register_mount_in_state` регистронезависимым; перед снятием регистрации неудачного `mount_wim` ([`wim.rs`](src-tauri/crates/core/src/wim.rs#L283-L298)) проверять реальное состояние через `DISM /Get-MountedImageInfo`.
+- [x] В `recover_workspace_async` при повреждённом `workspace_state.json` (`is_corrupted == true`) объединять список с активными DISM-маунтами из `query_dism_mounted_dirs`, строго лежащими внутри `workspace_dir`; сохранять отсутствующие директории маунтов в `remaining_mounts`, если `DISM /Cleanup-Wim` завершился ошибкой.
 
 ### 1.4. Образы, DISM, WIM, ISO, окружение и логирование
 - [ ] **Разрыв цикла `image.rs ↔ wim.rs`:** перенести `run_wimlib_command` в [`wim.rs`](src-tauri/crates/core/src/wim.rs).
