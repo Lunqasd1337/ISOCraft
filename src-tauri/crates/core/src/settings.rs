@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::fs_utils::{
     is_path_overlapping_dir, is_symlink_or_reparse, is_unc_or_device_path,
-    normalize_path_for_prefix, write_file_atomic,
+    normalize_path_for_prefix, system_windows_dir, write_file_atomic,
 };
+
+static SETTINGS_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,11 +25,103 @@ pub struct AppSettings {
     pub window_maximized: Option<bool>,
 }
 
-pub fn app_data_root() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+fn valid_abs_dir_candidate(p: PathBuf) -> Option<PathBuf> {
+    if p.as_os_str().is_empty() || !p.is_absolute() || is_unc_or_device_path(&p) {
+        return None;
+    }
+    Some(p)
+}
+
+#[cfg(windows)]
+fn known_folder_local_appdata() -> Option<PathBuf> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    // FOLDERID_LocalAppData = {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}
+    const FOLDERID_LOCAL_APPDATA: Guid = Guid {
+        data1: 0xF1B3_2785,
+        data2: 0x6FBA,
+        data3: 0x4FCF,
+        data4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
+    };
+
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_LOCAL_APPDATA, 0, std::ptr::null_mut(), &mut ptr) };
+    if hr < 0 || ptr.is_null() {
+        if !ptr.is_null() {
+            unsafe { CoTaskMemFree(ptr as *mut c_void) };
+        }
+        return None;
+    }
+
+    unsafe {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        CoTaskMemFree(ptr as *mut c_void);
+        valid_abs_dir_candidate(PathBuf::from(s))
+    }
+}
+
+#[cfg(not(windows))]
+fn known_folder_local_appdata() -> Option<PathBuf> {
+    None
+}
+
+fn resolve_app_data_root_from(
+    local_appdata: Option<PathBuf>,
+    known_folder: Option<PathBuf>,
+    user_profile: Option<PathBuf>,
+    temp_dir: PathBuf,
+) -> PathBuf {
+    let base = local_appdata
+        .and_then(valid_abs_dir_candidate)
+        .or_else(|| known_folder.and_then(valid_abs_dir_candidate))
+        .or_else(|| {
+            user_profile
+                .and_then(valid_abs_dir_candidate)
+                .map(|p| p.join("AppData").join("Local"))
+        })
+        .unwrap_or(temp_dir);
     base.join("ISOCraft")
+}
+
+pub fn app_data_root() -> PathBuf {
+    resolve_app_data_root_from(
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        known_folder_local_appdata(),
+        std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        std::env::temp_dir(),
+    )
 }
 
 pub fn default_workspace_dir() -> PathBuf {
@@ -56,6 +151,7 @@ impl Default for AppSettings {
 }
 
 pub fn load_settings() -> AppSettings {
+    let _lock = SETTINGS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = settings_file_path();
     if let Ok(raw) = fs::read_to_string(&path)
         && let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw)
@@ -112,28 +208,70 @@ pub fn validate_workspace_dir(workspace: &Path) -> Result<(), String> {
         ));
     }
 
-    let norm_lower = normalized.to_string_lossy().to_ascii_lowercase();
-    for env_key in [
-        "USERPROFILE",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-    ] {
-        if let Some(val) = std::env::var_os(env_key) {
-            let env_norm = normalize_path_for_prefix(Path::new(&val))
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            if !env_norm.is_empty() && norm_lower == env_norm {
+    for ancestor in normalized.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(ancestor) {
+            if is_symlink_or_reparse(&meta) {
                 return Err(format!(
-                    "Invalid workspace directory '{}': system or user profile root cannot be used as a workspace.",
+                    "Invalid workspace directory '{}': symbolic links and reparse points are not allowed.",
+                    workspace.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Invalid workspace directory '{}': path exists and is not a directory.",
                     workspace.display()
                 ));
             }
         }
     }
 
+    if let Some(val) = std::env::var_os("USERPROFILE") {
+        let env_norm = normalize_path_for_prefix(Path::new(&val))
+            .to_string_lossy()
+            .to_lowercase();
+        let norm_lower = normalized.to_string_lossy().to_lowercase();
+        if !env_norm.is_empty() && norm_lower == env_norm {
+            return Err(format!(
+                "Invalid workspace directory '{}': system or user profile root cannot be used as a workspace.",
+                workspace.display()
+            ));
+        }
+    }
+
+    for env_key in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "ProgramData",
+    ] {
+        if let Some(val) = std::env::var_os(env_key)
+            && !val.is_empty()
+        {
+            let env_path = PathBuf::from(val);
+            if is_path_overlapping_dir(workspace, &env_path) {
+                return Err(format!(
+                    "Invalid workspace directory '{}': system or program directory cannot be used as a workspace.",
+                    workspace.display()
+                ));
+            }
+        }
+    }
+
+    let sys_win = system_windows_dir();
+    if is_path_overlapping_dir(workspace, &sys_win) {
+        return Err(format!(
+            "Invalid workspace directory '{}': Windows directory cannot be used as a workspace.",
+            workspace.display()
+        ));
+    }
+
     for sys_env in ["SystemRoot", "WINDIR"] {
-        if let Some(val) = std::env::var_os(sys_env) {
+        if let Some(val) = std::env::var_os(sys_env)
+            && !val.is_empty()
+        {
             let sys_path = PathBuf::from(val);
             if is_path_overlapping_dir(workspace, &sys_path) {
                 return Err(format!(
@@ -148,6 +286,7 @@ pub fn validate_workspace_dir(workspace: &Path) -> Result<(), String> {
 }
 
 pub fn save_settings_to_disk(settings: &AppSettings) -> Result<(), String> {
+    let _lock = SETTINGS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let workspace = PathBuf::from(&settings.workspace_dir);
     validate_workspace_dir(&workspace)?;
 
@@ -210,17 +349,92 @@ mod tests {
     }
 
     #[test]
+    fn app_data_root_never_falls_back_to_program_data() {
+        let temp = PathBuf::from(r"C:\TempFallback");
+        let resolved_known = resolve_app_data_root_from(
+            None,
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local")),
+            Some(PathBuf::from(r"C:\Users\Alice")),
+            temp.clone(),
+        );
+        assert_eq!(
+            resolved_known,
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\ISOCraft")
+        );
+
+        let resolved_profile = resolve_app_data_root_from(
+            None,
+            None,
+            Some(PathBuf::from(r"C:\Users\Alice")),
+            temp.clone(),
+        );
+        assert_eq!(
+            resolved_profile,
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\ISOCraft")
+        );
+
+        let resolved_temp = resolve_app_data_root_from(None, None, None, temp);
+        assert_eq!(resolved_temp, PathBuf::from(r"C:\TempFallback\ISOCraft"));
+        assert!(
+            !resolved_temp
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("programdata")
+        );
+    }
+
+    #[test]
     fn validate_workspace_dir_rejects_dangerous_or_relative_paths() {
         assert!(validate_workspace_dir(Path::new("")).is_err());
         assert!(validate_workspace_dir(Path::new("relative\\work")).is_err());
         assert!(validate_workspace_dir(Path::new(r"C:\")).is_err());
         assert!(validate_workspace_dir(Path::new(r"\\server\share\work")).is_err());
         assert!(validate_workspace_dir(Path::new(r"\\.\PhysicalDrive0")).is_err());
-        if let Some(sys) = std::env::var_os("SystemRoot") {
-            let sys_path = PathBuf::from(sys);
-            assert!(validate_workspace_dir(&sys_path).is_err());
-            assert!(validate_workspace_dir(&sys_path.join("System32")).is_err());
+
+        assert!(validate_workspace_dir(&system_windows_dir()).is_err());
+        assert!(validate_workspace_dir(&system_windows_dir().join("Temp").join("work")).is_err());
+
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+            if let Some(val) = std::env::var_os(env_key)
+                && !val.is_empty()
+            {
+                let p = PathBuf::from(val);
+                assert!(validate_workspace_dir(&p).is_err());
+                assert!(validate_workspace_dir(&p.join("ISOCraft").join("work")).is_err());
+            }
         }
+
         assert!(validate_workspace_dir(&default_workspace_dir()).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validate_workspace_dir_rejects_reparse_ancestors() {
+        let dir =
+            std::env::temp_dir().join(format!("isocraft_ws_ancestor_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let target = dir.join("real_target");
+        let junction = dir.join("junction_parent");
+        fs::create_dir_all(&target).unwrap();
+
+        let mklink_ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &target.to_string_lossy(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if mklink_ok {
+            let err = validate_workspace_dir(&junction.join("nested").join("work")).unwrap_err();
+            assert!(err.contains("symbolic links and reparse points are not allowed"));
+            let _ = fs::remove_dir(&junction);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

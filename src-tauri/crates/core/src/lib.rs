@@ -1,4 +1,5 @@
 pub mod apps;
+pub mod authenticode;
 pub mod dism;
 pub mod drivers;
 pub mod env;
@@ -15,6 +16,7 @@ pub mod reg_parser;
 pub mod registry;
 pub mod services;
 pub mod settings;
+pub mod storage;
 pub mod update_catalog;
 pub mod updates;
 pub mod wim;

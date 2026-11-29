@@ -3,9 +3,7 @@ use crate::fs_utils::{
     DEFAULT_COPY_BUFFER_SIZE, copy_file_cancellable_with_buf, is_symlink_or_reparse,
     is_unc_or_device_path,
 };
-use crate::process::{
-    ProcessGuard, run_tracked_command, run_tracked_command_raw, run_tracked_command_raw_with_env,
-};
+use crate::process::{ProcessGuard, run_tracked_command_raw, run_tracked_command_raw_with_env};
 use crate::wim::{export_single_edition, is_swm_part_for_stem};
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -53,6 +51,73 @@ pub struct ImageInspectionResult {
     pub blocking_reason: Option<String>,
 }
 
+fn is_valid_utf16_text_char(ch: char) -> bool {
+    let code = ch as u32;
+    if code == 0 || (0xE000..=0xF8FF).contains(&code) || matches!(code, 0xFFFE | 0xFFFF) {
+        return false;
+    }
+    if ch.is_control() {
+        matches!(ch, '\t' | '\n' | '\r' | '\u{000C}')
+    } else {
+        true
+    }
+}
+
+fn looks_like_bomless_utf16le(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    let sample_len = bytes.len().min(512);
+    let sample_even = sample_len - (sample_len % 2);
+    let pairs = sample_even / 2;
+    if pairs < 2 {
+        return false;
+    }
+
+    let mut zero_even = 0usize;
+    let mut zero_odd = 0usize;
+    let mut low_page_odd = 0usize;
+    let mut code_units = Vec::with_capacity(pairs);
+
+    for &[lo, hi] in bytes[..sample_even].as_chunks::<2>().0 {
+        if lo == 0 {
+            zero_even += 1;
+        }
+        if hi == 0 {
+            zero_odd += 1;
+        } else if (0x01..=0x1F).contains(&hi) {
+            low_page_odd += 1;
+        }
+        code_units.push(u16::from_le_bytes([lo, hi]));
+    }
+
+    if zero_even > 0 {
+        return false;
+    }
+
+    let mut valid_chars = 0usize;
+    let mut total_chars = 0usize;
+    for decoded in char::decode_utf16(code_units) {
+        let Ok(ch) = decoded else {
+            return false;
+        };
+        total_chars += 1;
+        if is_valid_utf16_text_char(ch) {
+            valid_chars += 1;
+        } else {
+            return false;
+        }
+    }
+
+    if total_chars == 0 || valid_chars * 10 < total_chars * 9 {
+        return false;
+    }
+
+    // Either >= 75% of code units belong to ASCII or low Unicode blocks (Latin/Cyrillic/Greek/etc.),
+    // or at least 20% are ASCII (zero_odd) such as XML/log markup surrounding CJK text.
+    (zero_odd + low_page_odd) * 4 >= pairs * 3 || zero_odd * 5 >= pairs
+}
+
 pub fn decode_text_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let u16s: Vec<u16> = rest
@@ -75,21 +140,24 @@ pub fn decode_text_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(rest).into_owned();
     }
+
+    if let Ok(utf8) = std::str::from_utf8(bytes)
+        && !utf8
+            .bytes()
+            .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0C))
+    {
+        return utf8.to_string();
+    }
+
     // Heuristic for BOM-less UTF-16LE (common in wimlib XML output on Windows)
-    let sample_len = bytes.len().min(128);
-    if sample_len >= 4 && bytes.len().is_multiple_of(2) {
-        let pairs = sample_len / 2;
-        let zero_odd = (0..pairs).filter(|&i| bytes[i * 2 + 1] == 0).count();
-        let has_ascii_even = (0..pairs).any(|i| bytes[i * 2].is_ascii_graphic());
-        if has_ascii_even && zero_odd * 4 >= pairs * 3 {
-            let u16s: Vec<u16> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_le_bytes(c))
-                .collect();
-            return String::from_utf16_lossy(&u16s);
-        }
+    if looks_like_bomless_utf16le(bytes) {
+        let u16s: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
     }
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -189,6 +257,12 @@ pub fn parse_wim_xml(xml: &str) -> Result<Vec<WimEditionInfo>, String> {
                             idx = attr.value.trim().parse::<u32>().unwrap_or(0);
                         }
                     }
+                    if idx == 0 {
+                        return Err(
+                            "Failed to parse WIM XML metadata: invalid or missing IMAGE INDEX (expected >= 1)."
+                                .to_string(),
+                        );
+                    }
                     current = Some(WimEditionInfo {
                         index: idx,
                         name: String::new(),
@@ -215,6 +289,11 @@ pub fn parse_wim_xml(xml: &str) -> Result<Vec<WimEditionInfo>, String> {
             Ok(Event::Text(t)) => {
                 if current.is_some() {
                     current_text.push_str(t.as_ref());
+                }
+            }
+            Ok(Event::CData(c)) => {
+                if current.is_some() {
+                    current_text.push_str(c.as_ref());
                 }
             }
             Ok(Event::GeneralRef(r)) => {
@@ -530,18 +609,82 @@ pub fn parse_mounted_iso_marker(stdout: &str) -> Result<MountedIso, String> {
     Err("Failed to determine mounted ISO drive letter from PowerShell output.".to_string())
 }
 
+enum PreMountIsoState {
+    AlreadyMountedWithLetter(String),
+    AlreadyMountedNoLetter,
+    NotMounted,
+}
+
+fn parse_pre_mount_state(stdout: &str) -> PreMountIsoState {
+    if let Ok(m) = parse_mounted_iso_marker(stdout) {
+        return PreMountIsoState::AlreadyMountedWithLetter(m.drive_letter);
+    }
+    for line in stdout.lines().rev() {
+        if line.trim() == "ISOCRAFT_ISO_ATTACHED:1" {
+            return PreMountIsoState::AlreadyMountedNoLetter;
+        }
+    }
+    PreMountIsoState::NotMounted
+}
+
+async fn query_pre_mount_iso_state(
+    iso_path: &Path,
+    guard: Option<&ProcessGuard>,
+) -> PreMountIsoState {
+    let script = "$p = $env:ISOCRAFT_TARGET_PATH; \
+         $existing = Get-DiskImage -ImagePath $p -ErrorAction SilentlyContinue; \
+         if ($existing -and $existing.Attached) { \
+           $vol = $existing | Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | Select-Object -First 1; \
+           if ($vol) { Write-Output (\"ISOCRAFT_ISO:1:\" + $vol.DriveLetter) } \
+           else { Write-Output 'ISOCRAFT_ISO_ATTACHED:1' } \
+         } else { Write-Output 'ISOCRAFT_ISO_ATTACHED:0' }";
+    match run_powershell_script_with_env(
+        script,
+        &[("ISOCRAFT_TARGET_PATH", iso_path.as_os_str())],
+        guard,
+    )
+    .await
+    {
+        Ok(out) => parse_pre_mount_state(&out),
+        Err(_) => PreMountIsoState::NotMounted,
+    }
+}
+
 pub async fn mount_iso_drive_letter(
     iso_path: &Path,
     guard: Option<&ProcessGuard>,
 ) -> Result<MountedIso, String> {
-    let script = "$p = $env:ISOCRAFT_TARGET_PATH; \
+    let was_already_mounted = match query_pre_mount_iso_state(iso_path, guard).await {
+        PreMountIsoState::AlreadyMountedWithLetter(drive_letter) => {
+            return Ok(MountedIso {
+                drive_letter,
+                was_already_mounted: true,
+            });
+        }
+        PreMountIsoState::AlreadyMountedNoLetter => true,
+        PreMountIsoState::NotMounted => false,
+    };
+
+    if guard.is_some_and(|g| g.is_cancel_requested()) {
+        return Err("Operation cancelled by user.".to_string());
+    }
+
+    let script = "$ErrorActionPreference = 'Stop'; \
+         $p = $env:ISOCRAFT_TARGET_PATH; \
          $existing = Get-DiskImage -ImagePath $p -ErrorAction SilentlyContinue; \
          $wasAttached = [bool]($existing -and $existing.Attached); \
-         $img = if ($wasAttached) { $existing } else { Mount-DiskImage -ImagePath $p -PassThru }; \
-         $vol = $img | Get-Volume | Where-Object { $_.DriveLetter } | Select-Object -First 1; \
-         if (-not $vol) { if (-not $wasAttached) { Dismount-DiskImage -ImagePath $p -ErrorAction SilentlyContinue }; throw 'Mounted ISO has no drive letter.' }; \
+         if (-not $wasAttached) { $null = Mount-DiskImage -ImagePath $p -PassThru }; \
+         $vol = $null; \
+         for ($i = 0; $i -lt 25; $i++) { \
+           $img = Get-DiskImage -ImagePath $p -ErrorAction SilentlyContinue; \
+           if ($img) { $vol = $img | Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter } | Select-Object -First 1 }; \
+           if ($vol) { break }; \
+           Start-Sleep -Milliseconds 200 \
+         }; \
+         if (-not $vol) { if (-not $wasAttached) { Dismount-DiskImage -ImagePath $p -ErrorAction SilentlyContinue | Out-Null }; throw 'Mounted ISO has no drive letter.' }; \
          $flag = if ($wasAttached) { '1' } else { '0' }; \
          Write-Output (\"ISOCRAFT_ISO:\" + $flag + \":\" + $vol.DriveLetter)";
+
     let out = match run_powershell_script_with_env(
         script,
         &[("ISOCRAFT_TARGET_PATH", iso_path.as_os_str())],
@@ -551,14 +694,18 @@ pub async fn mount_iso_drive_letter(
     {
         Ok(o) => o,
         Err(e) => {
-            dismount_iso(iso_path).await;
+            if !was_already_mounted {
+                dismount_iso(iso_path).await;
+            }
             return Err(e);
         }
     };
     match parse_mounted_iso_marker(&out) {
         Ok(m) => Ok(m),
         Err(e) => {
-            dismount_iso(iso_path).await;
+            if !was_already_mounted {
+                dismount_iso(iso_path).await;
+            }
             Err(e)
         }
     }
@@ -572,6 +719,92 @@ pub async fn dismount_iso(iso_path: &Path) {
         None,
     )
     .await;
+}
+
+fn dismount_iso_sync(iso_path: &Path) {
+    let Some(ps_path) = find_powershell().path else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(ps_path);
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        "Dismount-DiskImage -ImagePath $env:ISOCRAFT_TARGET_PATH -ErrorAction SilentlyContinue | Out-Null",
+    ])
+    .env("ISOCRAFT_TARGET_PATH", iso_path.as_os_str());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = cmd.output();
+}
+
+/// RAII guard for a temporarily mounted ISO image. Guarantees dismount on panic, early return,
+/// or dropped async task unless the ISO was already mounted before our operation.
+pub struct MountedIsoGuard {
+    iso_path: PathBuf,
+    drive_letter: String,
+    should_dismount: bool,
+}
+
+impl MountedIsoGuard {
+    pub async fn mount(iso_path: &Path, guard: Option<&ProcessGuard>) -> Result<Self, String> {
+        let mounted = mount_iso_drive_letter(iso_path, guard).await?;
+        Ok(Self {
+            iso_path: iso_path.to_path_buf(),
+            drive_letter: mounted.drive_letter,
+            should_dismount: !mounted.was_already_mounted,
+        })
+    }
+
+    pub fn drive_root(&self) -> PathBuf {
+        PathBuf::from(format!("{}\\", self.drive_letter))
+    }
+
+    pub fn drive_letter(&self) -> &str {
+        &self.drive_letter
+    }
+
+    pub fn was_already_mounted(&self) -> bool {
+        !self.should_dismount
+    }
+
+    pub async fn dismount(mut self) -> bool {
+        if self.should_dismount {
+            self.should_dismount = false;
+            dismount_iso(&self.iso_path).await;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for MountedIsoGuard {
+    fn drop(&mut self) {
+        if self.should_dismount {
+            self.should_dismount = false;
+            dismount_iso_sync(&self.iso_path);
+        }
+    }
+}
+
+pub(crate) fn locate_install_image_in_root(root: &Path) -> Option<(PathBuf, &'static str)> {
+    let wim = root.join("sources").join("install.wim");
+    if wim.is_file() {
+        return Some((wim, "wim"));
+    }
+    let esd = root.join("sources").join("install.esd");
+    if esd.is_file() {
+        return Some((esd, "esd"));
+    }
+    None
 }
 
 pub async fn inspect_image(
@@ -669,23 +902,20 @@ pub async fn inspect_image(
     }
 
     // ISO flow: mount, inspect sources\install.wim / install.esd, always dismount
-    let mounted = mount_iso_drive_letter(source_path, guard).await?;
-    let drive_root = PathBuf::from(format!("{}\\", mounted.drive_letter));
+    let iso_guard = MountedIsoGuard::mount(source_path, guard).await?;
+    let drive_root = iso_guard.drive_root();
 
     let inspect_res = async {
-        let install_wim = drive_root.join("sources").join("install.wim");
-        let install_esd = drive_root.join("sources").join("install.esd");
-        let (install_path, format) = if install_wim.is_file() {
-            (install_wim, "wim".to_string())
-        } else if install_esd.is_file() {
-            (install_esd, "esd".to_string())
-        } else {
+        let has_boot_wim = drive_root.join("sources").join("boot.wim").is_file();
+        let has_sxs = drive_root.join("sources").join("sxs").is_dir();
+
+        let Some((install_path, format)) = locate_install_image_in_root(&drive_root) else {
             return Ok(ImageInspectionResult {
                 source_path: source_path.to_string_lossy().to_string(),
                 source_kind: SourceKind::Iso,
                 install_file_format: "unknown".to_string(),
-                has_boot_wim: drive_root.join("sources").join("boot.wim").is_file(),
-                has_sxs: drive_root.join("sources").join("sxs").is_dir(),
+                has_boot_wim,
+                has_sxs,
                 total_size_bytes,
                 editions: Vec::new(),
                 is_valid_win11_client_x64: false,
@@ -693,8 +923,6 @@ pub async fn inspect_image(
             });
         };
 
-        let has_boot_wim = drive_root.join("sources").join("boot.wim").is_file();
-        let has_sxs = drive_root.join("sources").join("sxs").is_dir();
         let xml = read_wim_xml_with_wimlib(wimlib_path, &install_path, guard).await?;
         let editions = parse_wim_xml(&xml)?;
         let valid = editions.iter().any(|e| e.is_supported);
@@ -710,7 +938,7 @@ pub async fn inspect_image(
         Ok(ImageInspectionResult {
             source_path: source_path.to_string_lossy().to_string(),
             source_kind: SourceKind::Iso,
-            install_file_format: format,
+            install_file_format: format.to_string(),
             has_boot_wim,
             has_sxs,
             total_size_bytes,
@@ -721,9 +949,7 @@ pub async fn inspect_image(
     }
     .await;
 
-    if !mounted.was_already_mounted {
-        dismount_iso(source_path).await;
-    }
+    let _ = iso_guard.dismount().await;
     inspect_res
 }
 
@@ -739,6 +965,42 @@ async fn reset_iso_root_dir(dest_iso_root: &Path) -> Result<(), String> {
     })
     .await
     .map_err(|e| format!("Failed preparing iso_root task: {e}"))?
+}
+
+async fn copy_mounted_iso_to_workspace(
+    drive_root: &Path,
+    dest_iso_root: &Path,
+    skip_install_payload: bool,
+    guard: Option<&ProcessGuard>,
+) -> Result<(u64, usize), String> {
+    let cancel_flag = guard.map(|g| g.cancel_handle());
+    let src = drive_root.to_path_buf();
+    let dst = dest_iso_root.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<(u64, usize), String> {
+        let copied = copy_dir_recursive(
+            &src,
+            &dst,
+            skip_install_payload,
+            || {
+                cancel_flag
+                    .as_ref()
+                    .map(|f| f.load(Ordering::SeqCst))
+                    .unwrap_or(false)
+            },
+            |_| {},
+        )?;
+        if cancel_flag
+            .as_ref()
+            .map(|f| f.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            return Err("Operation cancelled by user.".to_string());
+        }
+        let cleared = clear_readonly_recursive(&dst)?;
+        Ok((copied, cleared))
+    })
+    .await
+    .map_err(|e| format!("ISO copy task panicked: {e}"))?
 }
 
 pub async fn extract_iso_to_workspace<F>(
@@ -759,42 +1021,12 @@ where
     reset_iso_root_dir(dest_iso_root).await?;
 
     on_log(&format!("Mounting ISO: {}", iso_path.display()));
-    let mounted = mount_iso_drive_letter(iso_path, guard).await?;
-    let drive_root = PathBuf::from(format!("{}\\", mounted.drive_letter));
+    let iso_guard = MountedIsoGuard::mount(iso_path, guard).await?;
+    let drive_root = iso_guard.drive_root();
 
-    let cancel_flag = guard.map(|g| g.cancel_handle());
-    let copy_result = tokio::task::spawn_blocking({
-        let src = drive_root.clone();
-        let dst = dest_iso_root.to_path_buf();
-        move || -> Result<(u64, usize), String> {
-            let copied = copy_dir_recursive(
-                &src,
-                &dst,
-                false,
-                || {
-                    cancel_flag
-                        .as_ref()
-                        .map(|f| f.load(Ordering::SeqCst))
-                        .unwrap_or(false)
-                },
-                |_| {},
-            )?;
-            if cancel_flag
-                .as_ref()
-                .map(|f| f.load(Ordering::SeqCst))
-                .unwrap_or(false)
-            {
-                return Err("Operation cancelled by user.".to_string());
-            }
-            let cleared = clear_readonly_recursive(&dst)?;
-            Ok((copied, cleared))
-        }
-    })
-    .await
-    .map_err(|e| format!("ISO copy task panicked: {e}"))?;
+    let copy_result = copy_mounted_iso_to_workspace(&drive_root, dest_iso_root, false, guard).await;
 
-    if !mounted.was_already_mounted {
-        dismount_iso(iso_path).await;
+    if iso_guard.dismount().await {
         on_log("ISO dismounted.");
     }
 
@@ -803,18 +1035,12 @@ where
         "Extracted {copied_files} files from ISO (cleared ReadOnly on {cleared_ro} items)."
     ));
 
-    let wim = dest_iso_root.join("sources").join("install.wim");
-    let esd = dest_iso_root.join("sources").join("install.esd");
-    if wim.is_file() {
-        Ok(wim)
-    } else if esd.is_file() {
-        Ok(esd)
-    } else {
-        Err(
+    locate_install_image_in_root(dest_iso_root)
+        .map(|(p, _)| p)
+        .ok_or_else(|| {
             "Extracted ISO does not contain sources\\install.wim or sources\\install.esd"
-                .to_string(),
-        )
-    }
+                .to_string()
+        })
 }
 
 /// Mounts the source ISO once, copies boot/setup files (skipping `sources\install.*` payloads)
@@ -842,53 +1068,18 @@ where
     reset_iso_root_dir(dest_iso_root).await?;
 
     on_extract_log(&format!("Mounting ISO: {}", iso_path.display()));
-    let mounted = mount_iso_drive_letter(iso_path, guard).await?;
-    let drive_root = PathBuf::from(format!("{}\\", mounted.drive_letter));
+    let iso_guard = MountedIsoGuard::mount(iso_path, guard).await?;
+    let drive_root = iso_guard.drive_root();
 
     let res: Result<(), String> = async {
-        let cancel_flag = guard.map(|g| g.cancel_handle());
-        let copy_result = tokio::task::spawn_blocking({
-            let src = drive_root.clone();
-            let dst = dest_iso_root.to_path_buf();
-            move || -> Result<(u64, usize), String> {
-                let copied = copy_dir_recursive(
-                    &src,
-                    &dst,
-                    true,
-                    || {
-                        cancel_flag
-                            .as_ref()
-                            .map(|f| f.load(Ordering::SeqCst))
-                            .unwrap_or(false)
-                    },
-                    |_| {},
-                )?;
-                if cancel_flag
-                    .as_ref()
-                    .map(|f| f.load(Ordering::SeqCst))
-                    .unwrap_or(false)
-                {
-                    return Err("Operation cancelled by user.".to_string());
-                }
-                let cleared = clear_readonly_recursive(&dst)?;
-                Ok((copied, cleared))
-            }
-        })
-        .await
-        .map_err(|e| format!("ISO copy task panicked: {e}"))??;
+        let (copied_files, cleared_ro) =
+            copy_mounted_iso_to_workspace(&drive_root, dest_iso_root, true, guard).await?;
 
         on_extract_log(&format!(
-            "Extracted {} boot/setup files from ISO (cleared ReadOnly on {} items).",
-            copy_result.0, copy_result.1
+            "Extracted {copied_files} boot/setup files from ISO (cleared ReadOnly on {cleared_ro} items)."
         ));
 
-        let wim = drive_root.join("sources").join("install.wim");
-        let esd = drive_root.join("sources").join("install.esd");
-        let src_install = if wim.is_file() {
-            wim
-        } else if esd.is_file() {
-            esd
-        } else {
+        let Some((src_install, _)) = locate_install_image_in_root(&drive_root) else {
             return Err(
                 "Extracted ISO does not contain sources\\install.wim or sources\\install.esd"
                     .to_string(),
@@ -907,35 +1098,11 @@ where
     }
     .await;
 
-    if !mounted.was_already_mounted {
-        dismount_iso(iso_path).await;
+    if iso_guard.dismount().await {
         on_extract_log("ISO dismounted.");
     }
 
     res
-}
-
-/// Helper to run wimlib-imagex with progress tracking when exporting/splitting
-pub async fn run_wimlib_command<F>(
-    wimlib_path: &Path,
-    args: &[String],
-    guard: Option<&ProcessGuard>,
-    on_line: F,
-) -> Result<(), String>
-where
-    F: FnMut(&str) + Send,
-{
-    let out =
-        run_tracked_command(&wimlib_path.to_string_lossy(), args, None, guard, on_line).await?;
-
-    if out.exit_code != 0 {
-        return Err(format!(
-            "wimlib-imagex failed (exit code {}): {}",
-            out.exit_code,
-            out.stderr.trim()
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1018,6 +1185,32 @@ mod tests {
     }
 
     #[test]
+    fn rejects_zero_or_missing_image_index_and_supports_cdata() {
+        let zero_idx = r#"<WIM><IMAGE INDEX="0"><NAME>Bad</NAME></IMAGE></WIM>"#;
+        assert!(parse_wim_xml(zero_idx).is_err());
+
+        let missing_idx = r#"<WIM><IMAGE><NAME>Missing</NAME></IMAGE></WIM>"#;
+        assert!(parse_wim_xml(missing_idx).is_err());
+
+        let cdata_xml = r#"<WIM>
+  <IMAGE INDEX="1">
+    <NAME><![CDATA[Windows 11 Pro <Custom>]]></NAME>
+    <DESCRIPTION><![CDATA[Custom & Edition]]></DESCRIPTION>
+    <WINDOWS>
+      <ARCH>9</ARCH>
+      <EDITIONID>Professional</EDITIONID>
+      <INSTALLATIONTYPE>Client</INSTALLATIONTYPE>
+      <VERSION><MAJOR>10</MAJOR><MINOR>0</MINOR><BUILD>26100</BUILD><SPBUILD>1742</SPBUILD></VERSION>
+    </WINDOWS>
+  </IMAGE>
+</WIM>"#;
+        let eds = parse_wim_xml(cdata_xml).unwrap();
+        assert_eq!(eds[0].name, "Windows 11 Pro <Custom>");
+        assert_eq!(eds[0].description, "Custom & Edition");
+        assert!(eds[0].is_supported);
+    }
+
+    #[test]
     fn clears_readonly_attributes_recursively() {
         let dir = std::env::temp_dir().join(format!("w11_ro_test_{}", std::process::id()));
         let sub = dir.join("sub");
@@ -1068,12 +1261,36 @@ mod tests {
 
         assert!(parse_mounted_iso_marker("Invalid output").is_err());
 
-        // BOM-less UTF-16LE XML vs binary data
+        // BOM-less UTF-16LE XML (ASCII, pure Cyrillic, and mixed CJK) vs UTF-8 / binary data
         let xml_u16: Vec<u8> = "<WIM>"
             .encode_utf16()
             .flat_map(|u| u.to_le_bytes())
             .collect();
         assert_eq!(decode_text_bytes(&xml_u16), "<WIM>");
+
+        let cyr_u16: Vec<u8> = "Привет, Windows 11!"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(decode_text_bytes(&cyr_u16), "Привет, Windows 11!");
+
+        let cjk_xml_u16: Vec<u8> = "<NAME>中文测试版</NAME>"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(decode_text_bytes(&cjk_xml_u16), "<NAME>中文测试版</NAME>");
+
+        let utf8_cyr = "Образ Windows 11 Профессиональная".as_bytes();
+        assert_eq!(
+            decode_text_bytes(utf8_cyr),
+            "Образ Windows 11 Профессиональная"
+        );
+
+        let cp1251_like = [0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2];
+        assert_eq!(
+            decode_text_bytes(&cp1251_like),
+            String::from_utf8_lossy(&cp1251_like)
+        );
 
         let binary_stub = [0x01, 0x00, 0x02, 0x00, 0xFF, 0xFF, 0xAA, 0xBB];
         assert_eq!(

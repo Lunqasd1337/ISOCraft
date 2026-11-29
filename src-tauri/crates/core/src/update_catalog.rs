@@ -1077,11 +1077,11 @@ where
 
         let _ = tokio::fs::remove_file(&hdr_path).await;
 
-        #[cfg(all(windows, not(test)))]
+        #[cfg(windows)]
         {
             let part_verify = part_path.clone();
             let sig_ok = tokio::task::spawn_blocking(move || {
-                crate::env::verify_microsoft_authenticode(&part_verify)
+                crate::authenticode::verify_microsoft_authenticode(&part_verify)
             })
             .await
             .unwrap_or(false);
