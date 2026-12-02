@@ -474,6 +474,10 @@ export function FeaturesScreen({
                       onChangeFeaturesQueue((prev) => ({
                         ...prev,
                         limitAccess: val,
+                        featureOverrides: cloneSafeOverrides(
+                          prev.featureOverrides,
+                          (v) => ({ ...v, limitAccess: val })
+                        ),
                         capabilityOverrides: cloneSafeOverrides(
                           prev.capabilityOverrides,
                           (v) => ({ ...v, limitAccess: val })

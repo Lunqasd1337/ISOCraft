@@ -14,6 +14,7 @@ use isocraft_core::env::{
     find_explorer, find_pnputil, find_tar, find_winsqlite3, strip_windows_verbatim_prefix,
 };
 use isocraft_core::files::{FileScanResult, scan_custom_file_path as core_scan_custom_file_path};
+use isocraft_core::fs_utils::is_unc_or_device_path;
 use isocraft_core::image::{
     ImageInspectionResult, SourceKind, inspect_image as core_inspect_image,
 };
@@ -39,12 +40,12 @@ use isocraft_core::storage::{
     WorkspaceStorageStats, clear_workspace_storage as core_clear_workspace_storage,
     compute_workspace_storage_stats,
 };
-use isocraft_core::updates::{
-    CatalogDownloadResult, CatalogUpdateEntry, UpdateScanInfo,
+use isocraft_core::update_catalog::{
+    CatalogDownloadResult, CatalogUpdateEntry,
     download_catalog_update as core_download_catalog_update,
-    inspect_update_path as core_inspect_update_path,
     search_microsoft_catalog as core_search_microsoft_catalog,
 };
+use isocraft_core::updates::{UpdateScanInfo, inspect_update_path as core_inspect_update_path};
 use isocraft_core::winget_catalog::{
     DEFAULT_SEARCH_LIMIT, WingetSearchResponse, search_winget_catalog as core_search_winget_catalog,
 };
@@ -200,7 +201,7 @@ pub(crate) async fn export_diagnostics(
     tokio::task::spawn_blocking(move || {
         SessionLogger::export_diagnostics_from_entries(
             &entries,
-            &PathBuf::from(dest_path),
+            &PathBuf::from(dest_path.trim()),
             &workspace_dir,
         )
     })
@@ -232,9 +233,15 @@ pub(crate) async fn inspect_image(
         .map(PathBuf::from)
         .ok_or_else(|| "wimlib-imagex.exe not found. Run scripts/fetch-tools.ps1.".to_string())?;
 
-    log_and_emit(&state, &app, "info", format!("Inspecting image: {path}"));
+    let trimmed_path = path.trim().to_string();
+    log_and_emit(
+        &state,
+        &app,
+        "info",
+        format!("Inspecting image: {trimmed_path}"),
+    );
     let result = core_inspect_image(
-        &PathBuf::from(&path),
+        &PathBuf::from(&trimmed_path),
         &wimlib_path,
         Some(&state.process_guard),
     )
@@ -305,7 +312,7 @@ pub(crate) async fn load_image_catalog(
     let res = core_load_catalog(
         &dism_path,
         &wimlib_path,
-        &PathBuf::from(&source_path),
+        &PathBuf::from(source_path.trim()),
         &source_kind,
         index,
         &workspace_dir,
@@ -327,6 +334,14 @@ pub(crate) async fn load_image_catalog(
 pub(crate) async fn scan_appx_dependencies(
     paths: Vec<String>,
 ) -> Result<DependencyScanResult, String> {
+    for raw in &paths {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && is_unc_or_device_path(Path::new(trimmed)) {
+            return Err(format!(
+                "UNC network or device paths are not allowed for '{trimmed}'."
+            ));
+        }
+    }
     tokio::task::spawn_blocking(move || core_scan_deps(&paths))
         .await
         .map_err(|e| format!("Dependency scan task failed: {e}"))
@@ -334,7 +349,7 @@ pub(crate) async fn scan_appx_dependencies(
 
 #[tauri::command]
 pub(crate) async fn scan_update_path(path: String) -> Result<UpdateScanInfo, String> {
-    tokio::task::spawn_blocking(move || core_inspect_update_path(&PathBuf::from(path)))
+    tokio::task::spawn_blocking(move || core_inspect_update_path(&PathBuf::from(path.trim())))
         .await
         .map_err(|e| format!("Update scan task failed: {e}"))?
 }
@@ -478,7 +493,7 @@ pub(crate) async fn cancel_catalog_download(
 
 #[tauri::command]
 pub(crate) async fn scan_driver_folder(path: String) -> Result<DriverScanResult, String> {
-    tokio::task::spawn_blocking(move || core_scan_driver_path(&PathBuf::from(path)))
+    tokio::task::spawn_blocking(move || core_scan_driver_path(&PathBuf::from(path.trim())))
         .await
         .map_err(|e| format!("Driver scan task failed: {e}"))?
 }
@@ -621,14 +636,14 @@ pub(crate) async fn cancel_driver_export(
 
 #[tauri::command]
 pub(crate) async fn scan_custom_file_path(path: String) -> Result<FileScanResult, String> {
-    tokio::task::spawn_blocking(move || core_scan_custom_file_path(&PathBuf::from(path)))
+    tokio::task::spawn_blocking(move || core_scan_custom_file_path(&PathBuf::from(path.trim())))
         .await
         .map_err(|e| format!("File scan task failed: {e}"))?
 }
 
 #[tauri::command]
 pub(crate) async fn scan_post_setup_file(path: String) -> Result<PostSetupFileScanResult, String> {
-    tokio::task::spawn_blocking(move || core_scan_post_setup_file(&PathBuf::from(path)))
+    tokio::task::spawn_blocking(move || core_scan_post_setup_file(&PathBuf::from(path.trim())))
         .await
         .map_err(|e| format!("Post-Setup file scan task failed: {e}"))?
 }
@@ -710,14 +725,14 @@ pub(crate) async fn search_winget_packages(
 
 #[tauri::command]
 pub(crate) async fn preview_reg_file(path: String) -> Result<RegFilePreview, String> {
-    tokio::task::spawn_blocking(move || core_preview_reg_file(&PathBuf::from(path)))
+    tokio::task::spawn_blocking(move || core_preview_reg_file(&PathBuf::from(path.trim())))
         .await
         .map_err(|e| format!("Registry preview task failed: {e}"))?
 }
 
 #[tauri::command]
 pub(crate) async fn validate_autounattend(path: String) -> Result<AutounattendValidation, String> {
-    tokio::task::spawn_blocking(move || core_validate_autounattend(&PathBuf::from(path)))
+    tokio::task::spawn_blocking(move || core_validate_autounattend(&PathBuf::from(path.trim())))
         .await
         .map_err(|e| format!("Autounattend validation task failed: {e}"))
 }
@@ -729,7 +744,7 @@ pub(crate) async fn export_preset(
     path: String,
     preset: StudioPreset,
 ) -> Result<String, String> {
-    let path_clone = path.clone();
+    let path_clone = path.trim().to_string();
     let saved = tokio::task::spawn_blocking(move || {
         export_preset_to_file(&PathBuf::from(&path_clone), preset)
     })
@@ -745,7 +760,7 @@ pub(crate) async fn import_preset(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<PresetImportResult, String> {
-    let path_clone = path.clone();
+    let path_clone = path.trim().to_string();
     let res =
         tokio::task::spawn_blocking(move || import_preset_from_file(&PathBuf::from(&path_clone)))
             .await

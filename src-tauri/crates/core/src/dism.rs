@@ -8,7 +8,7 @@ use crate::image::{
     MountedIsoGuard, SourceKind, clear_readonly_recursive, locate_install_image_in_root,
     run_powershell_script_with_env,
 };
-use crate::process::ProcessGuard;
+use crate::process::{CommandOutput, ProcessGuard, run_tracked_command};
 use crate::registry_services::read_offline_services_from_mount;
 use crate::services::{WindowsServiceInfo, build_services_from_raw, reclassify_services};
 use crate::wim::{export_single_edition, mount_wim, unmount_wim};
@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::UNIX_EPOCH;
 
-const JSON_BEGIN_MARKER: &str = "___ISOCRAFT_JSON_BEGIN___";
-const JSON_END_MARKER: &str = "___ISOCRAFT_JSON_END___";
+pub(crate) const JSON_BEGIN_MARKER: &str = "___ISOCRAFT_JSON_BEGIN___";
+pub(crate) const JSON_END_MARKER: &str = "___ISOCRAFT_JSON_END___";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -339,7 +339,7 @@ pub async fn query_mounted_catalog_bundle_tracked(
            @{{N='OriginalFileName';E={{if($_.OriginalFileName){{$_.OriginalFileName.ToString()}}else{{''}}}}}}, \
            @{{N='ClassName';E={{if($_.ClassName){{$_.ClassName.ToString()}}else{{''}}}}}}, \
            @{{N='ProviderName';E={{if($_.ProviderName){{$_.ProviderName.ToString()}}else{{''}}}}}}, \
-           @{{N='Date';E={{if($_.Date){{$_.Date.ToString('yyyy-MM-dd')}}else{{''}}}}}}, \
+           @{{N='Date';E={{if($_.Date -is [datetime]){{$_.Date.ToString('yyyy-MM-dd')}}elseif($_.Date){{$_.Date.ToString()}}else{{''}}}}}}, \
            @{{N='Version';E={{if($_.Version){{$_.Version.ToString()}}else{{''}}}}}}, \
            @{{N='BootCritical';E={{[bool]$_.BootCritical}}}}); \
          $bundle = [PSCustomObject]@{{ Appx = $appx; Features = $feats; Capabilities = $caps; Drivers = $drvs }}; \
@@ -355,6 +355,45 @@ pub async fn query_mounted_catalog_bundle_tracked(
     .await?;
     let json = extract_framed_json(&raw)?;
     parse_ps_catalog_bundle_json(json)
+}
+
+pub(crate) async fn run_dism_command<F>(
+    dism_path: &Path,
+    args: &[String],
+    guard: Option<&ProcessGuard>,
+    mut on_log: F,
+) -> Result<CommandOutput, String>
+where
+    F: FnMut(&str) + Send,
+{
+    run_tracked_command(&dism_path.to_string_lossy(), args, None, guard, |l| {
+        if !l.trim().is_empty() {
+            on_log(l);
+        }
+    })
+    .await
+}
+
+pub(crate) async fn run_dism_step<F>(
+    dism_path: &Path,
+    args: &[String],
+    error_prefix: &str,
+    guard: Option<&ProcessGuard>,
+    on_log: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) + Send,
+{
+    let out = run_dism_command(dism_path, args, guard, on_log).await?;
+    if out.exit_code != 0 {
+        return Err(format!(
+            "{error_prefix} (exit {}): {} {}",
+            out.exit_code,
+            out.stdout.trim(),
+            out.stderr.trim()
+        ));
+    }
+    Ok(())
 }
 
 struct TempFileGuard {

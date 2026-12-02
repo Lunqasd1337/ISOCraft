@@ -1,12 +1,14 @@
+use crate::dism::{JSON_BEGIN_MARKER, JSON_END_MARKER, extract_framed_json, run_dism_step};
 use crate::fs_utils::{
     is_path_overlapping_dir, is_symlink_or_reparse, is_unc_or_device_path,
-    normalize_path_for_prefix,
+    normalize_path_for_prefix, system_windows_dir,
 };
 use crate::image::run_powershell_script_with_env;
 use crate::process::{ProcessGuard, run_tracked_command};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +80,20 @@ pub struct HostDriverExportResult {
     pub combined_scan: Option<DriverScanResult>,
 }
 
+fn deserialize_opt_string_flexible<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(val.and_then(|v| match v {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        other => Some(other.to_string()),
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub(crate) struct RawPsDriver {
@@ -85,7 +101,9 @@ pub(crate) struct RawPsDriver {
     pub original_file_name: Option<String>,
     pub class_name: Option<String>,
     pub provider_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_flexible")]
     pub date: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_flexible")]
     pub version: Option<String>,
     #[serde(default)]
     pub boot_critical: bool,
@@ -149,6 +167,17 @@ pub fn is_valid_published_inf_name(name: &str) -> bool {
         return false;
     };
     !middle.is_empty() && middle.len() <= 6 && middle.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn published_inf_subdir_name(pub_name: &str) -> Result<String, String> {
+    let trimmed = pub_name.trim();
+    if !is_valid_published_inf_name(trimmed) {
+        return Err(format!(
+            "Invalid OEM driver published name '{pub_name}'. Expected format like oem12.inf."
+        ));
+    }
+    let stem = &trimmed[..trimmed.len() - 4];
+    Ok(stem.to_ascii_lowercase())
 }
 
 pub(crate) fn map_raw_drivers(raw: Vec<RawPsDriver>) -> Vec<InstalledDriverInfo> {
@@ -216,18 +245,23 @@ pub fn parse_ps_drivers_json(json_str: &str) -> Result<Vec<InstalledDriverInfo>,
 pub async fn list_host_drivers(
     guard: Option<&ProcessGuard>,
 ) -> Result<Vec<InstalledDriverInfo>, String> {
-    let script = "Import-Module Dism -ErrorAction Stop; \
-         $items = @(Get-WindowsDriver -Online | Select-Object \
-           @{N='Driver';E={if($_.Driver){$_.Driver.ToString()}else{''}}}, \
-           @{N='OriginalFileName';E={if($_.OriginalFileName){$_.OriginalFileName.ToString()}else{''}}}, \
-           @{N='ClassName';E={if($_.ClassName){$_.ClassName.ToString()}else{''}}}, \
-           @{N='ProviderName';E={if($_.ProviderName){$_.ProviderName.ToString()}else{''}}}, \
-           @{N='Date';E={if($_.Date){$_.Date.ToString('yyyy-MM-dd')}else{''}}}, \
-           @{N='Version';E={if($_.Version){$_.Version.ToString()}else{''}}}, \
-           @{N='BootCritical';E={[bool]$_.BootCritical}}); \
-         ConvertTo-Json -InputObject $items -Depth 4 -Compress";
-    let json = run_powershell_script_with_env(script, &[], guard).await?;
-    parse_ps_drivers_json(&json)
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; Import-Module Dism -ErrorAction Stop; \
+         $items = @(Get-WindowsDriver -Online -ErrorAction Stop | Select-Object \
+           @{{N='Driver';E={{if($_.Driver){{$_.Driver.ToString()}}else{{''}}}}}}, \
+           @{{N='OriginalFileName';E={{if($_.OriginalFileName){{$_.OriginalFileName.ToString()}}else{{''}}}}}}, \
+           @{{N='ClassName';E={{if($_.ClassName){{$_.ClassName.ToString()}}else{{''}}}}}}, \
+           @{{N='ProviderName';E={{if($_.ProviderName){{$_.ProviderName.ToString()}}else{{''}}}}}}, \
+           @{{N='Date';E={{if($_.Date -is [datetime]){{$_.Date.ToString('yyyy-MM-dd')}}elseif($_.Date){{$_.Date.ToString()}}else{{''}}}}}}, \
+           @{{N='Version';E={{if($_.Version){{$_.Version.ToString()}}else{{''}}}}}}, \
+           @{{N='BootCritical';E={{[bool]$_.BootCritical}}}}); \
+         Write-Output '{JSON_BEGIN_MARKER}'; \
+         Write-Output (ConvertTo-Json -InputObject $items -Depth 4 -Compress); \
+         Write-Output '{JSON_END_MARKER}'"
+    );
+    let raw = run_powershell_script_with_env(&script, &[], guard).await?;
+    let json = extract_framed_json(&raw)?;
+    parse_ps_drivers_json(json)
 }
 
 pub fn validate_driver_export_dir(path: &Path, session_dir: Option<&Path>) -> Result<(), String> {
@@ -276,6 +310,31 @@ pub fn validate_driver_export_dir(path: &Path, session_dir: Option<&Path>) -> Re
             path.display()
         ));
     }
+    for ancestor in normalized.ancestors() {
+        if ancestor.parent().is_none() {
+            break;
+        }
+        if let Ok(meta) = fs::symlink_metadata(ancestor) {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Symbolic links and junctions are not supported for driver export destination: '{}'",
+                    path.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Driver export destination '{}' points to an existing file.",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if is_path_overlapping_dir(path, &system_windows_dir()) {
+        return Err(format!(
+            "Windows directory cannot be used as driver export destination: '{}'",
+            path.display()
+        ));
+    }
     for sys_env in ["SystemRoot", "WINDIR"] {
         if let Some(val) = std::env::var_os(sys_env) {
             let sys_path = PathBuf::from(val);
@@ -298,6 +357,12 @@ fn is_inf_file(path: &Path) -> bool {
 }
 
 pub fn scan_driver_path(path: &Path) -> Result<DriverScanResult, String> {
+    if is_unc_or_device_path(path) {
+        return Err(format!(
+            "UNC network or device paths are not allowed for '{}'.",
+            path.display()
+        ));
+    }
     let top_meta = fs::symlink_metadata(path)
         .map_err(|_| format!("Driver path does not exist: {}", path.display()))?;
     if is_symlink_or_reparse(&top_meta) {
@@ -383,12 +448,13 @@ pub fn build_add_driver_args(
     log_path: &Path,
     item: &DriverQueueItem,
 ) -> Vec<String> {
+    let drv_path = item.path.trim();
     let mut args = vec![
         "/English".to_string(),
         format!("/LogPath:{}", log_path.display()),
         format!("/Image:{}", mount_dir.display()),
         "/Add-Driver".to_string(),
-        format!("/Driver:{}", item.path),
+        format!("/Driver:{drv_path}"),
     ];
 
     // DISM returns error 87 if /Recurse is passed for a single .inf file
@@ -414,29 +480,20 @@ pub async fn inject_driver<F>(
 where
     F: FnMut(&str) + Send,
 {
+    let drv_path = item.path.trim();
     let args = build_add_driver_args(mount_dir, log_path, item);
     on_log(&format!(
-        "Injecting driver(s) into {target_label}: {}",
-        item.path
+        "Injecting driver(s) into {target_label}: {drv_path}"
     ));
 
-    let out = run_tracked_command(&dism_path.to_string_lossy(), &args, None, guard, |l| {
-        if !l.trim().is_empty() {
-            on_log(l);
-        }
-    })
-    .await?;
-
-    if out.exit_code != 0 {
-        return Err(format!(
-            "Failed injecting driver '{}' into {target_label} (exit {}): {} {}",
-            item.path,
-            out.exit_code,
-            out.stdout.trim(),
-            out.stderr.trim()
-        ));
-    }
-    Ok(())
+    run_dism_step(
+        dism_path,
+        &args,
+        &format!("Failed injecting driver '{drv_path}' into {target_label}"),
+        guard,
+        on_log,
+    )
+    .await
 }
 
 pub fn build_remove_driver_args(
@@ -470,27 +527,74 @@ pub async fn remove_driver<F>(
 where
     F: FnMut(&str) + Send,
 {
-    let args = build_remove_driver_args(mount_dir, log_path, published_name)?;
-    on_log(&format!(
-        "Removing driver '{published_name}' from install.wim..."
-    ));
+    let trimmed = published_name.trim();
+    let args = build_remove_driver_args(mount_dir, log_path, trimmed)?;
+    on_log(&format!("Removing driver '{trimmed}' from install.wim..."));
 
-    let out = run_tracked_command(&dism_path.to_string_lossy(), &args, None, guard, |l| {
-        if !l.trim().is_empty() {
-            on_log(l);
+    run_dism_step(
+        dism_path,
+        &args,
+        &format!("Failed removing driver '{trimmed}' from install.wim"),
+        guard,
+        on_log,
+    )
+    .await
+}
+
+pub(crate) fn ensure_safe_export_subdir(dir: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) {
+                return Err(format!(
+                    "Symbolic links and junctions are not supported for driver export destination: '{}'",
+                    dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Driver export destination '{}' points to an existing file.",
+                    dir.display()
+                ));
+            }
+            Ok(false)
         }
-    })
-    .await?;
-
-    if out.exit_code != 0 {
-        return Err(format!(
-            "Failed removing driver '{published_name}' from install.wim (exit {}): {} {}",
-            out.exit_code,
-            out.stdout.trim(),
-            out.stderr.trim()
-        ));
+        Err(e) if e.kind() == ErrorKind::NotFound => match fs::create_dir(dir) {
+            Ok(()) => Ok(true),
+            Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(dir).map_err(|me| {
+                    format!(
+                        "Failed inspecting driver export folder '{}': {me}",
+                        dir.display()
+                    )
+                })?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err(format!(
+                        "Symbolic links and junctions are not supported for driver export destination: '{}'",
+                        dir.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Driver export destination '{}' points to an existing file.",
+                        dir.display()
+                    ));
+                }
+                Ok(false)
+            }
+            Err(ce) => Err(format!(
+                "Failed creating driver export folder '{}': {ce}",
+                dir.display()
+            )),
+        },
+        Err(e) => Err(format!(
+            "Failed inspecting driver export folder '{}': {e}",
+            dir.display()
+        )),
     }
-    Ok(())
+}
+
+fn is_non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_dir())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -513,33 +617,33 @@ where
 
     let mut category_by_pub: HashMap<String, String> = HashMap::new();
     for d in host_drivers {
-        category_by_pub.insert(d.published_name.to_ascii_lowercase(), d.category.clone());
+        category_by_pub.insert(
+            d.published_name.trim().to_ascii_lowercase(),
+            d.category.clone(),
+        );
     }
 
-    let selected_names: Vec<String> = if req.export_all {
+    let raw_candidates: Vec<String> = if req.export_all {
         host_drivers
             .iter()
             .map(|d| d.published_name.clone())
             .collect()
     } else {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for name in &req.published_names {
-            let trimmed = name.trim();
-            if !is_valid_published_inf_name(trimmed) {
-                return Err(format!(
-                    "Invalid OEM driver published name '{name}'. Expected format like oem12.inf."
-                ));
-            }
-            let key = trimmed.to_ascii_lowercase();
-            if seen.insert(key) {
-                out.push(trimmed.to_string());
-            }
-        }
-        out
+        req.published_names.clone()
     };
 
-    if selected_names.is_empty() {
+    let mut seen = HashSet::new();
+    let mut selected_entries: Vec<(String, String)> = Vec::new();
+    for name in &raw_candidates {
+        let sub_name = published_inf_subdir_name(name)?;
+        let trimmed = name.trim();
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            selected_entries.push((trimmed.to_string(), sub_name));
+        }
+    }
+
+    if selected_entries.is_empty() {
         return Err("No host drivers selected for export.".to_string());
     }
 
@@ -557,7 +661,7 @@ where
         ));
         on_progress(DriverExportProgress {
             current: 0,
-            total: selected_names.len(),
+            total: selected_entries.len(),
             driver_name: "*".to_string(),
         });
         let args = vec![
@@ -566,28 +670,22 @@ where
             "/Export-Driver".to_string(),
             format!("/Destination:{}", dest_root.display()),
         ];
-        let out = run_tracked_command(&dism_path.to_string_lossy(), &args, None, guard, |l| {
-            if !l.trim().is_empty() {
-                on_log(l);
-            }
-        })
+        run_dism_step(
+            dism_path,
+            &args,
+            "Failed exporting host drivers via DISM",
+            guard,
+            &mut on_log,
+        )
         .await?;
-        if out.exit_code != 0 {
-            return Err(format!(
-                "Failed exporting host drivers via DISM (exit {}): {} {}",
-                out.exit_code,
-                out.stdout.trim(),
-                out.stderr.trim()
-            ));
-        }
 
         let scan_path_clone = dest_root.clone();
         let combined_scan = tokio::task::spawn_blocking(move || scan_driver_path(&scan_path_clone))
             .await
             .map_err(|e| format!("Driver scan task failed: {e}"))??;
         on_progress(DriverExportProgress {
-            current: selected_names.len(),
-            total: selected_names.len(),
+            current: selected_entries.len(),
+            total: selected_entries.len(),
             driver_name: "*".to_string(),
         });
 
@@ -607,9 +705,9 @@ where
     let mut other_used = false;
     let mut exported_count = 0usize;
     let mut failed: Vec<String> = Vec::new();
-    let total = selected_names.len();
+    let total = selected_entries.len();
 
-    for (idx, pub_name) in selected_names.iter().enumerate() {
+    for (idx, (pub_name, sub_name)) in selected_entries.iter().enumerate() {
         if let Some(g) = guard
             && g.is_cancel_requested()
         {
@@ -637,18 +735,19 @@ where
             &other_root
         };
 
-        let stem = pub_name.trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
-        let sub_name = pub_name
-            .strip_suffix(".inf")
-            .or_else(|| pub_name.strip_suffix(".INF"))
-            .unwrap_or(stem);
+        if target_base != &dest_root {
+            let base_clone = target_base.clone();
+            tokio::task::spawn_blocking(move || ensure_safe_export_subdir(&base_clone))
+                .await
+                .map_err(|e| format!("Driver export folder task failed: {e}"))??;
+        }
+
         let driver_dest = target_base.join(sub_name);
-        tokio::fs::create_dir_all(&driver_dest).await.map_err(|e| {
-            format!(
-                "Failed creating driver export folder '{}': {e}",
-                driver_dest.display()
-            )
-        })?;
+        let driver_dest_clone = driver_dest.clone();
+        let created_by_us =
+            tokio::task::spawn_blocking(move || ensure_safe_export_subdir(&driver_dest_clone))
+                .await
+                .map_err(|e| format!("Driver export folder task failed: {e}"))??;
 
         on_log(&format!(
             "Exporting host driver {pub_name} ({cat}) -> {}",
@@ -678,7 +777,9 @@ where
                 "Warning: failed exporting {pub_name} (exit {}): {reason}",
                 out.exit_code
             ));
-            let _ = tokio::fs::remove_dir_all(&driver_dest).await;
+            if created_by_us {
+                let _ = tokio::fs::remove_dir_all(&driver_dest).await;
+            }
             failed.push(format!("{pub_name}: {reason}"));
         }
     }
@@ -687,7 +788,7 @@ where
         return Err("Failed exporting any selected host drivers.".to_string());
     }
 
-    let storage_scan = if storage_used && storage_root.is_dir() {
+    let storage_scan = if storage_used && is_non_symlink_dir(&storage_root) {
         let p = storage_root.clone();
         tokio::task::spawn_blocking(move || scan_driver_path(&p).ok())
             .await
@@ -696,7 +797,7 @@ where
         None
     };
 
-    let other_scan = if other_used && other_root.is_dir() {
+    let other_scan = if other_used && is_non_symlink_dir(&other_root) {
         let p = other_root.clone();
         tokio::task::spawn_blocking(move || scan_driver_path(&p).ok())
             .await
@@ -705,7 +806,7 @@ where
         None
     };
 
-    let combined_scan = if !req.auto_split_storage {
+    let combined_scan = if !req.auto_split_storage && is_non_symlink_dir(&dest_root) {
         let p = dest_root.clone();
         tokio::task::spawn_blocking(move || scan_driver_path(&p).ok())
             .await
@@ -893,5 +994,71 @@ mod tests {
             assert!(validate_driver_export_dir(&PathBuf::from(sys), Some(sess)).is_err());
         }
         assert!(validate_driver_export_dir(Path::new(r"D:\ExportedDrivers"), Some(sess)).is_ok());
+    }
+
+    #[test]
+    fn parses_non_datetime_driver_date_and_supports_mixed_case_inf() {
+        assert_eq!(published_inf_subdir_name("oem12.Inf").unwrap(), "oem12");
+        assert_eq!(published_inf_subdir_name("  OEM4.INF ").unwrap(), "oem4");
+        assert!(published_inf_subdir_name(r"..\evil.inf").is_err());
+
+        let json = r#"[
+          {
+            "Driver": "oem7.inf",
+            "OriginalFileName": "nvme.inf",
+            "ClassName": "SCSIAdapter",
+            "ProviderName": "Contoso",
+            "Date": 20250101,
+            "Version": "1.0.0.0",
+            "BootCritical": false
+          },
+          {
+            "Driver": "oem8.inf",
+            "OriginalFileName": "net.inf",
+            "ClassName": "Net",
+            "ProviderName": "Contoso",
+            "Date": "02/14/2025 00:00:00",
+            "Version": "2.0",
+            "BootCritical": false
+          }
+        ]"#;
+        let parsed = parse_ps_drivers_json(json).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].date, "02/14/2025 00:00:00");
+        assert_eq!(parsed[1].date, "20250101");
+    }
+
+    #[test]
+    fn ensure_safe_export_subdir_tracks_ownership_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!("w11_drv_sub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let preexisting = base.join("oem1");
+        fs::create_dir_all(&preexisting).unwrap();
+        assert!(!ensure_safe_export_subdir(&preexisting).unwrap());
+
+        let fresh = base.join("oem2");
+        assert!(ensure_safe_export_subdir(&fresh).unwrap());
+        assert!(fresh.is_dir());
+
+        let file_collision = base.join("oem3");
+        fs::write(&file_collision, b"not a dir").unwrap();
+        assert!(ensure_safe_export_subdir(&file_collision).is_err());
+
+        #[cfg(windows)]
+        {
+            let outside = base.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let link_dir = base.join("oem_link");
+            if std::os::windows::fs::symlink_dir(&outside, &link_dir).is_ok() {
+                assert!(ensure_safe_export_subdir(&link_dir).is_err());
+                assert!(validate_driver_export_dir(&link_dir.join("child"), None).is_err());
+            }
+        }
+
+        assert!(scan_driver_path(Path::new(r"\\server\share\drv.inf")).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
