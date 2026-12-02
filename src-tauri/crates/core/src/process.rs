@@ -103,6 +103,7 @@ mod job_impl {
 
 struct GuardState {
     active: bool,
+    background_mode: bool,
     generation: u64,
     active_kind: Option<OperationKind>,
     current_cancel: Arc<AtomicBool>,
@@ -133,6 +134,7 @@ impl GuardState {
     fn new() -> Self {
         Self {
             active: false,
+            background_mode: false,
             generation: 0,
             active_kind: None,
             current_cancel: Arc::new(AtomicBool::new(false)),
@@ -140,6 +142,20 @@ impl GuardState {
             tracked_pids: HashMap::new(),
             #[cfg(windows)]
             active_job: None,
+        }
+    }
+
+    fn new_background() -> Self {
+        Self {
+            active: false,
+            background_mode: true,
+            generation: 0,
+            active_kind: None,
+            current_cancel: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
+            tracked_pids: HashMap::new(),
+            #[cfg(windows)]
+            active_job: job_impl::OwnedJobObject::create_kill_on_close().map(Arc::new),
         }
     }
 
@@ -155,9 +171,21 @@ impl GuardState {
                 fallback_pids.push(pid);
             }
         }
+        #[cfg(windows)]
+        let job = if self.background_mode {
+            let old = self.active_job.take();
+            self.active_job = job_impl::OwnedJobObject::create_kill_on_close().map(Arc::new);
+            old
+        } else {
+            self.active_job.clone()
+        };
+        if self.background_mode {
+            self.current_cancel = Arc::new(AtomicBool::new(false));
+            self.cancel_notify = Arc::new(Notify::new());
+        }
         KillPlan {
             #[cfg(windows)]
-            job: self.active_job.clone(),
+            job,
             job_pids,
             fallback_pids,
         }
@@ -194,6 +222,15 @@ impl ProcessGuard {
         }
     }
 
+    /// Creates a non-exclusive process guard for concurrent background tasks (such as catalog
+    /// searches) backed by a persistent kill-on-close Windows Job Object.
+    pub fn new_background() -> Self {
+        Self {
+            state: Mutex::new(GuardState::new_background()),
+            idle_notify: Notify::new(),
+        }
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, GuardState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -224,7 +261,7 @@ impl ProcessGuard {
 
     pub fn try_enter_busy_for(&self, kind: OperationKind) -> Option<BusyScope<'_>> {
         let mut state = self.lock_state();
-        if state.active {
+        if state.active || state.background_mode {
             return None;
         }
         state.active = true;
@@ -651,6 +688,58 @@ where
     }
 }
 
+async fn read_strict_limited_bytes<R>(mut reader: R, max_bytes: usize) -> Result<CappedBytes, usize>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut chunk = [0u8; 8192];
+    let mut bytes = Vec::new();
+
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if bytes.len().saturating_add(n) > max_bytes {
+                    return Err(max_bytes);
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+        }
+    }
+
+    Ok(CappedBytes {
+        bytes,
+        truncated: false,
+    })
+}
+
+async fn read_optional_strict_bytes<R>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> Result<CappedBytes, usize>
+where
+    R: AsyncRead + Unpin,
+{
+    match reader {
+        Some(r) => read_strict_limited_bytes(r, max_bytes).await,
+        None => Ok(CappedBytes {
+            bytes: Vec::new(),
+            truncated: false,
+        }),
+    }
+}
+
+async fn wait_for_either_cancel(
+    guard_signal: Option<&(Arc<AtomicBool>, Arc<Notify>)>,
+    extra_cancel: Option<&(Arc<AtomicBool>, Arc<Notify>)>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_for_cancel(guard_signal) => true,
+        _ = wait_for_cancel(extra_cancel) => false,
+    }
+}
+
 pub async fn run_tracked_command<F>(
     program: &str,
     args: &[String],
@@ -754,39 +843,148 @@ pub async fn run_tracked_command_raw_with_env(
     envs: &[(&str, &std::ffi::OsStr)],
     guard: Option<&ProcessGuard>,
 ) -> Result<RawCommandOutput, String> {
+    run_tracked_command_raw_inner(program, args, current_dir, envs, guard, None, None).await
+}
+
+/// Runs a tracked command and aborts immediately (terminating the child process tree)
+/// if stdout exceeds `max_stdout_bytes`.
+pub async fn run_tracked_command_raw_limited(
+    program: &str,
+    args: &[String],
+    current_dir: Option<&Path>,
+    guard: Option<&ProcessGuard>,
+    max_stdout_bytes: usize,
+) -> Result<RawCommandOutput, String> {
+    run_tracked_command_raw_inner(
+        program,
+        args,
+        current_dir,
+        &[],
+        guard,
+        None,
+        Some(max_stdout_bytes),
+    )
+    .await
+}
+
+/// Runs a tracked command that can be cancelled either by `guard` or by a per-call
+/// `extra_cancel` signal (such as a download size monitor).
+pub async fn run_tracked_command_raw_cancellable(
+    program: &str,
+    args: &[String],
+    current_dir: Option<&Path>,
+    guard: Option<&ProcessGuard>,
+    extra_cancel: Option<&(Arc<AtomicBool>, Arc<Notify>)>,
+) -> Result<RawCommandOutput, String> {
+    run_tracked_command_raw_inner(program, args, current_dir, &[], guard, extra_cancel, None).await
+}
+
+async fn run_tracked_command_raw_inner(
+    program: &str,
+    args: &[String],
+    current_dir: Option<&Path>,
+    envs: &[(&str, &std::ffi::OsStr)],
+    guard: Option<&ProcessGuard>,
+    extra_cancel: Option<&(Arc<AtomicBool>, Arc<Notify>)>,
+    strict_stdout_limit: Option<usize>,
+) -> Result<RawCommandOutput, String> {
+    if is_cancelled(extra_cancel) {
+        return Err("Operation aborted locally.".to_string());
+    }
+
     let mut spawned = spawn_tracked_child(program, args, current_dir, envs, guard).await?;
+    if is_cancelled(extra_cancel) {
+        terminate_child(&mut spawned.child, spawned.child_pid).await;
+        return Err("Operation aborted locally.".to_string());
+    }
 
     let stdout_handle = spawned.child.stdout.take();
     let stderr_handle = spawned.child.stderr.take();
 
-    let read_result = {
-        let cancel_fut = wait_for_cancel(spawned.cancel_signal.as_ref());
+    enum ReadOutcome {
+        Done(CappedBytes, CappedBytes),
+        StdoutExceeded(usize),
+        GuardCancelled,
+        ExtraCancelled,
+    }
+
+    let outcome = {
+        let cancel_fut = wait_for_either_cancel(spawned.cancel_signal.as_ref(), extra_cancel);
         tokio::pin!(cancel_fut);
 
         tokio::select! {
             biased;
-            _ = &mut cancel_fut => None,
+            by_guard = &mut cancel_fut => {
+                if by_guard {
+                    ReadOutcome::GuardCancelled
+                } else {
+                    ReadOutcome::ExtraCancelled
+                }
+            }
             res = async {
-                tokio::join!(
-                    read_optional_capped_bytes(stdout_handle, MAX_STDOUT_CAPTURE_BYTES),
-                    read_optional_capped_bytes(stderr_handle, MAX_STDERR_CAPTURE_BYTES),
-                )
-            } => Some(res),
+                if let Some(limit) = strict_stdout_limit {
+                    match tokio::try_join!(
+                        read_optional_strict_bytes(stdout_handle, limit),
+                        async {
+                            Ok::<CappedBytes, usize>(
+                                read_optional_capped_bytes(stderr_handle, MAX_STDERR_CAPTURE_BYTES)
+                                    .await,
+                            )
+                        }
+                    ) {
+                        Ok((out, err)) => ReadOutcome::Done(out, err),
+                        Err(limit) => ReadOutcome::StdoutExceeded(limit),
+                    }
+                } else {
+                    let (out, err) = tokio::join!(
+                        read_optional_capped_bytes(stdout_handle, MAX_STDOUT_CAPTURE_BYTES),
+                        read_optional_capped_bytes(stderr_handle, MAX_STDERR_CAPTURE_BYTES),
+                    );
+                    ReadOutcome::Done(out, err)
+                }
+            } => res,
         }
     };
 
-    let Some((stdout_res, stderr_res)) = read_result else {
-        terminate_child(&mut spawned.child, spawned.child_pid).await;
-        return Err(CANCELLED_ERR.to_string());
+    let (stdout_res, stderr_res) = match outcome {
+        ReadOutcome::Done(out, err) => (out, err),
+        ReadOutcome::StdoutExceeded(limit) => {
+            terminate_child(&mut spawned.child, spawned.child_pid).await;
+            return Err(format!(
+                "Response size exceeded maximum allowed limit of {limit} bytes."
+            ));
+        }
+        ReadOutcome::GuardCancelled => {
+            terminate_child(&mut spawned.child, spawned.child_pid).await;
+            return Err(CANCELLED_ERR.to_string());
+        }
+        ReadOutcome::ExtraCancelled => {
+            terminate_child(&mut spawned.child, spawned.child_pid).await;
+            return Err("Operation aborted locally.".to_string());
+        }
     };
 
-    let status = wait_child_cancellable(
-        &mut spawned.child,
-        spawned.child_pid,
-        program,
-        spawned.cancel_signal.as_ref(),
-    )
-    .await?;
+    let status = tokio::select! {
+        biased;
+        by_guard = wait_for_either_cancel(spawned.cancel_signal.as_ref(), extra_cancel) => {
+            terminate_child(&mut spawned.child, spawned.child_pid).await;
+            return Err(if by_guard {
+                CANCELLED_ERR.to_string()
+            } else {
+                "Operation aborted locally.".to_string()
+            });
+        }
+        res = spawned.child.wait() => {
+            res.map_err(|e| format!("Failed waiting for '{program}': {e}"))?
+        }
+    };
+
+    if is_cancelled(spawned.cancel_signal.as_ref()) {
+        return Err(CANCELLED_ERR.to_string());
+    }
+    if is_cancelled(extra_cancel) {
+        return Err("Operation aborted locally.".to_string());
+    }
 
     Ok(RawCommandOutput {
         exit_code: status.code().unwrap_or(-1),
@@ -1187,6 +1385,95 @@ mod tests {
         .await;
 
         assert!(timed.is_err(), "expected timeout to drop command future");
+        assert_eq!(guard.tracked_pid_count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn background_guard_tracks_concurrent_processes_and_resets_after_kill() {
+        let guard = Arc::new(ProcessGuard::new_background());
+        assert!(!guard.is_busy());
+        assert!(guard.try_enter_busy().is_none());
+
+        let args1 = vec![
+            "-NoLogo".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            "Start-Sleep -Seconds 30".to_string(),
+        ];
+        let args2 = args1.clone();
+
+        let g1 = Arc::clone(&guard);
+        let t1 = tokio::spawn(async move {
+            run_tracked_command_raw("powershell.exe", &args1, None, Some(&g1)).await
+        });
+        let g2 = Arc::clone(&guard);
+        let t2 = tokio::spawn(async move {
+            run_tracked_command_raw("powershell.exe", &args2, None, Some(&g2)).await
+        });
+
+        // Wait briefly for both background commands to register PIDs
+        for _ in 0..40 {
+            if guard.tracked_pid_count() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(guard.tracked_pid_count() >= 1);
+
+        guard.kill_all_tracked_trees();
+        let r1 = tokio::time::timeout(Duration::from_secs(5), t1)
+            .await
+            .unwrap()
+            .unwrap();
+        let r2 = tokio::time::timeout(Duration::from_secs(5), t2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r1.is_err());
+        assert!(r2.is_err());
+        assert_eq!(guard.tracked_pid_count(), 0);
+        assert!(!guard.is_cancel_requested());
+
+        // Subsequent command on the same background guard succeeds cleanly
+        let ok_args = vec![
+            "-NoLogo".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            "Write-Output 'ok'".to_string(),
+        ];
+        let ok = run_tracked_command_raw("powershell.exe", &ok_args, None, Some(&guard))
+            .await
+            .unwrap();
+        assert_eq!(ok.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "ok");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_tracked_command_raw_limited_terminates_child_when_stdout_exceeds_limit() {
+        let guard = ProcessGuard::new_background();
+        let args = vec![
+            "-NoLogo".to_string(),
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-Command".to_string(),
+            "[Console]::Write('A' * 65536); Start-Sleep -Seconds 30".to_string(),
+        ];
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_tracked_command_raw_limited("powershell.exe", &args, None, Some(&guard), 1024),
+        )
+        .await
+        .expect("raw limited command timed out");
+
+        let err = match res {
+            Ok(_) => panic!("expected size limit error"),
+            Err(e) => e,
+        };
+        assert!(err.contains("exceeded maximum allowed limit"));
         assert_eq!(guard.tracked_pid_count(), 0);
     }
 }

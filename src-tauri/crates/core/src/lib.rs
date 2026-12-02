@@ -6,6 +6,7 @@ pub mod env;
 pub mod features;
 pub mod files;
 pub mod fs_utils;
+pub(crate) mod http;
 pub mod image;
 pub mod iso;
 pub mod logger;

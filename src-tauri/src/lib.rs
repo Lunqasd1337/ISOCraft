@@ -28,6 +28,7 @@ pub fn run() {
         settings: Mutex::new(initial_settings),
         logger: SessionLogger::new(),
         process_guard: ProcessGuard::new(),
+        background_process_guard: ProcessGuard::new_background(),
         winget_index_lock: std::sync::Arc::new(tokio::sync::RwLock::new(())),
     };
 
@@ -77,33 +78,36 @@ pub fn run() {
                             "Close requested while an image operation is running; prompting confirmation.",
                         );
                         let _ = app_handle.emit("close-requested-while-busy", ());
-                    } else if let Some(win) = app_handle.get_webview_window("main") {
-                        let maximized = win.is_maximized().unwrap_or(false);
-                        let logical_size = if !maximized {
-                            match (win.inner_size(), win.scale_factor()) {
-                                (Ok(phys), Ok(scale)) if scale > 0.0 => {
-                                    let w = ((phys.width as f64) / scale)
-                                        .round()
-                                        .clamp(920.0, 3840.0)
-                                        as u32;
-                                    let h = ((phys.height as f64) / scale)
-                                        .round()
-                                        .clamp(620.0, 2160.0)
-                                        as u32;
-                                    Some((w, h))
+                    } else {
+                        state.background_process_guard.kill_all_tracked_trees();
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let maximized = win.is_maximized().unwrap_or(false);
+                            let logical_size = if !maximized {
+                                match (win.inner_size(), win.scale_factor()) {
+                                    (Ok(phys), Ok(scale)) if scale > 0.0 => {
+                                        let w = ((phys.width as f64) / scale)
+                                            .round()
+                                            .clamp(920.0, 3840.0)
+                                            as u32;
+                                        let h = ((phys.height as f64) / scale)
+                                            .round()
+                                            .clamp(620.0, 2160.0)
+                                            as u32;
+                                        Some((w, h))
+                                    }
+                                    _ => None,
                                 }
-                                _ => None,
+                            } else {
+                                None
+                            };
+                            if let Ok(mut guard) = state.settings.lock() {
+                                guard.window_maximized = Some(maximized);
+                                if let Some((w, h)) = logical_size {
+                                    guard.window_width = Some(w);
+                                    guard.window_height = Some(h);
+                                }
+                                let _ = save_settings_to_disk(&guard);
                             }
-                        } else {
-                            None
-                        };
-                        if let Ok(mut guard) = state.settings.lock() {
-                            guard.window_maximized = Some(maximized);
-                            if let Some((w, h)) = logical_size {
-                                guard.window_width = Some(w);
-                                guard.window_height = Some(h);
-                            }
-                            let _ = save_settings_to_disk(&guard);
                         }
                     }
                 }
