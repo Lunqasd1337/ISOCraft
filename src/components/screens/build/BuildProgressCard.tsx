@@ -2,8 +2,8 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CheckCircle2, Circle, Download, Loader2, X } from "lucide-react";
 import { FluentReveal } from "../../FluentMotion";
-import { localizeBackendError } from "../../../utils/backendErrors";
-import type { BuildProgressEvent } from "../../../types/studio";
+import { localizeApiError } from "../../../utils/backendErrors";
+import type { BackendErrorValue, BuildProgressEvent } from "../../../types/studio";
 
 const PIPELINE_STEPS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 
@@ -18,14 +18,14 @@ function formatElapsedTime(totalSeconds: number): string {
 
 export type DiagStatus =
   | { ok: true; path: string }
-  | { ok: false; error: string }
+  | { ok: false; error: BackendErrorValue }
   | null;
 
 interface BuildProgressCardProps {
   buildProgress: BuildProgressEvent | null;
   buildStartedAt: number | null;
   cancellingBuild?: boolean;
-  cancelError?: string | null;
+  cancelError?: BackendErrorValue | null;
   diagStatus: DiagStatus;
   onDismissDiag: () => void;
   onExportDiagnostics: () => void;
@@ -172,7 +172,7 @@ export function BuildProgressCard({
                   path: diagStatus.path,
                 })
               : t("screens.build.diagnosticsExportError", {
-                  error: localizeBackendError(diagStatus.error),
+                  error: localizeApiError(diagStatus.error),
                 })}
           </span>
           <button
@@ -187,7 +187,7 @@ export function BuildProgressCard({
       )}
       {cancelError && (
         <div className="px-3 py-2 rounded-md text-[12px] bg-status-danger-bg text-status-danger break-words">
-          {localizeBackendError(cancelError)}
+          {localizeApiError(cancelError)}
         </div>
       )}
       <div className="flex items-center justify-end gap-2 pt-1">

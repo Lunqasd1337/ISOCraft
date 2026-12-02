@@ -1,4 +1,5 @@
 use crate::env::strip_windows_verbatim_prefix;
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{
     is_path_strictly_within_dir, is_symlink_or_reparse, is_windows_reserved_name,
     replace_file_atomic, write_file_atomic,
@@ -600,22 +601,27 @@ pub fn query_winget_index_db(
     winsqlite_path: &Path,
     query: &str,
     limit: usize,
-) -> Result<Vec<WingetSearchEntry>, String> {
+) -> CoreResult<Vec<WingetSearchEntry>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
     if !is_valid_sqlite_file(db_path) {
-        return Err("Winget index database file is missing or invalid.".to_string());
+        return Err(ApiError::unknown(
+            "Winget index database file is missing or invalid.",
+        ));
     }
 
     let capped_limit = limit.clamp(1, MAX_SEARCH_LIMIT);
-    let db = winsqlite::SqliteDb::open_readonly(db_path, winsqlite_path)?;
+    let db =
+        winsqlite::SqliteDb::open_readonly(db_path, winsqlite_path).map_err(ApiError::unknown)?;
 
     let mut tables = HashSet::new();
     {
-        let stmt = db.prepare("SELECT name FROM sqlite_master WHERE type='table'")?;
-        while stmt.step_row()? {
+        let stmt = db
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .map_err(ApiError::unknown)?;
+        while stmt.step_row().map_err(ApiError::unknown)? {
             if let Some(name) = stmt.column_string(0) {
                 tables.insert(name.to_ascii_lowercase());
             }
@@ -623,11 +629,13 @@ pub fn query_winget_index_db(
     }
 
     if tables.contains("packages") {
-        query_schema_v2_packages(&db, trimmed, capped_limit)
+        query_schema_v2_packages(&db, trimmed, capped_limit).map_err(ApiError::unknown)
     } else if tables.contains("manifest") && tables.contains("ids") && tables.contains("names") {
-        query_schema_v1_manifest(&db, &tables, trimmed, capped_limit)
+        query_schema_v1_manifest(&db, &tables, trimmed, capped_limit).map_err(ApiError::unknown)
     } else {
-        Err("Unsupported Winget index database schema.".to_string())
+        Err(ApiError::unknown(
+            "Unsupported Winget index database schema.",
+        ))
     }
 }
 
@@ -637,8 +645,10 @@ pub fn query_winget_index_db(
     _winsqlite_path: &Path,
     _query: &str,
     _limit: usize,
-) -> Result<Vec<WingetSearchEntry>, String> {
-    Err("winsqlite3.dll is only available on Windows.".to_string())
+) -> CoreResult<Vec<WingetSearchEntry>> {
+    Err(ApiError::unknown(
+        "winsqlite3.dll is only available on Windows.",
+    ))
 }
 
 #[cfg(windows)]
@@ -932,46 +942,58 @@ fn is_cache_fresh(db_path: &Path) -> bool {
     }
 }
 
-fn ensure_safe_cache_dir(workspace_dir: &Path) -> Result<PathBuf, String> {
+fn ensure_safe_cache_dir(workspace_dir: &Path) -> CoreResult<PathBuf> {
     if let Ok(ws_meta) = fs::symlink_metadata(workspace_dir) {
         if is_symlink_or_reparse(&ws_meta) {
-            return Err(format!(
-                "Unsafe workspace directory '{}': symbolic links and reparse points are not allowed.",
-                workspace_dir.display()
-            ));
+            let path_str = workspace_dir.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!(
+                    "Unsafe workspace directory '{path_str}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", path_str));
         }
         if !ws_meta.is_dir() {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Workspace path '{}' exists and is not a directory.",
                 workspace_dir.display()
-            ));
+            )));
         }
     }
 
     let cache_dir = workspace_dir.join("cache");
     if let Ok(cache_meta) = fs::symlink_metadata(&cache_dir) {
         if is_symlink_or_reparse(&cache_meta) {
-            return Err(format!(
-                "Unsafe cache directory '{}': symbolic links and reparse points are not allowed.",
-                cache_dir.display()
-            ));
+            let path_str = cache_dir.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!(
+                    "Unsafe cache directory '{path_str}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", path_str));
         }
         if !cache_meta.is_dir() {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Cache path '{}' exists and is not a directory.",
                 cache_dir.display()
-            ));
+            )));
         }
     } else {
         fs::create_dir_all(&cache_dir)
-            .map_err(|e| format!("Failed creating cache directory: {e}"))?;
+            .map_err(|e| ApiError::unknown(format!("Failed creating cache directory: {e}")))?;
         let created_meta = fs::symlink_metadata(&cache_dir)
-            .map_err(|e| format!("Failed inspecting cache directory: {e}"))?;
+            .map_err(|e| ApiError::unknown(format!("Failed inspecting cache directory: {e}")))?;
         if is_symlink_or_reparse(&created_meta) || !created_meta.is_dir() {
-            return Err(format!(
-                "Unsafe cache directory '{}': symbolic links and reparse points are not allowed.",
-                cache_dir.display()
-            ));
+            let path_str = cache_dir.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!(
+                    "Unsafe cache directory '{path_str}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", path_str));
         }
     }
 
@@ -1016,53 +1038,70 @@ fn validate_safe_archive_entry(entry: &str) -> Option<&str> {
 fn validate_extracted_sqlite_no_reparse(
     extract_root: &Path,
     extracted_path: &Path,
-) -> Result<(), String> {
+) -> CoreResult<()> {
     let root_meta = fs::symlink_metadata(extract_root)
-        .map_err(|e| format!("Failed inspecting extraction folder: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed inspecting extraction folder: {e}")))?;
     if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
-        return Err("Extraction folder is not a regular non-symlink directory.".to_string());
+        return Err(ApiError::unknown(
+            "Extraction folder is not a regular non-symlink directory.",
+        ));
     }
 
     let rel = extracted_path.strip_prefix(extract_root).map_err(|_| {
-        "Extracted Winget index.db escaped temporary extraction directory.".to_string()
+        ApiError::unknown("Extracted Winget index.db escaped temporary extraction directory.")
     })?;
     let comps: Vec<_> = rel.components().collect();
     if comps.is_empty() {
-        return Err("Extracted Winget index.db path is empty.".to_string());
+        return Err(ApiError::unknown(
+            "Extracted Winget index.db path is empty.",
+        ));
     }
 
     let mut cur = extract_root.to_path_buf();
     for (idx, comp) in comps.iter().enumerate() {
         let Component::Normal(seg) = comp else {
-            return Err("Unsafe path component in extracted Winget index.db.".to_string());
+            return Err(ApiError::unknown(
+                "Unsafe path component in extracted Winget index.db.",
+            ));
         };
         cur.push(seg);
-        let meta = fs::symlink_metadata(&cur)
-            .map_err(|_| "Extracted Winget index.db is missing or unreadable.".to_string())?;
+        let meta = fs::symlink_metadata(&cur).map_err(|_| {
+            ApiError::unknown("Extracted Winget index.db is missing or unreadable.")
+        })?;
         if is_symlink_or_reparse(&meta) {
-            return Err(format!(
-                "Unsafe extracted path '{}': symbolic links and reparse points are not allowed.",
-                cur.display()
-            ));
+            let path_str = cur.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!(
+                    "Unsafe extracted path '{path_str}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", path_str));
         }
         let is_last = idx + 1 == comps.len();
         if is_last {
             if !meta.is_file() {
-                return Err("Extracted Winget index.db is not a regular file.".to_string());
+                return Err(ApiError::unknown(
+                    "Extracted Winget index.db is not a regular file.",
+                ));
             }
         } else if !meta.is_dir() {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Extracted intermediate path '{}' is not a directory.",
                 cur.display()
-            ));
+            )));
         }
     }
 
     if !is_path_strictly_within_dir(extracted_path, extract_root) {
-        return Err("Extracted Winget index.db failed canonical containment check.".to_string());
+        return Err(ApiError::unknown(
+            "Extracted Winget index.db failed canonical containment check.",
+        ));
     }
     if !is_valid_sqlite_file(extracted_path) {
-        return Err("Extracted Winget index.db is missing or invalid SQLite file.".to_string());
+        return Err(ApiError::unknown(
+            "Extracted Winget index.db is missing or invalid SQLite file.",
+        ));
     }
     Ok(())
 }
@@ -1075,35 +1114,52 @@ async fn download_and_extract_winget_index<F>(
     meta_path: &Path,
     guard: Option<&ProcessGuard>,
     on_log: &mut F,
-) -> Result<(PathBuf, Option<String>), String>
+) -> CoreResult<(PathBuf, Option<String>)>
 where
     F: FnMut(String),
 {
-    if let Ok(db_meta) = fs::symlink_metadata(db_path)
-        && is_symlink_or_reparse(&db_meta)
-    {
-        return Err(format!(
-            "Unsafe Winget index path '{}': symbolic links and reparse points are not allowed.",
-            db_path.display()
-        ));
-    }
-    if let Ok(meta_stat) = fs::symlink_metadata(meta_path)
-        && is_symlink_or_reparse(&meta_stat)
-    {
-        return Err(format!(
-            "Unsafe Winget metadata path '{}': symbolic links and reparse points are not allowed.",
-            meta_path.display()
-        ));
-    }
-
     let pid = std::process::id();
     let nonce = next_nonce();
     // Suffix must end with .msix so Windows WinVerifyTrust routes to AppxSip.dll.
     let tmp_msix = cache_dir.join(format!("winget_source2_{pid}_{nonce}.tmp.msix"));
     let tmp_hdr = cache_dir.join(format!("winget_source2_{pid}_{nonce}.hdr"));
     let tmp_extract_dir = cache_dir.join(format!("winget_extract_{pid}_{nonce}"));
-    fs::create_dir(&tmp_extract_dir)
-        .map_err(|e| format!("Failed creating temporary extraction folder: {e}"))?;
+
+    let db_chk = db_path.to_path_buf();
+    let meta_chk = meta_path.to_path_buf();
+    let extract_mk = tmp_extract_dir.clone();
+    tokio::task::spawn_blocking(move || -> CoreResult<()> {
+        if let Ok(db_meta) = fs::symlink_metadata(&db_chk)
+            && is_symlink_or_reparse(&db_meta)
+        {
+            let path_str = db_chk.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!(
+                    "Unsafe Winget index path '{path_str}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", path_str));
+        }
+        if let Ok(meta_stat) = fs::symlink_metadata(&meta_chk)
+            && is_symlink_or_reparse(&meta_stat)
+        {
+            let path_str = meta_chk.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!(
+                    "Unsafe Winget metadata path '{path_str}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", path_str));
+        }
+        fs::create_dir(&extract_mk).map_err(|e| {
+            ApiError::unknown(format!("Failed creating temporary extraction folder: {e}"))
+        })?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Winget staging task failed: {e}")))??;
 
     let mut cleanup = TempPathGuard::new();
     cleanup.track_file(tmp_msix.clone());
@@ -1127,10 +1183,13 @@ where
     )
     .await
     .map_err(|e| match e {
-        HttpsError::CurlExit { exit_code, stderr } => {
-            format!("Failed downloading Winget index (exit {exit_code}): {stderr}")
-        }
-        other => other.into_message_with("Failed downloading Winget index"),
+        HttpsError::CurlExit { exit_code, stderr } => ApiError::new(
+            ErrorCode::WingetIndexDownloadFailed,
+            format!("Failed downloading Winget index (exit {exit_code}): {stderr}"),
+        )
+        .with_param("code", exit_code.to_string())
+        .with_param("details", stderr),
+        other => other.into_api_error("Failed downloading Winget index"),
     })?;
 
     #[cfg(windows)]
@@ -1142,10 +1201,9 @@ where
         .await
         .unwrap_or(false);
         if !sig_ok {
-            return Err(
-                "Downloaded Winget index 'source2.msix' failed Microsoft Authenticode signature verification."
-                    .to_string(),
-            );
+            return Err(ApiError::unknown(
+                "Downloaded Winget index 'source2.msix' failed Microsoft Authenticode signature verification.",
+            ));
         }
     }
 
@@ -1164,22 +1222,32 @@ where
     let _ = run_tracked_command(&tar_str, &direct_args, None, guard, |_| {}).await?;
 
     let mut extracted_db = tmp_extract_dir.join("Public").join("index.db");
-    if validate_extracted_sqlite_no_reparse(&tmp_extract_dir, &extracted_db).is_err() {
+    let dir_chk = tmp_extract_dir.clone();
+    let db_val = extracted_db.clone();
+    let direct_valid = tokio::task::spawn_blocking(move || {
+        validate_extracted_sqlite_no_reparse(&dir_chk, &db_val).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+
+    if !direct_valid {
         let list_args = vec!["-tf".to_string(), tmp_msix_str.clone()];
         let list_out = run_tracked_command(&tar_str, &list_args, None, guard, |_| {}).await?;
         if list_out.exit_code != 0 {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Failed inspecting Winget index archive (exit {}): {}",
                 list_out.exit_code,
                 list_out.stderr.trim()
-            ));
+            )));
         }
 
         let matched_entry = list_out
             .stdout
             .lines()
             .find_map(validate_safe_archive_entry)
-            .ok_or_else(|| "Winget source2.msix archive does not contain index.db.".to_string())?
+            .ok_or_else(|| {
+                ApiError::unknown("Winget source2.msix archive does not contain index.db.")
+            })?
             .to_string();
 
         let extract_args = vec![
@@ -1192,11 +1260,11 @@ where
         ];
         let ext_out = run_tracked_command(&tar_str, &extract_args, None, guard, |_| {}).await?;
         if ext_out.exit_code != 0 {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Failed extracting index.db from Winget archive (exit {}): {}",
                 ext_out.exit_code,
                 ext_out.stderr.trim()
-            ));
+            )));
         }
 
         let mut candidate = tmp_extract_dir.clone();
@@ -1206,18 +1274,28 @@ where
             }
         }
         extracted_db = candidate;
-        validate_extracted_sqlite_no_reparse(&tmp_extract_dir, &extracted_db)?;
+        let dir_chk2 = tmp_extract_dir.clone();
+        let db_val2 = extracted_db.clone();
+        tokio::task::spawn_blocking(move || {
+            validate_extracted_sqlite_no_reparse(&dir_chk2, &db_val2)
+        })
+        .await
+        .map_err(|e| ApiError::unknown(format!("Winget validation task failed: {e}")))??;
     }
 
-    let db_size = fs::symlink_metadata(&extracted_db)
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let extracted_for_size = extracted_db.clone();
+    let db_size = tokio::task::spawn_blocking(move || {
+        fs::symlink_metadata(&extracted_for_size)
+            .map(|m| m.len())
+            .unwrap_or(0)
+    })
+    .await
+    .unwrap_or(0);
     let src_move = extracted_db.clone();
     let dst_move = db_path.to_path_buf();
     tokio::task::spawn_blocking(move || replace_file_atomic(&src_move, &dst_move))
         .await
-        .map_err(|e| format!("Failed saving Winget index database: {e}"))?
-        .map_err(|e| format!("Failed saving Winget index database: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed saving Winget index database: {e}")))??;
 
     let updated_at = chrono::Utc::now().to_rfc3339();
     let meta = WingetIndexMeta {
@@ -1246,27 +1324,59 @@ async fn ensure_winget_index_db<F>(
     force_refresh: bool,
     guard: Option<&ProcessGuard>,
     on_log: &mut F,
-) -> Result<(PathBuf, Option<String>, bool), String>
+) -> CoreResult<(PathBuf, Option<String>, bool)>
 where
     F: FnMut(String),
 {
-    let cache_dir = ensure_safe_cache_dir(workspace_dir)?;
-    let db_path = cache_dir.join(WINGET_INDEX_DB_FILE);
-    let meta_path = cache_dir.join(WINGET_INDEX_META_FILE);
-
-    if let Ok(db_meta) = fs::symlink_metadata(&db_path)
-        && is_symlink_or_reparse(&db_meta)
-    {
-        return Err(format!(
-            "Unsafe Winget index path '{}': symbolic links and reparse points are not allowed.",
-            db_path.display()
-        ));
+    let ws_owned = workspace_dir.to_path_buf();
+    enum Precheck {
+        Fresh(PathBuf, Option<String>),
+        NeedDownload {
+            cache_dir: PathBuf,
+            db_path: PathBuf,
+            meta_path: PathBuf,
+        },
     }
+    let pre = tokio::task::spawn_blocking(move || -> CoreResult<Precheck> {
+        let cache_dir = ensure_safe_cache_dir(&ws_owned)?;
+        let db_path = cache_dir.join(WINGET_INDEX_DB_FILE);
+        let meta_path = cache_dir.join(WINGET_INDEX_META_FILE);
 
-    if !force_refresh && is_cache_fresh(&db_path) {
-        let updated_at = read_cached_winget_index_meta(workspace_dir);
-        return Ok((db_path, updated_at, true));
-    }
+        if let Ok(db_meta) = fs::symlink_metadata(&db_path)
+            && is_symlink_or_reparse(&db_meta)
+        {
+            let path_str = db_path.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!(
+                    "Unsafe Winget index path '{path_str}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", path_str));
+        }
+
+        if !force_refresh && is_cache_fresh(&db_path) {
+            let updated_at = read_cached_winget_index_meta(&ws_owned);
+            return Ok(Precheck::Fresh(db_path, updated_at));
+        }
+
+        Ok(Precheck::NeedDownload {
+            cache_dir,
+            db_path,
+            meta_path,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Winget cache check task failed: {e}")))??;
+
+    let (cache_dir, db_path, meta_path) = match pre {
+        Precheck::Fresh(db_path, updated_at) => return Ok((db_path, updated_at, true)),
+        Precheck::NeedDownload {
+            cache_dir,
+            db_path,
+            meta_path,
+        } => (cache_dir, db_path, meta_path),
+    };
 
     match download_and_extract_winget_index(
         curl_path, tar_path, &cache_dir, &db_path, &meta_path, guard, on_log,
@@ -1275,18 +1385,23 @@ where
     {
         Ok((path, updated_at)) => Ok((path, updated_at, false)),
         Err(err) => {
-            if !force_refresh
-                && err != "Operation cancelled by user."
-                && is_valid_sqlite_file(&db_path)
-            {
-                on_log(format!(
-                    "Winget index refresh failed ({err}); falling back to cached index."
-                ));
-                let updated_at = read_cached_winget_index_meta(workspace_dir);
-                Ok((db_path, updated_at, true))
-            } else {
-                Err(err)
+            if !force_refresh && !err.is_cancelled() {
+                let db_chk = db_path.clone();
+                let ws_chk = workspace_dir.to_path_buf();
+                let cached = tokio::task::spawn_blocking(move || {
+                    is_valid_sqlite_file(&db_chk).then(|| read_cached_winget_index_meta(&ws_chk))
+                })
+                .await
+                .unwrap_or(None);
+                if let Some(updated_at) = cached {
+                    on_log(format!(
+                        "Winget index refresh failed ({}); falling back to cached index.",
+                        err.raw
+                    ));
+                    return Ok((db_path, updated_at, true));
+                }
             }
+            Err(err)
         }
     }
 }
@@ -1317,18 +1432,18 @@ struct MsstoreVersionRecord {
     version: Option<String>,
 }
 
-pub fn parse_msstore_search_json(
-    raw: &str,
-    limit: usize,
-) -> Result<Vec<WingetSearchEntry>, String> {
+pub fn parse_msstore_search_json(raw: &str, limit: usize) -> CoreResult<Vec<WingetSearchEntry>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
 
     let capped_limit = limit.clamp(1, MAX_SEARCH_LIMIT);
-    let payload: MsstoreResponsePayload = serde_json::from_str(trimmed)
-        .map_err(|e| format!("Failed parsing Microsoft Store search response: {e}"))?;
+    let payload: MsstoreResponsePayload = serde_json::from_str(trimmed).map_err(|e| {
+        ApiError::unknown(format!(
+            "Failed parsing Microsoft Store search response: {e}"
+        ))
+    })?;
 
     let mut entries = Vec::with_capacity(payload.data.len().min(capped_limit));
     let mut seen = HashSet::new();
@@ -1382,7 +1497,7 @@ pub async fn search_msstore_packages(
     query: &str,
     limit: usize,
     guard: Option<&ProcessGuard>,
-) -> Result<WingetSearchResponse, String> {
+) -> CoreResult<WingetSearchResponse> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Ok(WingetSearchResponse {
@@ -1402,32 +1517,49 @@ pub async fn search_msstore_packages(
         }
     });
     let body_bytes = serde_json::to_vec(&body)
-        .map_err(|e| format!("Failed serializing Microsoft Store query: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed serializing Microsoft Store query: {e}")))?;
 
-    let cache_dir = ensure_safe_cache_dir(workspace_dir)?;
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let nonce = next_nonce();
-    let req_dir = cache_dir.join(format!("msstore_req_{pid}_{nanos}_{nonce}"));
-    fs::create_dir(&req_dir)
-        .map_err(|e| format!("Failed creating Microsoft Store query folder: {e}"))?;
+    let ws_owned = workspace_dir.to_path_buf();
+    let (req_dir, tmp_json) =
+        tokio::task::spawn_blocking(move || -> CoreResult<(PathBuf, PathBuf)> {
+            let cache_dir = ensure_safe_cache_dir(&ws_owned)?;
+            let pid = std::process::id();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let nonce = next_nonce();
+            let req_dir = cache_dir.join(format!("msstore_req_{pid}_{nanos}_{nonce}"));
+            fs::create_dir(&req_dir).map_err(|e| {
+                ApiError::unknown(format!("Failed creating Microsoft Store query folder: {e}"))
+            })?;
+            let tmp_json = req_dir.join("query.json");
+            let write_res = (|| -> CoreResult<()> {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_json)
+                    .map_err(|e| {
+                        ApiError::unknown(format!(
+                            "Failed creating Microsoft Store query payload: {e}"
+                        ))
+                    })?;
+                f.write_all(&body_bytes).map_err(|e| {
+                    ApiError::unknown(format!("Failed writing Microsoft Store query payload: {e}"))
+                })?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = fs::remove_dir_all(&req_dir);
+                return Err(e);
+            }
+            Ok((req_dir, tmp_json))
+        })
+        .await
+        .map_err(|e| ApiError::unknown(format!("Microsoft Store query task failed: {e}")))??;
 
     let mut cleanup = TempPathGuard::new();
-    cleanup.track_dir(req_dir.clone());
-
-    let tmp_json = req_dir.join("query.json");
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_json)
-            .map_err(|e| format!("Failed creating Microsoft Store query payload: {e}"))?;
-        f.write_all(&body_bytes)
-            .map_err(|e| format!("Failed writing Microsoft Store query payload: {e}"))?;
-    }
+    cleanup.track_dir(req_dir);
 
     let resp = https_fetch_bounded(
         curl_path,
@@ -1445,10 +1577,13 @@ pub async fn search_msstore_packages(
     )
     .await
     .map_err(|e| match e {
-        HttpsError::CurlExit { exit_code, stderr } => {
-            format!("Microsoft Store search failed (exit {exit_code}): {stderr}")
-        }
-        other => other.into_message_with("Microsoft Store search failed"),
+        HttpsError::CurlExit { exit_code, stderr } => ApiError::new(
+            ErrorCode::MsstoreSearchFailed,
+            format!("Microsoft Store search failed (exit {exit_code}): {stderr}"),
+        )
+        .with_param("code", exit_code.to_string())
+        .with_param("details", stderr),
+        other => other.into_api_error("Microsoft Store search failed"),
     })?;
 
     let resp_body = String::from_utf8_lossy(&resp.body);
@@ -1474,7 +1609,7 @@ pub async fn search_winget_catalog<F>(
     index_lock: &Arc<tokio::sync::RwLock<()>>,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<WingetSearchResponse, String>
+) -> CoreResult<WingetSearchResponse>
 where
     F: FnMut(String),
 {
@@ -1489,30 +1624,51 @@ where
             let trimmed = query.trim().to_string();
             if trimmed.is_empty() && !force_refresh {
                 let _read_guard = index_lock.read().await;
+                let ws_owned = workspace_dir.to_path_buf();
+                let index_updated_at =
+                    tokio::task::spawn_blocking(move || read_cached_winget_index_meta(&ws_owned))
+                        .await
+                        .unwrap_or(None);
                 return Ok(WingetSearchResponse {
                     items: Vec::new(),
                     source: WingetSource::Winget,
-                    index_updated_at: read_cached_winget_index_meta(workspace_dir),
+                    index_updated_at,
                     from_cache: true,
                 });
             }
 
             if !force_refresh {
                 let read_guard = Arc::clone(index_lock).read_owned().await;
-                let db_path = workspace_dir.join("cache").join(WINGET_INDEX_DB_FILE);
-                let safe_non_symlink = fs::symlink_metadata(&db_path)
-                    .map(|m| !is_symlink_or_reparse(&m))
-                    .unwrap_or(false);
-                if safe_non_symlink && is_cache_fresh(&db_path) {
-                    let index_updated_at = read_cached_winget_index_meta(workspace_dir);
-                    let winsqlite_owned = winsqlite_path.to_path_buf();
-                    let items = tokio::task::spawn_blocking(move || {
+                let ws_owned = workspace_dir.to_path_buf();
+                let winsqlite_owned = winsqlite_path.to_path_buf();
+                let trimmed_clone = trimmed.clone();
+                let cached = tokio::task::spawn_blocking(
+                    move || -> CoreResult<Option<(Vec<WingetSearchEntry>, Option<String>)>> {
                         let _hold = read_guard;
-                        query_winget_index_db(&db_path, &winsqlite_owned, &trimmed, capped_limit)
-                    })
-                    .await
-                    .map_err(|e| format!("Winget index search task failed: {e}"))??;
+                        let db_path = ws_owned.join("cache").join(WINGET_INDEX_DB_FILE);
+                        let safe_non_symlink = fs::symlink_metadata(&db_path)
+                            .map(|m| !is_symlink_or_reparse(&m))
+                            .unwrap_or(false);
+                        if safe_non_symlink && is_cache_fresh(&db_path) {
+                            let index_updated_at = read_cached_winget_index_meta(&ws_owned);
+                            let items = query_winget_index_db(
+                                &db_path,
+                                &winsqlite_owned,
+                                &trimmed_clone,
+                                capped_limit,
+                            )?;
+                            Ok(Some((items, index_updated_at)))
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::unknown(format!("Winget index search task failed: {e}"))
+                })??;
 
+                if let Some((items, index_updated_at)) = cached {
                     return Ok(WingetSearchResponse {
                         items,
                         source: WingetSource::Winget,
@@ -1551,7 +1707,7 @@ where
                 query_winget_index_db(&db_path, &winsqlite_owned, &trimmed, capped_limit)
             })
             .await
-            .map_err(|e| format!("Winget index search task failed: {e}"))??;
+            .map_err(|e| ApiError::unknown(format!("Winget index search task failed: {e}")))??;
 
             Ok(WingetSearchResponse {
                 items,

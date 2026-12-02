@@ -350,6 +350,21 @@ export interface RegPreviewOperation {
   usesCurrentControlSet: boolean;
 }
 
+export type ApiErrorParam =
+  | string
+  | number
+  | ApiErrorPayload
+  | ApiErrorPayload[];
+
+export interface ApiErrorPayload {
+  code: string;
+  raw: string;
+  params?: Record<string, ApiErrorParam>;
+  hint?: string | null;
+}
+
+export type BackendErrorValue = ApiErrorPayload | string;
+
 export interface RegFilePreview {
   path: string;
   valid: boolean;
@@ -357,8 +372,8 @@ export interface RegFilePreview {
   totalDelete: number;
   affectedHives: string[];
   operations: RegPreviewOperation[];
-  warnings: string[];
-  errors: string[];
+  warnings: ApiErrorPayload[];
+  errors: ApiErrorPayload[];
 }
 
 export interface RegQueueItem {
@@ -461,7 +476,7 @@ export interface AutounattendValidation {
   valid: boolean;
   rootElement: string | null;
   passes: string[];
-  error: string | null;
+  error: ApiErrorPayload | null;
 }
 
 export type OutputTarget = "iso" | "image";
@@ -585,7 +600,7 @@ export interface PresetImportResult {
 
 export type BuildResultState =
   | { ok: true; path: string }
-  | { ok: false; error: string };
+  | { ok: false; error: BackendErrorValue };
 
 export interface AppUpdateInfo {
   version: string;

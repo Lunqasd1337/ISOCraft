@@ -28,8 +28,9 @@ import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
 import { FluentSwitch } from "../FluentSwitch";
 import { prefersReducedMotion } from "../../utils/motion";
-import { localizeBackendError } from "../../utils/backendErrors";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import type {
+  BackendErrorValue,
   FirstLogonMode,
   PostSetupFileScanResult,
   PostSetupItem,
@@ -98,7 +99,7 @@ export function PostSetupScreen({
 }: PostSetupScreenProps) {
   const { t } = useTranslation();
   const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>("all");
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
   const [isWingetOpen, setIsWingetOpen] = useState(false);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
 
@@ -177,7 +178,7 @@ export function PostSetupScreen({
           wingetScope: "default",
         });
       } catch (err) {
-        setScanError(String(err));
+        setScanError(toBackendError(err));
       }
     }
 
@@ -200,7 +201,7 @@ export function PostSetupScreen({
         await addLocalFiles(selected);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -217,7 +218,7 @@ export function PostSetupScreen({
         await addLocalFiles(selected);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -448,7 +449,7 @@ export function PostSetupScreen({
                 <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                 <span className="break-words">
                   {t("screens.postSetup.scanError", {
-                    error: localizeBackendError(scanError),
+                    error: localizeApiError(scanError),
                   })}
                 </span>
               </div>

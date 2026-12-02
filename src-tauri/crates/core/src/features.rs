@@ -1,4 +1,5 @@
 use crate::dism::run_dism_step;
+use crate::error::{ApiError, CoreResult};
 use crate::process::ProcessGuard;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -53,36 +54,48 @@ pub fn is_capability_installed(state: &str) -> bool {
     )
 }
 
-pub fn validate_feature_name(name: &str) -> Result<&str, String> {
+pub fn validate_feature_name(name: &str) -> CoreResult<&str> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
-        return Err(format!("Invalid Windows feature name '{name}'."));
+        return Err(ApiError::unknown(format!(
+            "Invalid Windows feature name '{name}'."
+        )));
     }
     if trimmed.starts_with('-') || trimmed.starts_with('.') {
-        return Err(format!("Invalid Windows feature name '{name}'."));
+        return Err(ApiError::unknown(format!(
+            "Invalid Windows feature name '{name}'."
+        )));
     }
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(format!("Invalid Windows feature name '{name}'."));
+        return Err(ApiError::unknown(format!(
+            "Invalid Windows feature name '{name}'."
+        )));
     }
     Ok(trimmed)
 }
 
-pub fn validate_capability_name(name: &str) -> Result<&str, String> {
+pub fn validate_capability_name(name: &str) -> CoreResult<&str> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
-        return Err(format!("Invalid Windows capability name '{name}'."));
+        return Err(ApiError::unknown(format!(
+            "Invalid Windows capability name '{name}'."
+        )));
     }
     if trimmed.starts_with('-') || trimmed.starts_with('.') || trimmed.starts_with('~') {
-        return Err(format!("Invalid Windows capability name '{name}'."));
+        return Err(ApiError::unknown(format!(
+            "Invalid Windows capability name '{name}'."
+        )));
     }
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+'))
     {
-        return Err(format!("Invalid Windows capability name '{name}'."));
+        return Err(ApiError::unknown(format!(
+            "Invalid Windows capability name '{name}'."
+        )));
     }
     Ok(trimmed)
 }
@@ -94,7 +107,7 @@ pub fn build_enable_feature_args(
     enable_all: bool,
     limit_access: bool,
     sxs_source: Option<&Path>,
-) -> Result<Vec<String>, String> {
+) -> CoreResult<Vec<String>> {
     let clean = validate_feature_name(feature_name)?;
     let mut args = vec![
         "/English".to_string(),
@@ -120,7 +133,7 @@ pub fn build_disable_feature_args(
     mount_dir: &Path,
     log_path: &Path,
     feature_name: &str,
-) -> Result<Vec<String>, String> {
+) -> CoreResult<Vec<String>> {
     let clean = validate_feature_name(feature_name)?;
     Ok(vec![
         "/English".to_string(),
@@ -137,7 +150,7 @@ pub fn build_add_capability_args(
     capability_name: &str,
     limit_access: bool,
     sxs_source: Option<&Path>,
-) -> Result<Vec<String>, String> {
+) -> CoreResult<Vec<String>> {
     let clean = validate_capability_name(capability_name)?;
     let mut args = vec![
         "/English".to_string(),
@@ -160,7 +173,7 @@ pub fn build_remove_capability_args(
     mount_dir: &Path,
     log_path: &Path,
     capability_name: &str,
-) -> Result<Vec<String>, String> {
+) -> CoreResult<Vec<String>> {
     let clean = validate_capability_name(capability_name)?;
     Ok(vec![
         "/English".to_string(),
@@ -179,7 +192,7 @@ pub async fn apply_enable_feature<F>(
     fallback_sxs: Option<&Path>,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -219,7 +232,7 @@ pub async fn apply_disable_feature<F>(
     feature_name: &str,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -245,7 +258,7 @@ pub async fn apply_add_capability<F>(
     fallback_sxs: Option<&Path>,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -279,7 +292,7 @@ pub async fn apply_remove_capability<F>(
     capability_name: &str,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {

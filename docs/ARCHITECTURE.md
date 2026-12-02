@@ -22,11 +22,11 @@
 
 ```mermaid
 flowchart LR
-  UI["React 19 + TypeScript UI"] -->|"invoke (34 IPC commands)"| CMD["isocraft: commands.rs & pipeline.rs"]
+  UI["React 19 + TypeScript UI"] -->|"invoke (36 IPC commands)"| CMD["isocraft: commands.rs & pipeline/"]
   CMD -->|"emit (6 events)"| UI
-  CMD --> CORE["isocraft-core (20 modules)"]
-  CORE -->|"CLI / ProcessGuard"| TOOLS["dism.exe / pnputil.exe / wimlib-imagex / xorriso / oscdimg / curl / powershell"]
-  CORE -->|"Win32 API"| WIN["RegLoadKeyW / NtDeleteKey / WinVerifyTrust / JobObjects"]
+  CMD --> CORE["isocraft-core (27 modules)"]
+  CORE -->|"CLI / ProcessGuard"| TOOLS["dism.exe / pnputil.exe / wimlib-imagex / xorriso / oscdimg / curl / tar / powershell"]
+  CORE -->|"Win32 API"| WIN["RegLoadKeyW / NtDeleteKey / WinVerifyTrust / JobObjects / winsqlite3"]
 ```
 
 ---
@@ -38,20 +38,25 @@ flowchart LR
 | Файл | Назначение |
 | :--- | :--- |
 | `main.rs` | Точка входа бинарника Windows (`isocraft_lib::run()`). |
-| `lib.rs` | Инициализация `AppState`, WebView2 (`webview_user_data_dir()`), восстановление и сохранение геометрии окна (`windowWidth`, `windowHeight`, `windowMaximized`), перехват `WindowEvent::CloseRequested` при занятом `ProcessGuard`, регистрация **34 IPC-команд**. |
-| `state.rs` | `AppState` (`settings`, `logger`, `process_guard`), `BuildConfig`, `BuildProgressEvent`, `AppsBuildPlan`, `FeaturesBuildPlan`, маппинг прогресса `log_with_progress` (`ProgressTool::Dism` / `Wimlib`), `apply_window_theme`, `cleanup_session_dir_if_clean`. |
-| `commands.rs` | Обработчики `#[tauri::command]`, связывающие IPC с `isocraft-core` и `pipeline.rs`, экспорт диагностики и управление автообновлением (`tauri-plugin-updater`). |
-| `pipeline.rs` | Предсборочная проверка `preflight_validate_build_config`, защита от перезаписи исходника (`paths_overlap_source`) и оркестратор 9-шагового пайплайна `run_build_pipeline`. |
+| `lib.rs` | Инициализация `AppState`, WebView2 (`webview_user_data_dir()`), восстановление и сохранение геометрии окна (`windowWidth`, `windowHeight`, `windowMaximized`), перехват `WindowEvent::CloseRequested` при занятом `ProcessGuard`, регистрация **36 IPC-команд**. |
+| `state.rs` | `AppState` (`settings`, `settings_io_lock`, `logger`, `process_guard`, `winget_index_lock`, `cached_host_drivers`), `BuildConfig`, `BuildProgressEvent`, `AppsBuildPlan`, `FeaturesBuildPlan`, маппинг прогресса `log_with_progress` (`ProgressTool::Dism` / `Wimlib`), `apply_window_theme`, `cleanup_session_dir_if_clean` (`spawn_blocking`). |
+| `commands.rs` | Асинхронные обработчики `#[tauri::command]`, возвращающие `Result<T, ApiError>` и выносящие блокирующие операции (`check_environment`, `save_settings`, `set_app_theme`, `open_external_url`, `reveal_in_explorer`, поиск утилит, проверка состояния воркспейса) в `spawn_blocking`, плюс `log_frontend_error`, экспорт диагностики и управление автообновлением (`tauri-plugin-updater`). |
+| `pipeline/` (`mod.rs`, `preflight.rs`, `mounts.rs`, `steps.rs`) | Декомпозированный 9-шаговый пайплайн сборки: `preflight.rs` (`preflight_validate_build_config` и `paths_overlap_source`), `mounts.rs` (`ActiveBuildMounts` с единой точкой `/Commit` и гарантированным откатом `/Discard` при отмене/ошибке/панике), `steps.rs` (реализация шагов 1–9 и предварительная очистка остатков `iso_root`/`work` в `session_current`) и `mod.rs` (`run_build_pipeline`). |
 
 ### 2.2. Ядро (`isocraft-core`, `src-tauri/crates/core/src/`)
 
 | Модуль | Ответственность |
 | :--- | :--- |
-| `env.rs` | Проверка elevated-прав администратора, поиск системных (`dism.exe`, `curl.exe`, `powershell.exe`, `explorer.exe`) и встроенных (`wimlib-imagex.exe`, `xorriso.exe`) утилит, поиск/проверка `oscdimg.exe` (`WinVerifyTrust`), снятие verbatim-префикса (`strip_windows_verbatim_prefix`), проверка свободного места (`< 40 ГБ`), статистика и очистка кеша/загрузок. |
+| `error.rs` | Структурированный контракт ошибок `ApiError` (`{ code, params, raw, hint }`), перечисление `ErrorCode` (`camelCase` по всем доменным, preflight, XML, `.reg`, DISM-hint и системным ошибкам), `ErrorParam` (поддержка рекурсивных вложенных ошибок и массивов) и `CoreResult<T>`. |
+| `env.rs` | Проверка elevated-прав администратора, поиск системных (`dism.exe`, `curl.exe`, `powershell.exe`, `explorer.exe`) и встроенных (`wimlib-imagex.exe`, `xorriso.exe`) утилит, поиск/проверка `oscdimg.exe` (`WinVerifyTrust`), снятие verbatim-префикса (`strip_windows_verbatim_prefix`), проверка свободного места (`< 40 ГБ`). |
+| `storage.rs` | Подсчёт статистики и очистка подкаталогов `<workspace>\cache` и `<workspace>\downloads\updates` с проверкой чистоты `workspace_state.json` и синхронизацией через `winget_index_lock`. |
+| `workspace_state.rs` | Атомарное отслеживание активных маунтов и загруженных оффлайн-кустов реестра в `workspace_state.json`, обнаружение «грязного» состояния при старте и очистка. |
+| `authenticode.rs` | Нативная проверка цифровой подписи Windows (`WinVerifyTrust` + проверка субъекта сертификата Microsoft для `.msu`/`.cab`/`.msix` и `oscdimg.exe`). |
+| `http.rs` | Внутренний HTTPS-транспорт поверх `curl.exe` (`resolve_redirect_chain`, `fetch_html_bounded`, `download_file_verified`), строгий allowlist хостов Microsoft, лимиты размера и асинхронный файловый I/O. |
 | `settings.rs` | Чтение/атомарная запись `%LOCALAPPDATA%\ISOCraft\settings.json`, вычисление путей `app_data_root()` / `default_workspace_dir()` / `webview_user_data_dir()`, валидация `validate_workspace_dir`. |
 | `fs_utils.rs` | Проверка симлинков/reparse-точек (`is_symlink_or_reparse`), зарезервированных имён Windows, UNC/device-путей (`is_unc_or_device_path`), ограниченное чтение (`read_file_bounded`), отменяемое копирование (`copy_file_cancellable`), атомарная запись (`write_file_atomic`) и проверка вложенности (`is_path_within_dir`). |
 | `process.rs` | `ProcessGuard` (`OperationKind`, генерации `BusyScope`, флаг отмены), Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), запуск CLI без окна (`CREATE_NO_WINDOW`) с построчным стримингом и принудительное завершение дерева процессов (`kill_process_tree` через ToolHelp). |
-| `logger.rs` | Кольцевой буфер журнала сессии (`SessionLogger`, до 5000 записей) и экспорт диагностики (лог приложения + хвост `<workspace>\dism.log` до 256 КБ / 256 000 байт). |
+| `logger.rs` | Кольцевой буфер журнала сессии (`SessionLogger`, до 5000 записей), безопасное логирование критических ошибок UI (`log_frontend_error` с очисткой управляющих символов и лимитом 8 КБ) и экспорт диагностики (лог приложения + хвост `<workspace>\dism.log` до 256 КБ / 256 000 байт). |
 | `image.rs` | Парсинг XML `wimlib-imagex info --xml` (`quick-xml`), автодекодирование UTF-16LE/BE/UTF-8, валидация клиентской Windows 11 x64 (`Client`, `x64`, `build >= 22000`), извлечение ISO через `Mount-DiskImage` (`extract_iso_and_export_edition` с пропуском `sources\install.*` и прямым экспортом выбранного индекса до размонтирования) и рекурсивное снятие `ReadOnly`. |
 | `wim.rs` | Одноредакционный экспорт (`export_single_edition`), `mount_wim`/`unmount_wim` с журналированием в `workspace_state.json`, аварийный откат `recover_workspace_async`, упаковка итогового образа (`WIM` или `ESD` с `--compress=LZMS --solid`), парсеры прогресса DISM и wimlib. |
 | `iso.rs` | Валидация `autounattend.xml` (`quick-xml`, корневой элемент `<unattend>`, стек тегов, сбор `<settings pass="...">`), генерация `sources\ei.cfg`, сборка загрузочных ISO через `oscdimg.exe` или `xorriso.exe -as mkisofs` (конвертация путей `/cygdrive/<drive>/...`, dual El Torito + `-isohybrid-gpt-basdat`). |
@@ -65,6 +70,8 @@ flowchart LR
 | `post_setup.rs` | Конструктор постустановки: валидация локальных установщиков/скриптов и `winget` ID, генерация `before_logon.cmd` + `SetupComplete.cmd` (Before Logon `SYSTEM`), `first_logon.ps1` (UTF-8 BOM) + `first_logon.cmd` (First Logon `User`), запись `RunOnce` в `NTUSER.DAT` и безопасное слияние `<FirstLogonCommands>` в `autounattend.xml`. |
 | `reg_parser.rs` | Парсер `.reg` v5 / `REGEDIT4` (до 64 МБ; UTF-16LE/BE/UTF-8; переносы `\`, `@`, все типы кроме `REG_LINK`), маппинг веток (`CurrentControlSet`, `HKCU`, `HKCR`, `HKU\.DEFAULT`) и dry-run предпросмотр (до 500 операций). |
 | `registry.rs` | Нативная Win32 загрузка/выгрузка оффлайн-кустов (`SeBackupPrivilege`/`SeRestorePrivilege`, `RegLoadKeyW` под `ISOCRAFT_<pid>_<HIVE>`, `REG_OPTION_BACKUP_RESTORE`, `NtDeleteKey`, `RegFlushKey`, `RegUnLoadKeyW`) и защита корней кустов (`is_protected_root_delete`). |
+| `registry_services.rs` | Чтение параметров, зависимостей и локализуемых строк (`MuiResolver`) оффлайн-служб из куста `SYSTEM\ControlSetNNN\Services`, а также применение изменений `StartType` в рамках `step_services`. |
+| `winget_catalog.rs` | Работа с каталогом Winget: загрузка и проверка `source2.msix` (`http.rs` + `authenticode.rs`), распаковка через `tar.exe`, локальный полнотекстовый поиск в `winget_index.db` (`winsqlite3.dll`) и поиск в Microsoft Store. |
 | `files.rs` | Нормализация относительных путей назначения, защита системных путей в `install.wim` и `iso_root`, защита от прохода через NTFS junctions (`check_target_no_reparse_escape`) и копирование с политиками `Overwrite`/`Skip`. |
 | `preset.rs` | Сериализация/импорт JSON-пресетов (`schemaVersion: "1.0"`), блокировка UNC-путей и аудит отсутствующих локальных файлов/папок (`find_missing_preset_paths`). |
 
@@ -75,7 +82,7 @@ flowchart LR
 - **`src/App.tsx`** — корневое состояние открытого образа, выбранного индекса, очередей всех разделов, темы, языка, прогресса сборки, глобальных баннеров в рабочей области (`!isAdmin`, аварийное восстановление `hasDirtyWorkspace`) и фоновой проверки обновлений приложения (через 2.5 с после запуска с индикатором на кнопке «Настройки» в `Titlebar`).
 - **`src/hooks/usePresetWorkflow.ts`** — сохранение/загрузка JSON-пресетов, перепривязка (`relink`) и удаление отсутствующих локальных путей.
 - **`src/hooks/useLogStore.ts`** — внешний стор журнала на базе `useSyncExternalStore` с батчингом входящих событий (`100 мс`), дедупликацией по `id` и лимитом `2000` записей.
-- **`src/utils/`** — `format.ts` (`formatBytes`), `destinationValidation.ts` (клиентская проверка путей назначения и пресеты путей), `win11Version.ts` (определение ветки Windows 11 по номеру билду), `backendErrors.ts` (локализация сообщений бэкенда, XML и `.reg`), `motion.ts` (`prefersReducedMotion`).
+- **`src/utils/`** — `format.ts` (`formatBytes`), `destinationValidation.ts` (клиентская проверка путей назначения и пресеты путей), `win11Version.ts` (определение ветки Windows 11 по номеру билду), `backendErrors.ts` (типизированный маппер `localizeApiError` / `toBackendError` по `ErrorCode` и `params`, с рекурсивным переводом вложенных XML/REG ошибок и безопасным fallback на `raw`), `motion.ts` (`prefersReducedMotion`).
 - **`src/types/studio.ts`** — единый TypeScript-контракт IPC-структур и пресетов.
 - **`src/i18n/`** — конфигурация `i18next` (`index.ts`, `i18next.d.ts`) и словари `locales/{ru,en}.json`.
 - **`src/components/`** — `Titlebar.tsx` (40px, переключатель `RU | EN`, цикл тем, индикатор обновления на кнопке настроек), `Sidebar.tsx` (220px, анимированные индикаторы и бейджи очередей) + `SidebarIcons.tsx`, `StatusBar.tsx` (48px), `LogDrawer.tsx` (виртуальный список логов с поиском и фильтром), `FluentModal.tsx`, `FluentMotion.tsx`, `SettingsModal.tsx` (ленивая загрузка через `React.lazy`), `CloseGuardModal.tsx`, `ConfirmResetModal.tsx` (подтверждение сброса очередей при смене образа/редакции), `ErrorBoundary.tsx`.
@@ -134,19 +141,20 @@ flowchart TD
 
 ## 5. Контракт IPC (Tauri Commands и Events)
 
-### 5.1. Команды (`invoke`), зарегистрированные в `src-tauri/src/lib.rs` (34 команды)
+### 5.1. Команды (`invoke`), зарегистрированные в `src-tauri/src/lib.rs` (36 команд)
 
-Эксклюзивные операции защищены через `ProcessGuard::try_enter_busy_for(OperationKind)` — параллельный запуск двух тяжёлых операций блокируется.
+Эксклюзивные операции защищены через `ProcessGuard::try_enter_busy_for(OperationKind)` — параллельный запуск двух тяжёлых операций блокируется. Все IPC-команды возвращают структурированный `Result<T, ApiError>`.
 
 | Группа | Команда | `OperationKind` | Назначение |
 | :--- | :--- | :---: | :--- |
 | **Окружение и настройки** | `check_environment` | — | Проверка прав администратора, статуса утилит (`dism`, `wimlib`, `xorriso`, `oscdimg`), свободного места и `workspace_state.json`. |
 | | `get_settings` | — | Чтение текущего состояния `AppSettings`. |
-| | `save_settings` | — | Валидация `workspaceDir` и `oscdimgPath`, сохранение `settings.json` и применение темы окна (запрещает смену `workspaceDir` при занятом `ProcessGuard`). |
+| | `save_settings` | — | Валидация `workspaceDir` и `oscdimgPath`, сериализованное через `settings_io_lock` сохранение `settings.json` и применение темы окна (запрещает смену `workspaceDir` при занятом `ProcessGuard`). |
 | | `set_app_theme` | — | Переключение темы окна (`light` \| `dark` \| `system`) с сохранением в `settings.json`. |
 | | `get_workspace_storage_stats` | — | Подсчёт размера и числа файлов в `<workspace>\cache` и `<workspace>\downloads\updates`. |
 | | `clear_workspace_storage` | `StorageClear` | Очистка `"cache"` или `"downloads"` (блокируется при грязном `workspace_state.json`). |
 | | `get_logs` | — | Снимок всех накопленных записей `SessionLogger`. |
+| | `log_frontend_error` | — | Запись критических ошибок UI (`ErrorBoundary`) в `SessionLogger` (с очисткой управляющих символов и лимитом до 8 КБ). |
 | | `export_diagnostics` | — | Сохранение объединённого отчёта (лог приложения + хвост `dism.log`). |
 | **Инспекция и сканирование** | `inspect_image` | `ImageInspect` | Инспекция `.iso`/`.wim`/`.esd` через `wimlib-imagex info --xml`, фильтрация клиентской Windows 11 x64. |
 | | `load_image_catalog` | `CatalogLoad` | Загрузка/кеширование каталога редакции (Appx, Features, Capabilities) с однократным RO-маунтом при промахе кеша. |
@@ -159,6 +167,7 @@ flowchart TD
 | | `scan_custom_file_path` | — | Инспекция файла или папки для очереди раздела «Файлы». |
 | | `scan_post_setup_file` | — | Проверка и классификация локального файла постустановки (`.exe`/`.msi`/`.ps1`/`.cmd`/`.bat`). |
 | | `preview_post_setup` | — | Предпросмотр сгенерированных скриптов постустановки, записи `RunOnce` и фрагмента `autounattend.xml`. |
+| | `search_winget_packages` | — | Локальный поиск в `winget_index.db` и онлайн-поиск в Microsoft Store (`winget_catalog.rs`). |
 | | `preview_reg_file` | — | Dry-run парсинг `.reg` (затрагиваемые кусты, счётчики set/delete, операции, предупреждения, ошибки). |
 | | `validate_autounattend` | — | XML-проверка `autounattend.xml` (корневой `<unattend>`, стек тегов, список `passes`). |
 | **Microsoft Update Catalog** | `search_update_catalog` | — | Поиск обновлений в `Search.aspx` с опциональным фильтром клиентской Windows 11 x64. |

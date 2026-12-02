@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{
     DEFAULT_COPY_BUFFER_SIZE, copy_file_cancellable_with_buf, is_path_overlapping_dir,
     is_symlink_or_reparse, is_unc_or_device_path, prepare_file_for_overwrite, read_file_bounded,
@@ -148,33 +149,46 @@ pub struct PostSetupPreview {
     pub autounattend_snippet: Option<String>,
 }
 
-pub fn validate_winget_id(id: &str) -> Result<(), String> {
+pub fn validate_winget_id(id: &str) -> CoreResult<()> {
     let trimmed = id.trim();
     if trimmed.is_empty() {
-        return Err("Winget package ID must not be empty.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::PostSetupWingetEmpty,
+            "Winget package ID must not be empty.",
+        ));
     }
     if trimmed.len() > 128 {
-        return Err(format!("Winget package ID '{trimmed}' is too long."));
+        return Err(ApiError::new(
+            ErrorCode::PostSetupWingetInvalid,
+            format!("Winget package ID '{trimmed}' is too long."),
+        )
+        .with_param("id", trimmed));
     }
     if trimmed.starts_with('-') {
-        return Err(format!(
-            "Invalid Winget package ID '{trimmed}': must not start with '-'."
-        ));
+        return Err(ApiError::new(
+            ErrorCode::PostSetupWingetInvalid,
+            format!("Invalid Winget package ID '{trimmed}': must not start with '-'."),
+        )
+        .with_param("id", trimmed));
     }
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
     {
-        return Err(format!(
-            "Invalid Winget package ID '{trimmed}': only letters, digits, '.', '_', '+', '-' are allowed."
-        ));
+        return Err(ApiError::new(
+            ErrorCode::PostSetupWingetInvalid,
+            format!(
+                "Invalid Winget package ID '{trimmed}': only letters, digits, '.', '_', '+', '-' are allowed."
+            ),
+        )
+        .with_param("id", trimmed));
     }
     Ok(())
 }
 
 /// Splits an argument string into individual arguments using Win32 `CommandLineToArgvW` /
 /// MSVCRT quoting rules, preserving backslashes in Windows paths and rejecting unclosed quotes.
-pub fn tokenize_win32_args(raw: &str) -> Result<Vec<String>, String> {
+pub fn tokenize_win32_args(raw: &str) -> CoreResult<Vec<String>> {
     let chars: Vec<char> = raw.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
@@ -238,7 +252,10 @@ pub fn tokenize_win32_args(raw: &str) -> Result<Vec<String>, String> {
     }
 
     if in_quotes {
-        return Err("Post-Setup arguments contain an unclosed double quote.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::PostSetupArgsUnsafe,
+            "Post-Setup arguments contain an unclosed double quote.",
+        ));
     }
     if has_token {
         tokens.push(cur);
@@ -246,40 +263,57 @@ pub fn tokenize_win32_args(raw: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-pub fn validate_args_safe(args: &str) -> Result<(), String> {
+pub fn validate_args_safe(args: &str) -> CoreResult<()> {
     if args.contains(['\0', '\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
         || args.chars().any(|c| c.is_control() && c != '\t')
     {
-        return Err("Post-Setup arguments must not contain newline or NUL characters.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::PostSetupArgsUnsafe,
+            "Post-Setup arguments must not contain newline or NUL characters.",
+        ));
     }
     tokenize_win32_args(args)?;
     Ok(())
 }
 
-pub fn scan_post_setup_file(path: &Path) -> Result<PostSetupFileScanResult, String> {
+pub fn scan_post_setup_file(path: &Path) -> CoreResult<PostSetupFileScanResult> {
     let raw = path.to_string_lossy();
+    let path_str = raw.to_string();
     if raw.trim().is_empty() {
-        return Err("Post-Setup file path must not be empty.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::PostSetupPathEmpty,
+            "Post-Setup file path must not be empty.",
+        ));
     }
     if is_unc_or_device_path(path) {
-        return Err(format!(
-            "UNC network or device paths are not allowed for '{}'.",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("UNC network or device paths are not allowed for '{path_str}'."),
+        )
+        .with_param("path", path_str));
     }
-    let meta = fs::symlink_metadata(path)
-        .map_err(|_| format!("Post-Setup file does not exist: '{}'", path.display()))?;
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        ApiError::new(
+            ErrorCode::PostSetupFileNotFound,
+            format!("Post-Setup file does not exist: '{path_str}'"),
+        )
+        .with_param("path", &path_str)
+    })?;
     if is_symlink_or_reparse(&meta) {
-        return Err(format!(
-            "Symbolic links and junctions are not supported for Post-Setup files: '{}'",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::PostSetupSymlinkUnsupported,
+            format!(
+                "Symbolic links and junctions are not supported for Post-Setup files: '{path_str}'"
+            ),
+        )
+        .with_param("path", path_str));
     }
     if !meta.is_file() {
-        return Err(format!(
-            "Post-Setup item must be a regular file: '{}'",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::PostSetupNotRegularFile,
+            format!("Post-Setup item must be a regular file: '{path_str}'"),
+        )
+        .with_param("path", path_str));
     }
 
     let ext = path
@@ -293,10 +327,13 @@ pub fn scan_post_setup_file(path: &Path) -> Result<PostSetupFileScanResult, Stri
         "exe" => (PostSetupItemKind::Installer, String::new()),
         "ps1" | "cmd" | "bat" => (PostSetupItemKind::Script, String::new()),
         _ => {
-            return Err(format!(
-                "Unsupported Post-Setup file '{}'. Expected .exe, .msi, .ps1, .cmd, or .bat.",
-                path.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::PostSetupUnsupportedFile,
+                format!(
+                    "Unsupported Post-Setup file '{path_str}'. Expected .exe, .msi, .ps1, .cmd, or .bat."
+                ),
+            )
+            .with_param("path", path_str));
         }
     };
 
@@ -307,7 +344,7 @@ pub fn scan_post_setup_file(path: &Path) -> Result<PostSetupFileScanResult, Stri
         .to_string();
 
     Ok(PostSetupFileScanResult {
-        path: raw.to_string(),
+        path: path_str,
         file_name,
         kind,
         extension: ext,
@@ -316,14 +353,15 @@ pub fn scan_post_setup_file(path: &Path) -> Result<PostSetupFileScanResult, Stri
     })
 }
 
-pub fn validate_post_setup_item_metadata(item: &PostSetupItem) -> Result<(), String> {
+pub fn validate_post_setup_item_metadata(item: &PostSetupItem) -> CoreResult<()> {
     validate_args_safe(&item.args)?;
     match item.kind {
         PostSetupItemKind::Winget => {
             if item.phase != PostSetupPhase::FirstLogon {
-                return Err(
-                    "Winget packages can only run during the First Logon (User) phase.".to_string(),
-                );
+                return Err(ApiError::new(
+                    ErrorCode::PostSetupWingetPhase,
+                    "Winget packages can only run during the First Logon (User) phase.",
+                ));
             }
             let id = item.winget_id.as_deref().unwrap_or("");
             validate_winget_id(id)?;
@@ -332,11 +370,15 @@ pub fn validate_post_setup_item_metadata(item: &PostSetupItem) -> Result<(), Str
             let raw = item.source_path.as_deref().map(str::trim).unwrap_or("");
             if raw.is_empty() {
                 if item.enabled {
-                    return Err("Post-Setup local file path must not be empty.".to_string());
+                    return Err(ApiError::new(
+                        ErrorCode::PostSetupPathEmpty,
+                        "Post-Setup local file path must not be empty.",
+                    ));
                 }
                 return Ok(());
             }
             let p = Path::new(raw);
+            let p_str = p.to_string_lossy().to_string();
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -346,17 +388,19 @@ pub fn validate_post_setup_item_metadata(item: &PostSetupItem) -> Result<(), Str
                 "msi" | "exe" => PostSetupItemKind::Installer,
                 "ps1" | "cmd" | "bat" => PostSetupItemKind::Script,
                 _ => {
-                    return Err(format!(
-                        "Unsupported Post-Setup file '{}'. Expected .exe, .msi, .ps1, .cmd, or .bat.",
-                        p.display()
-                    ));
+                    return Err(ApiError::new(
+                        ErrorCode::PostSetupUnsupportedFile,
+                        format!(
+                            "Unsupported Post-Setup file '{p_str}'. Expected .exe, .msi, .ps1, .cmd, or .bat."
+                        ),
+                    )
+                    .with_param("path", p_str));
                 }
             };
             if expected_kind != item.kind {
-                return Err(format!(
-                    "Post-Setup file '{}' extension does not match item type.",
-                    p.display()
-                ));
+                return Err(ApiError::unknown(format!(
+                    "Post-Setup file '{p_str}' extension does not match item type."
+                )));
             }
             if item.phase == PostSetupPhase::BeforeLogon || matches!(ext.as_str(), "cmd" | "bat") {
                 format_cmd_args(&item.args)?;
@@ -369,7 +413,7 @@ pub fn validate_post_setup_item_metadata(item: &PostSetupItem) -> Result<(), Str
 pub fn validate_post_setup_plan(
     plan: &PostSetupBuildPlan,
     session_dir: Option<&Path>,
-) -> Result<(), String> {
+) -> CoreResult<()> {
     for item in &plan.items {
         if !item.enabled {
             continue;
@@ -381,26 +425,34 @@ pub fn validate_post_setup_plan(
         ) {
             let raw = item.source_path.as_deref().map(str::trim).unwrap_or("");
             let p = Path::new(raw);
+            let p_str = p.to_string_lossy().to_string();
             if is_unc_or_device_path(p) {
-                return Err(format!(
-                    "Network/UNC or Windows device paths are not allowed for Post-Setup file: '{}'",
-                    p.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::UncPathNotAllowedFor,
+                    format!(
+                        "Network/UNC or Windows device paths are not allowed for Post-Setup file: '{p_str}'"
+                    ),
+                )
+                .with_param("label", "Post-Setup file")
+                .with_param("path", p_str));
             }
             if let Some(sess) = session_dir
                 && is_path_overlapping_dir(p, sess)
             {
-                return Err(format!(
-                    "Post-Setup file cannot reside inside temporary workspace session_current: '{}'",
-                    p.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::InputInsideSessionCurrent,
+                    format!(
+                        "Post-Setup file cannot reside inside temporary workspace session_current: '{p_str}'"
+                    ),
+                )
+                .with_param("label", "Post-Setup file")
+                .with_param("path", p_str));
             }
             let scanned = scan_post_setup_file(p)?;
             if scanned.kind != item.kind {
-                return Err(format!(
-                    "Post-Setup file '{}' extension does not match item type.",
-                    p.display()
-                ));
+                return Err(ApiError::unknown(format!(
+                    "Post-Setup file '{p_str}' extension does not match item type."
+                )));
             }
         }
     }
@@ -505,7 +557,7 @@ fn quote_cmd_value(val: &str) -> String {
     out
 }
 
-fn format_cmd_args(args: &str) -> Result<String, String> {
+fn format_cmd_args(args: &str) -> CoreResult<String> {
     validate_args_safe(args)?;
     let tokens = tokenize_win32_args(args)?;
     if tokens.is_empty() {
@@ -515,10 +567,10 @@ fn format_cmd_args(args: &str) -> Result<String, String> {
     let mut formatted = Vec::with_capacity(tokens.len());
     for tok in tokens {
         if tok.contains('"') {
-            return Err(
-                "Post-Setup arguments for Before-Logon or batch scripts must not contain escaped embedded quotes."
-                    .to_string(),
-            );
+            return Err(ApiError::new(
+                ErrorCode::PostSetupArgsUnsafe,
+                "Post-Setup arguments for Before-Logon or batch scripts must not contain escaped embedded quotes.",
+            ));
         }
         if tok.is_empty() {
             formatted.push("\"\"".to_string());
@@ -574,7 +626,7 @@ pub fn format_winget_command(item: &PostSetupItem) -> String {
     parts.join(" ")
 }
 
-pub fn generate_before_logon_cmd(plan: &PostSetupBuildPlan) -> Result<Option<String>, String> {
+pub fn generate_before_logon_cmd(plan: &PostSetupBuildPlan) -> CoreResult<Option<String>> {
     let active: Vec<(usize, &PostSetupItem)> = plan
         .items
         .iter()
@@ -836,7 +888,7 @@ pub fn generate_first_logon_cmd() -> String {
         + "\r\n"
 }
 
-pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> Result<Option<String>, String> {
+pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> CoreResult<Option<String>> {
     let active: Vec<(usize, &PostSetupItem)> = plan
         .items
         .iter()
@@ -1423,7 +1475,7 @@ fn is_amd64_shell_setup_component(e: &quick_xml::events::BytesStart<'_>) -> bool
     is_name_ok && is_arch_ok
 }
 
-pub fn merge_first_logon_into_autounattend(existing_xml: Option<&[u8]>) -> Result<Vec<u8>, String> {
+pub fn merge_first_logon_into_autounattend(existing_xml: Option<&[u8]>) -> CoreResult<Vec<u8>> {
     let Some(raw_bytes) = existing_xml else {
         let generated = format!(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n\
@@ -1446,12 +1498,14 @@ pub fn merge_first_logon_into_autounattend(existing_xml: Option<&[u8]>) -> Resul
 
     let validation = validate_autounattend_bytes(raw_bytes);
     if !validation.valid {
-        return Err(format!(
-            "Invalid autounattend.xml: {}",
-            validation
-                .error
-                .unwrap_or_else(|| "unknown XML error".to_string())
-        ));
+        let inner = validation
+            .error
+            .unwrap_or_else(|| ApiError::unknown("unknown XML error"));
+        return Err(ApiError::new(
+            ErrorCode::InvalidAutounattend,
+            format!("Invalid autounattend.xml: {}", inner.raw),
+        )
+        .with_nested("details", inner));
     }
 
     let decoded = decode_text_bytes(raw_bytes);
@@ -1477,11 +1531,16 @@ pub fn merge_first_logon_into_autounattend(existing_xml: Option<&[u8]>) -> Resul
         is_shell_setup: bool,
     }
 
-    fn expand_empty_tag(content: &str, span: &TagSpan, inner: &str) -> Result<String, String> {
+    fn expand_empty_tag(content: &str, span: &TagSpan, inner: &str) -> CoreResult<String> {
         let raw_open = &content[span.start_open..span.end_open];
         let without_close = raw_open
             .strip_suffix("/>")
-            .ok_or_else(|| format!("Expected self-closing XML tag for <{}>.", span.raw_name))?
+            .ok_or_else(|| {
+                ApiError::unknown(format!(
+                    "Expected self-closing XML tag for <{}>.",
+                    span.raw_name
+                ))
+            })?
             .trim_end_matches(|c: char| c.is_ascii_whitespace());
         Ok(format!(
             "{}{without_close}>{inner}</{}>{}",
@@ -1621,7 +1680,7 @@ pub fn merge_first_logon_into_autounattend(existing_xml: Option<&[u8]>) -> Resul
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(format!("Invalid autounattend.xml: {e}")),
+            Err(e) => return Err(ApiError::unknown(format!("Invalid autounattend.xml: {e}"))),
             _ => {}
         }
     }
@@ -1705,16 +1764,19 @@ pub fn merge_first_logon_into_autounattend(existing_xml: Option<&[u8]>) -> Resul
             )
         }
     } else {
-        return Err("Expected root XML element <unattend>.".to_string());
+        return Err(ApiError::unknown("Expected root XML element <unattend>."));
     };
 
     let merged_bytes = merged.into_bytes();
     let recheck = validate_autounattend_bytes(&merged_bytes);
     if !recheck.valid {
-        return Err(format!(
+        let inner = recheck
+            .error
+            .unwrap_or_else(|| ApiError::unknown("unknown XML error"));
+        return Err(ApiError::unknown(format!(
             "Generated autounattend.xml failed validation: {}",
-            recheck.error.unwrap_or_default()
-        ));
+            inner.raw
+        )));
     }
     Ok(merged_bytes)
 }
@@ -1723,7 +1785,7 @@ pub fn preview_post_setup_scripts(
     plan: &PostSetupBuildPlan,
     autounattend_path: Option<&Path>,
     target: &str,
-) -> Result<PostSetupPreview, String> {
+) -> CoreResult<PostSetupPreview> {
     let before_logon_cmd = generate_before_logon_cmd(plan)?;
     let setup_complete_snippet = before_logon_cmd
         .as_ref()
@@ -1747,10 +1809,14 @@ pub fn preview_post_setup_scripts(
             let existing = if let Some(xml_p) = autounattend_path {
                 let (v, b) = validate_autounattend_with_bytes(xml_p);
                 if !v.valid {
-                    return Err(format!(
-                        "Invalid autounattend.xml: {}",
-                        v.error.unwrap_or_else(|| "unknown XML error".to_string())
-                    ));
+                    let inner = v
+                        .error
+                        .unwrap_or_else(|| ApiError::unknown("unknown XML error"));
+                    return Err(ApiError::new(
+                        ErrorCode::InvalidAutounattend,
+                        format!("Invalid autounattend.xml: {}", inner.raw),
+                    )
+                    .with_nested("details", inner));
                 }
                 b
             } else {
@@ -1772,38 +1838,43 @@ pub fn preview_post_setup_scripts(
     })
 }
 
-fn ensure_clean_dir_no_reparse(mount_dir: &Path, rel_dir: &Path) -> Result<PathBuf, String> {
+fn ensure_clean_dir_no_reparse(mount_dir: &Path, rel_dir: &Path) -> CoreResult<PathBuf> {
     let mut cur = mount_dir.to_path_buf();
     for comp in rel_dir.components() {
         cur.push(comp);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if is_symlink_or_reparse(&meta) {
-                return Err(format!(
-                    "Refusing to write Post-Setup files through symlink or junction: '{}'",
-                    cur.display()
-                ));
+                let path_str = cur.to_string_lossy().to_string();
+                return Err(ApiError::new(
+                    ErrorCode::SymlinkNotAllowed,
+                    format!(
+                        "Refusing to write Post-Setup files through symlink or junction: '{path_str}'"
+                    ),
+                )
+                .with_param("path", path_str));
             }
             if !meta.is_dir() {
-                return Err(format!(
+                return Err(ApiError::unknown(format!(
                     "Post-Setup target path collides with existing file: '{}'",
                     cur.display()
-                ));
+                )));
             }
         } else {
             fs::create_dir(&cur).map_err(|e| {
-                format!(
+                ApiError::unknown(format!(
                     "Failed creating Post-Setup directory '{}': {e}",
                     cur.display()
-                )
+                ))
             })?;
         }
     }
     Ok(cur)
 }
 
-fn write_post_setup_file(path: &Path, data: &[u8]) -> Result<(), String> {
+fn write_post_setup_file(path: &Path, data: &[u8]) -> CoreResult<()> {
     prepare_file_for_overwrite(path)?;
-    fs::write(path, data).map_err(|e| format!("Failed writing '{}': {e}", path.display()))
+    fs::write(path, data)
+        .map_err(|e| ApiError::unknown(format!("Failed writing '{}': {e}", path.display())))
 }
 
 pub fn apply_post_setup_to_mount_cancellable<F, C>(
@@ -1812,7 +1883,7 @@ pub fn apply_post_setup_to_mount_cancellable<F, C>(
     plan: &PostSetupBuildPlan,
     is_cancelled: C,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str),
     C: Fn() -> bool,
@@ -1849,7 +1920,7 @@ where
             continue;
         }
         if is_cancelled() {
-            return Err("Operation cancelled by user.".to_string());
+            return Err(ApiError::cancelled());
         }
         if matches!(
             item.kind,
@@ -1898,26 +1969,30 @@ where
         let existing_text = match fs::symlink_metadata(&setup_complete_path) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
-                    return Err(format!(
-                        "Symbolic links and reparse points are not supported for '{}'.",
-                        setup_complete_path.display()
-                    ));
+                    let path_str = setup_complete_path.to_string_lossy().to_string();
+                    return Err(ApiError::new(
+                        ErrorCode::SymlinkNotAllowed,
+                        format!(
+                            "Symbolic links and reparse points are not supported for '{path_str}'."
+                        ),
+                    )
+                    .with_param("path", path_str));
                 }
                 if !meta.is_file() {
-                    return Err(format!(
+                    return Err(ApiError::unknown(format!(
                         "Target path collides with existing directory: '{}'",
                         setup_complete_path.display()
-                    ));
+                    )));
                 }
                 let bytes = read_file_bounded(&setup_complete_path, MAX_AUTOUNATTEND_BYTES, true)?;
                 Some(decode_text_bytes(&bytes))
             }
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => {
-                return Err(format!(
+                return Err(ApiError::unknown(format!(
                     "Failed inspecting '{}': {e}",
                     setup_complete_path.display()
-                ));
+                )));
             }
         };
         let final_setup_complete = build_setup_complete_content(existing_text.as_deref());

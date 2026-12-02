@@ -277,130 +277,229 @@ test("i18n pluralization handles RU and EN storageFilesCount forms", () => {
   assert.equal(i18n.t("settings.storageFilesCount", { count: 2 }), "2 files");
 });
 
-test("backendErrors.localizeBackendError and localizeXmlError translate known strings and pass through unknown ones", () => {
+test("backendErrors.localizeApiError and toBackendError localize structured payloads and pass through unknown ones", () => {
   i18n.changeLanguage("ru");
   assert.equal(
-    backendErrors.localizeBackendError(
-      "Cannot clear workspace cache while an image operation is running."
-    ),
+    backendErrors.localizeApiError({
+      code: "cannotClearCacheWhileBusy",
+      raw: "Cannot clear workspace cache while an image operation is running.",
+    }),
     i18n.t("backendErrors.cannotClearCacheWhileBusy")
   );
-  assert.notEqual(
-    backendErrors.localizeBackendError(
-      "Cannot clear workspace cache while an image operation is running."
-    ),
-    "Cannot clear workspace cache while an image operation is running."
-  );
   assert.equal(
-    backendErrors.localizeBackendError("explorer.exe not found in Windows directory."),
+    backendErrors.localizeApiError({
+      code: "explorerNotFound",
+      raw: "explorer.exe not found in Windows directory.",
+    }),
     i18n.t("backendErrors.explorerNotFound")
   );
-  assert.notEqual(
-    backendErrors.localizeBackendError("explorer.exe not found in Windows directory."),
-    "explorer.exe not found in Windows directory."
-  );
   assert.equal(
-    backendErrors.localizeBackendError("Some unmapped custom error 42"),
+    backendErrors.localizeApiError({
+      code: "unknown",
+      raw: "Some unmapped custom error 42",
+    }),
     "Some unmapped custom error 42"
   );
-
-  i18n.changeLanguage("en");
   assert.equal(
-    backendErrors.localizeBackendError("explorer.exe not found in Windows directory."),
-    i18n.t("backendErrors.explorerNotFound")
-  );
-
-  i18n.changeLanguage("ru");
-  const xmlTranslated = backendErrors.localizeXmlError(
-    "Expected root XML element <unattend>, found <settings>."
-  );
-  assert.ok(xmlTranslated.includes("<settings>"));
-  assert.notEqual(xmlTranslated, "Expected root XML element <unattend>, found <settings>.");
-  const xmlUncTranslated = backendErrors.localizeXmlError(
-    "UNC network or device paths are not allowed for '\\\\server\\share\\unattend.xml'."
-  );
-  assert.notEqual(
-    xmlUncTranslated,
-    "UNC network or device paths are not allowed for '\\\\server\\share\\unattend.xml'."
+    backendErrors.localizeApiError("Some unmapped custom error 42"),
+    "Some unmapped custom error 42"
   );
   assert.equal(
-    backendErrors.localizeXmlError("Arbitrary XML note"),
-    "Arbitrary XML note"
+    backendErrors.localizeApiError(new Error("JS error message")),
+    "JS error message"
   );
 
+  // toBackendError preserves ApiErrorPayload, strings, and Error messages
+  const payload = { code: "cannotClearCacheWhileBusy", raw: "raw fallback" };
+  assert.strictEqual(backendErrors.toBackendError(payload), payload);
+  assert.equal(backendErrors.toBackendError("plain error"), "plain error");
+  assert.equal(backendErrors.toBackendError(new Error("boom")), "boom");
+
+  // Windows paths containing apostrophes must not be HTML-escaped (escapeValue: false)
+  const pathWithApostrophe = "C:\\Users\\O'Brien\\win11.iso";
+  const pathTranslated = backendErrors.localizeApiError({
+    code: "imageFileNotFound",
+    params: { path: pathWithApostrophe },
+    raw: `Image file not found: ${pathWithApostrophe}`,
+  });
+  assert.ok(pathTranslated.includes(pathWithApostrophe));
+  assert.ok(!pathTranslated.includes("&#39;"));
+
+  // Recursive XML error localization
+  const xmlTranslated = backendErrors.localizeApiError({
+    code: "invalidAutounattend",
+    params: {
+      details: {
+        code: "xmlExpectedUnattendRoot",
+        params: { actual: "settings" },
+        raw: "Expected root XML element <unattend>, found <settings>.",
+      },
+    },
+    raw: "Invalid autounattend.xml: Expected root XML element <unattend>, found <settings>.",
+  });
   assert.equal(
-    backendErrors.localizeBackendError(
-      "Cannot change workspace directory while an image operation is running."
-    ),
-    i18n.t("backendErrors.cannotChangeWorkspaceWhileBusy")
+    xmlTranslated,
+    i18n.t("backendErrors.invalidAutounattend", {
+      details: i18n.t("xmlErrors.expectedUnattendRoot", {
+        actual: "settings",
+        interpolation: { escapeValue: false },
+      }),
+      interpolation: { escapeValue: false },
+    })
   );
+
+  // Recursive REG error localization (single line + array of syntax errors)
   assert.equal(
-    backendErrors.localizeBackendError(
-      "Selected oscdimg.exe must be a valid Microsoft-signed binary inside a protected Program Files directory."
-    ),
-    i18n.t("backendErrors.oscdimgUntrusted")
-  );
-  assert.notEqual(
-    backendErrors.localizeBackendError(
-      "Downloaded update 'kb123.msu' failed Microsoft Authenticode signature verification."
-    ),
-    "Downloaded update 'kb123.msu' failed Microsoft Authenticode signature verification."
-  );
-  assert.equal(
-    backendErrors.localizeRegMessage(
-      "Line 3: REG_LINK (hex(6)) values are not allowed in offline registry files."
-    ),
+    backendErrors.localizeApiError({
+      code: "regLinePrefix",
+      params: {
+        line: 3,
+        message: {
+          code: "regLinkNotAllowed",
+          raw: "REG_LINK (hex(6)) values are not allowed in offline registry files.",
+        },
+      },
+      raw: "Line 3: REG_LINK (hex(6)) values are not allowed in offline registry files.",
+    }),
     i18n.t("regMessages.linePrefix", {
       line: "3",
       message: i18n.t("regMessages.regLinkNotAllowed"),
     })
   );
 
-  // Stage 1 & 2 new backend error mappings (RU and EN)
+  const regMulti = backendErrors.localizeApiError({
+    code: "regSyntaxErrors",
+    params: {
+      errors: [
+        {
+          code: "regLinePrefix",
+          params: {
+            line: 2,
+            message: { code: "regEmptyKeyPath", raw: "Empty registry key path." },
+          },
+          raw: "Line 2: Empty registry key path.",
+        },
+        {
+          code: "regLinePrefix",
+          params: {
+            line: 5,
+            message: { code: "regLinkNotAllowed", raw: "REG_LINK disallowed." },
+          },
+          raw: "Line 5: REG_LINK disallowed.",
+        },
+      ],
+    },
+    raw: "Registry syntax errors",
+  });
+  assert.ok(regMulti.includes("2"));
+  assert.ok(regMulti.includes("5"));
+  assert.ok(regMulti.includes(i18n.t("regMessages.emptyKeyPath")));
+  assert.ok(regMulti.includes(i18n.t("regMessages.regLinkNotAllowed")));
+
+  // DISM hint attachment
+  const withHint = backendErrors.localizeApiError({
+    code: "failedWaitProcess",
+    params: { program: "dism.exe", details: "0x800f081e" },
+    hint: "dismHintCheckpoint",
+    raw: "Failed waiting for dism.exe: 0x800f081e",
+  });
+  assert.ok(withHint.includes("dism.exe"));
+  assert.ok(withHint.includes(i18n.t("backendErrors.dismHintCheckpoint")));
+
+  // Prototype-safe lookup: "constructor" and "__proto__" must fall back to raw safely
+  assert.equal(
+    backendErrors.localizeApiError({
+      code: "constructor",
+      raw: "safe raw constructor",
+    }),
+    "safe raw constructor"
+  );
+  assert.equal(
+    backendErrors.localizeApiError({
+      code: "__proto__",
+      raw: "safe raw proto",
+    }),
+    "safe raw proto"
+  );
+  const unsafeParams = JSON.parse('{"__proto__":"evil","path":"C:\\\\safe.wim"}');
+  const unsafeResult = backendErrors.localizeApiError({
+    code: "imageFileNotFound",
+    params: unsafeParams,
+    raw: "fallback",
+  });
+  assert.ok(unsafeResult.includes("C:\\safe.wim"));
+
+  // Other structured codes (RU and EN)
   i18n.changeLanguage("ru");
   assert.equal(
-    backendErrors.localizeBackendError("pnputil.exe not found in Windows directory."),
+    backendErrors.localizeApiError({
+      code: "cannotChangeWorkspaceWhileBusy",
+      raw: "busy",
+    }),
+    i18n.t("backendErrors.cannotChangeWorkspaceWhileBusy")
+  );
+  assert.equal(
+    backendErrors.localizeApiError({
+      code: "oscdimgUntrusted",
+      raw: "untrusted",
+    }),
+    i18n.t("backendErrors.oscdimgUntrusted")
+  );
+  assert.equal(
+    backendErrors.localizeApiError({
+      code: "updateAuthenticodeFailed",
+      params: { name: "kb123.msu" },
+      raw: "auth failed",
+    }),
+    i18n.t("backendErrors.updateAuthenticodeFailed", { name: "kb123.msu" })
+  );
+  assert.equal(
+    backendErrors.localizeApiError({ code: "pnputilNotFound", raw: "missing" }),
     i18n.t("backendErrors.pnputilNotFound")
   );
   assert.equal(
-    backendErrors.localizeBackendError(
-      "Invalid OEM driver published name 'bad.inf'. Expected format like oem12.inf."
-    ),
+    backendErrors.localizeApiError({
+      code: "driverInvalidPublishedName",
+      params: { name: "bad.inf" },
+      raw: "bad inf",
+    }),
     i18n.t("backendErrors.driverInvalidPublishedName", { name: "bad.inf" })
   );
   assert.equal(
-    backendErrors.localizeBackendError(
-      "Winget packages can only run during the First Logon (User) phase."
-    ),
+    backendErrors.localizeApiError({
+      code: "postSetupWingetPhase",
+      raw: "wrong phase",
+    }),
     i18n.t("backendErrors.postSetupWingetPhase")
   );
   assert.equal(
-    backendErrors.localizeBackendError("Invalid Winget package ID 'bad;id': bad"),
+    backendErrors.localizeApiError({
+      code: "postSetupWingetInvalid",
+      params: { id: "bad;id", details: "bad" },
+      raw: "invalid id",
+    }),
     i18n.t("backendErrors.postSetupWingetInvalid", { id: "bad;id" })
   );
-
-  i18n.changeLanguage("en");
   assert.equal(
-    backendErrors.localizeBackendError(
-      "Post-Setup FirstLogonCommands (autounattend.xml) requires ISO output target."
-    ),
-    i18n.t("backendErrors.postSetupAutounattendRequiresIso")
-  );
-
-  // Offline Services Manager backend errors (RU and EN)
-  i18n.changeLanguage("ru");
-  assert.equal(
-    backendErrors.localizeBackendError("Critical system service 'RpcSs' cannot be disabled."),
+    backendErrors.localizeApiError({
+      code: "serviceCriticalLocked",
+      params: { name: "RpcSs" },
+      raw: "locked",
+    }),
     i18n.t("backendErrors.serviceCriticalLocked", { name: "RpcSs" })
   );
-  assert.equal(
-    backendErrors.localizeBackendError("Duplicate service entry 'DiagTrack' in services plan."),
-    i18n.t("backendErrors.serviceDuplicateEntry", { name: "DiagTrack" })
-  );
+
   i18n.changeLanguage("en");
   assert.equal(
-    backendErrors.localizeBackendError("Invalid service name 'bad\\svc'."),
-    i18n.t("backendErrors.serviceInvalidName", { name: "bad\\svc" })
+    backendErrors.localizeApiError({ code: "explorerNotFound", raw: "missing" }),
+    i18n.t("backendErrors.explorerNotFound")
+  );
+  assert.equal(
+    backendErrors.localizeApiError({
+      code: "postSetupAutounattendRequiresIso",
+      raw: "iso required",
+    }),
+    i18n.t("backendErrors.postSetupAutounattendRequiresIso")
   );
 });
 

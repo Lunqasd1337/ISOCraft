@@ -17,12 +17,13 @@ import {
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal } from "../FluentMotion";
-import { localizeBackendError } from "../../utils/backendErrors";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 
 const CatalogModal = lazy(() =>
   import("./CatalogModal").then((m) => ({ default: m.CatalogModal }))
 );
 import type {
+  BackendErrorValue,
   UpdateQueueItem,
   UpdateScanInfo,
   UpdatesQueueState,
@@ -46,7 +47,7 @@ export function UpdatesScreen({
   onChangeUpdatesQueue,
 }: UpdatesScreenProps) {
   const { t } = useTranslation();
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
   const [isCatalogOpen, setIsCatalogOpen] = useState(false);
 
   const mergeUpdateItems = (added: UpdateQueueItem[]) => {
@@ -74,7 +75,7 @@ export function UpdatesScreen({
         const info = await invoke<UpdateScanInfo>("scan_update_path", { path: p });
         added.push(info);
       } catch (err) {
-        setScanError(String(err));
+        setScanError(toBackendError(err));
       }
     }
     mergeUpdateItems(added);
@@ -91,7 +92,7 @@ export function UpdatesScreen({
         await scanAndAddPaths(selected);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -106,7 +107,7 @@ export function UpdatesScreen({
         await scanAndAddPaths([selected]);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -175,7 +176,7 @@ export function UpdatesScreen({
                 <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                 <span className="break-words">
                   {t("screens.updates.scanError", {
-                    error: localizeBackendError(scanError),
+                    error: localizeApiError(scanError),
                   })}
                 </span>
               </div>

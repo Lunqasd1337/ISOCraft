@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{is_symlink_or_reparse, is_unc_or_device_path, write_file_atomic};
 use crate::image::decode_text_bytes;
 use chrono::Local;
@@ -10,6 +11,62 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_LOG_ENTRIES: usize = 5000;
+pub const MAX_FRONTEND_ERROR_LOG_BYTES: usize = 8 * 1024;
+
+/// Sanitizes an error message and optional React component stack reported from the UI:
+/// normalizes line endings, strips ASCII/Unicode control characters (except `\n`),
+/// and truncates UTF-8-safely to [`MAX_FRONTEND_ERROR_LOG_BYTES`].
+pub fn sanitize_frontend_error_log(message: &str, component_stack: Option<&str>) -> String {
+    fn clean_text(input: &str) -> String {
+        let mut out = String::with_capacity(input.len().min(MAX_FRONTEND_ERROR_LOG_BYTES));
+        let mut prev_cr = false;
+        for ch in input.chars() {
+            if ch == '\r' {
+                out.push('\n');
+                prev_cr = true;
+                continue;
+            }
+            if ch == '\n' {
+                if !prev_cr {
+                    out.push('\n');
+                }
+                prev_cr = false;
+                continue;
+            }
+            prev_cr = false;
+            if ch == '\t' {
+                out.push(' ');
+            } else if !ch.is_control() {
+                out.push(ch);
+            }
+        }
+        out.trim().to_string()
+    }
+
+    let clean_msg = clean_text(message);
+    let clean_stack = component_stack.map(clean_text).filter(|s| !s.is_empty());
+
+    let mut combined = if clean_msg.is_empty() {
+        "Frontend UI error (empty message)".to_string()
+    } else {
+        format!("Frontend UI error: {clean_msg}")
+    };
+    if let Some(stack) = clean_stack {
+        combined.push_str("\nComponent stack:\n");
+        combined.push_str(&stack);
+    }
+
+    if combined.len() <= MAX_FRONTEND_ERROR_LOG_BYTES {
+        return combined;
+    }
+
+    const SUFFIX: &str = " [truncated]";
+    let max_prefix = MAX_FRONTEND_ERROR_LOG_BYTES.saturating_sub(SUFFIX.len());
+    let cut = combined.floor_char_boundary(max_prefix);
+    combined.truncate(cut);
+    combined.push_str(SUFFIX);
+    combined
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,11 +156,7 @@ impl SessionLogger {
         guard.iter().cloned().collect()
     }
 
-    pub fn export_diagnostics(
-        &self,
-        dest_path: &Path,
-        workspace_dir: &Path,
-    ) -> Result<String, String> {
+    pub fn export_diagnostics(&self, dest_path: &Path, workspace_dir: &Path) -> CoreResult<String> {
         let snapshot = self.snapshot();
         Self::export_diagnostics_from_entries(&snapshot, dest_path, workspace_dir)
     }
@@ -112,7 +165,7 @@ impl SessionLogger {
         entries: &[LogEntry],
         dest_path: &Path,
         workspace_dir: &Path,
-    ) -> Result<String, String> {
+    ) -> CoreResult<String> {
         let mut report = String::new();
         report.push_str("=== ISOCraft Diagnostic Log ===\n");
         report.push_str(&format!(
@@ -172,13 +225,23 @@ impl SessionLogger {
         }
 
         if is_unc_or_device_path(dest_path) {
-            return Err(format!(
-                "Failed to write diagnostics file: UNC network or device path '{}' is not allowed.",
+            let details = format!(
+                "UNC network or device path '{}' is not allowed.",
                 dest_path.display()
-            ));
+            );
+            return Err(ApiError::new(
+                ErrorCode::DiagWriteFailed,
+                format!("Failed to write diagnostics file: {details}"),
+            )
+            .with_param("details", details));
         }
-        write_file_atomic(dest_path, report.as_bytes())
-            .map_err(|e| format!("Failed to write diagnostics file: {e}"))?;
+        write_file_atomic(dest_path, report.as_bytes()).map_err(|e| {
+            ApiError::new(
+                ErrorCode::DiagWriteFailed,
+                format!("Failed to write diagnostics file: {e}"),
+            )
+            .with_param("details", e.raw)
+        })?;
         Ok(dest_path.to_string_lossy().to_string())
     }
 }
@@ -284,5 +347,24 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_frontend_error_log_strips_controls_and_caps_8kib_utf8_safely() {
+        let msg = "TypeError:\x1b[31m boom\x00\r\nline2\tcol";
+        let stack = Some("  at App\x07\r\n  at Root  ");
+        let cleaned = sanitize_frontend_error_log(msg, stack);
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\x00'));
+        assert!(!cleaned.contains('\x07'));
+        assert!(!cleaned.contains('\r'));
+        assert!(cleaned.contains("Frontend UI error: TypeError:[31m boom\nline2 col"));
+        assert!(cleaned.contains("Component stack:\nat App\n  at Root"));
+
+        // Multibyte Cyrillic text exceeding 8 KiB must truncate on valid UTF-8 boundary
+        let long_msg = "Ошибка_".repeat(2000);
+        let truncated = sanitize_frontend_error_log(&long_msg, Some("стек".repeat(500).as_str()));
+        assert!(truncated.len() <= MAX_FRONTEND_ERROR_LOG_BYTES);
+        assert!(truncated.ends_with(" [truncated]"));
     }
 }

@@ -14,7 +14,7 @@ import {
   type PendingResetAction,
 } from "./components/ConfirmResetModal";
 import { ScreenTransition } from "./components/FluentMotion";
-import { localizeBackendError } from "./utils/backendErrors";
+import { localizeApiError, toBackendError } from "./utils/backendErrors";
 import { prefersReducedMotion } from "./utils/motion";
 import { getBaseName, validateDestinationClient } from "./utils/destinationValidation";
 import { ImageScreen } from "./components/screens/ImageScreen";
@@ -47,6 +47,7 @@ import type {
   AppTheme,
   AppUpdateInfo,
   AppsQueueState,
+  BackendErrorValue,
   BuildProgressEvent,
   BuildResultState,
   DriversQueueState,
@@ -151,19 +152,19 @@ export function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [showCloseGuard, setShowCloseGuard] = useState(false);
   const [recovering, setRecovering] = useState(false);
-  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const [recoveryError, setRecoveryError] = useState<BackendErrorValue | null>(null);
 
   // Stage 2: Image Inspection & Build State
   const [selectedImagePath, setSelectedImagePath] = useState<string | null>(null);
   const [inspection, setInspection] = useState<ImageInspectionResult | null>(null);
   const [inspecting, setInspecting] = useState(false);
-  const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspectError, setInspectError] = useState<BackendErrorValue | null>(null);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
 
   // Stage 3: Edition Catalog + Apps/Features Queue
   const [catalog, setCatalog] = useState<ImageCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
-  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogError, setCatalogError] = useState<BackendErrorValue | null>(null);
   const [appsQueue, setAppsQueue] = useState<AppsQueueState>(EMPTY_APPS_QUEUE);
   const [featuresQueue, setFeaturesQueue] =
     useState<FeaturesQueueState>(EMPTY_FEATURES_QUEUE);
@@ -192,7 +193,7 @@ export function App() {
 
   const [isBuilding, setIsBuilding] = useState(false);
   const [cancellingBuild, setCancellingBuild] = useState(false);
-  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<BackendErrorValue | null>(null);
   const [buildStartedAt, setBuildStartedAt] = useState<number | null>(null);
   const [buildProgress, setBuildProgress] = useState<BuildProgressEvent | null>(null);
   const [buildResultMessage, setBuildResultMessage] =
@@ -291,7 +292,7 @@ export function App() {
         setCatalog(res);
       } catch (err) {
         if (catalogSeqRef.current !== reqId) return;
-        setCatalogError(String(err));
+        setCatalogError(toBackendError(err));
       } finally {
         if (catalogSeqRef.current === reqId) {
           setCatalogLoading(false);
@@ -432,7 +433,7 @@ export function App() {
       await invoke("recover_workspace");
       await refreshEnvironment();
     } catch (err) {
-      setRecoveryError(String(err));
+      setRecoveryError(toBackendError(err));
     } finally {
       setRecovering(false);
     }
@@ -497,7 +498,7 @@ export function App() {
       }
     } catch (err) {
       if (inspectSeqRef.current !== inspSeq) return;
-      setInspectError(String(err));
+      setInspectError(toBackendError(err));
     } finally {
       if (inspectSeqRef.current === inspSeq) {
         setInspecting(false);
@@ -688,7 +689,7 @@ export function App() {
         } catch (err) {
           setBuildResultMessage({
             ok: false,
-            error: String(err),
+            error: toBackendError(err),
           });
           return;
         }
@@ -813,7 +814,7 @@ export function App() {
       } catch (err) {
         setBuildResultMessage({
           ok: false,
-          error: String(err),
+          error: toBackendError(err),
         });
       } finally {
         setIsBuilding(false);
@@ -834,7 +835,7 @@ export function App() {
       setIsBuilding(false);
       setBuildStartedAt(null);
     } catch (err) {
-      setCancelError(String(err));
+      setCancelError(toBackendError(err));
     } finally {
       setCancellingBuild(false);
       await refreshEnvironment();
@@ -1019,7 +1020,7 @@ export function App() {
                 </div>
                 {recoveryError && (
                   <div className="text-[12px] text-status-danger bg-status-danger-bg rounded px-2.5 py-1.5">
-                    {localizeBackendError(recoveryError)}
+                    {localizeApiError(recoveryError)}
                   </div>
                 )}
               </div>

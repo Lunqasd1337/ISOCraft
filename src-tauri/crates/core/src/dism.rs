@@ -1,5 +1,6 @@
 use crate::apps::{ProvisionedAppxInfo, extract_package_family_name, protected_appx_reason};
 use crate::drivers::{InstalledDriverInfo, RawPsDriver, map_raw_drivers};
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::features::{WindowsCapabilityInfo, WindowsFeatureInfo};
 use crate::fs_utils::{
     is_symlink_or_reparse, is_unc_or_device_path, read_file_bounded, write_file_atomic,
@@ -182,13 +183,17 @@ fn map_raw_capabilities(raw: Vec<RawPsCapability>) -> Vec<WindowsCapabilityInfo>
     out
 }
 
-pub(crate) fn extract_framed_json(raw: &str) -> Result<&str, String> {
+pub(crate) fn extract_framed_json(raw: &str) -> CoreResult<&str> {
     let Some(begin_pos) = raw.find(JSON_BEGIN_MARKER) else {
-        return Err("Failed locating framed JSON begin marker in PowerShell output.".to_string());
+        return Err(ApiError::unknown(
+            "Failed locating framed JSON begin marker in PowerShell output.",
+        ));
     };
     let after_begin = &raw[begin_pos + JSON_BEGIN_MARKER.len()..];
     let Some(end_pos) = after_begin.find(JSON_END_MARKER) else {
-        return Err("Failed locating framed JSON end marker in PowerShell output.".to_string());
+        return Err(ApiError::unknown(
+            "Failed locating framed JSON end marker in PowerShell output.",
+        ));
     };
     Ok(after_begin[..end_pos].trim())
 }
@@ -200,13 +205,13 @@ pub type CatalogBundleTuple = (
     Vec<InstalledDriverInfo>,
 );
 
-pub fn parse_ps_catalog_bundle_json(json_str: &str) -> Result<CatalogBundleTuple, String> {
+pub fn parse_ps_catalog_bundle_json(json_str: &str) -> CoreResult<CatalogBundleTuple> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() || trimmed == "null" {
         return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
     }
     let raw: RawPsCatalogBundle = serde_json::from_str(trimmed)
-        .map_err(|e| format!("Failed parsing DISM Catalog Bundle JSON: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed parsing DISM Catalog Bundle JSON: {e}")))?;
     Ok((
         map_raw_appx(raw.appx),
         map_raw_features(raw.features),
@@ -215,44 +220,44 @@ pub fn parse_ps_catalog_bundle_json(json_str: &str) -> Result<CatalogBundleTuple
     ))
 }
 
-pub fn parse_ps_appx_json(json_str: &str) -> Result<Vec<ProvisionedAppxInfo>, String> {
+pub fn parse_ps_appx_json(json_str: &str) -> CoreResult<Vec<ProvisionedAppxInfo>> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(Vec::new());
     }
-    let raw: Vec<RawPsAppx> =
-        serde_json::from_str(trimmed).map_err(|e| format!("Failed parsing DISM Appx JSON: {e}"))?;
+    let raw: Vec<RawPsAppx> = serde_json::from_str(trimmed)
+        .map_err(|e| ApiError::unknown(format!("Failed parsing DISM Appx JSON: {e}")))?;
     Ok(map_raw_appx(raw))
 }
 
-pub fn parse_ps_features_json(json_str: &str) -> Result<Vec<WindowsFeatureInfo>, String> {
+pub fn parse_ps_features_json(json_str: &str) -> CoreResult<Vec<WindowsFeatureInfo>> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(Vec::new());
     }
     let raw: Vec<RawPsFeature> = serde_json::from_str(trimmed)
-        .map_err(|e| format!("Failed parsing DISM Features JSON: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed parsing DISM Features JSON: {e}")))?;
     Ok(map_raw_features(raw))
 }
 
-pub fn parse_ps_capabilities_json(json_str: &str) -> Result<Vec<WindowsCapabilityInfo>, String> {
+pub fn parse_ps_capabilities_json(json_str: &str) -> CoreResult<Vec<WindowsCapabilityInfo>> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(Vec::new());
     }
     let raw: Vec<RawPsCapability> = serde_json::from_str(trimmed)
-        .map_err(|e| format!("Failed parsing DISM Capabilities JSON: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed parsing DISM Capabilities JSON: {e}")))?;
     Ok(map_raw_capabilities(raw))
 }
 
-pub async fn query_mounted_appx_list(mount_dir: &Path) -> Result<Vec<ProvisionedAppxInfo>, String> {
+pub async fn query_mounted_appx_list(mount_dir: &Path) -> CoreResult<Vec<ProvisionedAppxInfo>> {
     query_mounted_appx_list_tracked(mount_dir, None).await
 }
 
 pub async fn query_mounted_appx_list_tracked(
     mount_dir: &Path,
     guard: Option<&ProcessGuard>,
-) -> Result<Vec<ProvisionedAppxInfo>, String> {
+) -> CoreResult<Vec<ProvisionedAppxInfo>> {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; Import-Module Dism -ErrorAction Stop; \
          $items = @(Get-AppxProvisionedPackage -Path $env:ISOCRAFT_TARGET_PATH -ErrorAction Stop | Select-Object DisplayName, PackageName, @{{N='Version';E={{$_.Version.ToString()}}}}, PublisherId); \
@@ -270,16 +275,14 @@ pub async fn query_mounted_appx_list_tracked(
     parse_ps_appx_json(json)
 }
 
-pub async fn query_mounted_features_list(
-    mount_dir: &Path,
-) -> Result<Vec<WindowsFeatureInfo>, String> {
+pub async fn query_mounted_features_list(mount_dir: &Path) -> CoreResult<Vec<WindowsFeatureInfo>> {
     query_mounted_features_list_tracked(mount_dir, None).await
 }
 
 pub async fn query_mounted_features_list_tracked(
     mount_dir: &Path,
     guard: Option<&ProcessGuard>,
-) -> Result<Vec<WindowsFeatureInfo>, String> {
+) -> CoreResult<Vec<WindowsFeatureInfo>> {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; Import-Module Dism -ErrorAction Stop; \
          $items = @(Get-WindowsOptionalFeature -Path $env:ISOCRAFT_TARGET_PATH -ErrorAction Stop | Select-Object FeatureName, @{{N='State';E={{$_.State.ToString()}}}}); \
@@ -299,14 +302,14 @@ pub async fn query_mounted_features_list_tracked(
 
 pub async fn query_mounted_capabilities_list(
     mount_dir: &Path,
-) -> Result<Vec<WindowsCapabilityInfo>, String> {
+) -> CoreResult<Vec<WindowsCapabilityInfo>> {
     query_mounted_capabilities_list_tracked(mount_dir, None).await
 }
 
 pub async fn query_mounted_capabilities_list_tracked(
     mount_dir: &Path,
     guard: Option<&ProcessGuard>,
-) -> Result<Vec<WindowsCapabilityInfo>, String> {
+) -> CoreResult<Vec<WindowsCapabilityInfo>> {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; Import-Module Dism -ErrorAction Stop; \
          $items = @(Get-WindowsCapability -Path $env:ISOCRAFT_TARGET_PATH -ErrorAction Stop | Select-Object Name, @{{N='State';E={{$_.State.ToString()}}}}); \
@@ -327,7 +330,7 @@ pub async fn query_mounted_capabilities_list_tracked(
 pub async fn query_mounted_catalog_bundle_tracked(
     mount_dir: &Path,
     guard: Option<&ProcessGuard>,
-) -> Result<CatalogBundleTuple, String> {
+) -> CoreResult<CatalogBundleTuple> {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; Import-Module Dism -ErrorAction Stop; \
          $p = $env:ISOCRAFT_TARGET_PATH; \
@@ -362,7 +365,7 @@ pub(crate) async fn run_dism_command<F>(
     args: &[String],
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<CommandOutput, String>
+) -> CoreResult<CommandOutput>
 where
     F: FnMut(&str) + Send,
 {
@@ -380,18 +383,18 @@ pub(crate) async fn run_dism_step<F>(
     error_prefix: &str,
     guard: Option<&ProcessGuard>,
     on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
     let out = run_dism_command(dism_path, args, guard, on_log).await?;
     if out.exit_code != 0 {
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "{error_prefix} (exit {}): {} {}",
             out.exit_code,
             out.stdout.trim(),
             out.stderr.trim()
-        ));
+        )));
     }
     Ok(())
 }
@@ -419,30 +422,38 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn validate_catalog_source(source_path: &Path) -> Result<(), String> {
+fn validate_catalog_source(source_path: &Path) -> CoreResult<()> {
+    let path_str = source_path.to_string_lossy().to_string();
     if is_unc_or_device_path(source_path) {
-        return Err(format!(
-            "Source image must be a regular non-symlink file: '{}'",
-            source_path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::SourceSymlinkUnsupported,
+            format!("Source image must be a regular non-symlink file: '{path_str}'"),
+        )
+        .with_param("path", path_str));
     }
-    let meta = fs::symlink_metadata(source_path)
-        .map_err(|_| format!("Image file not found: {}", source_path.display()))?;
+    let meta = fs::symlink_metadata(source_path).map_err(|_| {
+        ApiError::new(
+            ErrorCode::ImageFileNotFound,
+            format!("Image file not found: {path_str}"),
+        )
+        .with_param("path", &path_str)
+    })?;
     if is_symlink_or_reparse(&meta) || !meta.is_file() {
-        return Err(format!(
-            "Source image must be a regular non-symlink file: '{}'",
-            source_path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::SourceSymlinkUnsupported,
+            format!("Source image must be a regular non-symlink file: '{path_str}'"),
+        )
+        .with_param("path", path_str));
     }
     Ok(())
 }
 
 async fn try_load_cached_catalog(cache_path: &Path, index: u32) -> Option<ImageCatalog> {
-    if !cache_path.is_file() {
-        return None;
-    }
     let cp = cache_path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Option<ImageCatalog> {
+        if !cp.is_file() {
+            return None;
+        }
         let bytes = read_file_bounded(&cp, 32 * 1024 * 1024, true).ok()?;
         let raw = std::str::from_utf8(&bytes).ok()?;
         let mut cached = serde_json::from_str::<ImageCatalog>(raw).ok()?;
@@ -472,77 +483,84 @@ fn prepare_ro_inspect_dirs(
     inspect_dir: &Path,
     ro_mount_dir: &Path,
     temp_wim: &Path,
-) -> Result<(), String> {
+) -> CoreResult<()> {
     if let Ok(meta) = fs::symlink_metadata(inspect_dir)
         && (is_symlink_or_reparse(&meta) || !meta.is_dir())
     {
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "Inspect directory '{}' must be a regular non-symlink directory.",
             inspect_dir.display()
-        ));
+        )));
     }
 
     match fs::symlink_metadata(ro_mount_dir) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
-                return Err(format!(
-                    "Symbolic links and reparse points are not allowed for '{}'.",
-                    ro_mount_dir.display()
-                ));
+                let path_str = ro_mount_dir.to_string_lossy().to_string();
+                return Err(ApiError::new(
+                    ErrorCode::SymlinkNotAllowed,
+                    format!("Symbolic links and reparse points are not allowed for '{path_str}'."),
+                )
+                .with_param("path", path_str));
             }
             if meta.is_dir() {
                 let _ = clear_readonly_recursive(ro_mount_dir);
                 fs::remove_dir_all(ro_mount_dir).map_err(|e| {
-                    format!(
+                    ApiError::unknown(format!(
                         "Failed cleaning stale read-only mount dir '{}': {e}",
                         ro_mount_dir.display()
-                    )
+                    ))
                 })?;
             } else {
                 fs::remove_file(ro_mount_dir).map_err(|e| {
-                    format!(
+                    ApiError::unknown(format!(
                         "Failed removing stale mount path '{}': {e}",
                         ro_mount_dir.display()
-                    )
+                    ))
                 })?;
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Failed inspecting read-only mount dir '{}': {e}",
                 ro_mount_dir.display()
-            ));
+            )));
         }
     }
 
     match fs::symlink_metadata(temp_wim) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
-                return Err(format!(
-                    "Symbolic links and reparse points are not allowed for '{}'.",
-                    temp_wim.display()
-                ));
+                let path_str = temp_wim.to_string_lossy().to_string();
+                return Err(ApiError::new(
+                    ErrorCode::SymlinkNotAllowed,
+                    format!("Symbolic links and reparse points are not allowed for '{path_str}'."),
+                )
+                .with_param("path", path_str));
             }
             let _ = clear_readonly_recursive(temp_wim);
             if meta.is_dir() {
-                fs::remove_dir_all(temp_wim)
-                    .map_err(|e| format!("Failed cleaning stale temp WIM dir: {e}"))?;
+                fs::remove_dir_all(temp_wim).map_err(|e| {
+                    ApiError::unknown(format!("Failed cleaning stale temp WIM dir: {e}"))
+                })?;
             } else {
-                fs::remove_file(temp_wim)
-                    .map_err(|e| format!("Failed removing stale temp WIM: {e}"))?;
+                fs::remove_file(temp_wim).map_err(|e| {
+                    ApiError::unknown(format!("Failed removing stale temp WIM: {e}"))
+                })?;
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Failed inspecting temp WIM '{}': {e}",
                 temp_wim.display()
-            ));
+            )));
         }
     }
 
-    fs::create_dir_all(inspect_dir).map_err(|e| format!("Failed creating inspect directory: {e}"))
+    fs::create_dir_all(inspect_dir)
+        .map_err(|e| ApiError::unknown(format!("Failed creating inspect directory: {e}")))
 }
 
 async fn prepare_wim_for_ro_mount<F>(
@@ -553,7 +571,7 @@ async fn prepare_wim_for_ro_mount<F>(
     temp_wim: &Path,
     guard: Option<&ProcessGuard>,
     on_log: &mut F,
-) -> Result<(PathBuf, u32), String>
+) -> CoreResult<(PathBuf, u32)>
 where
     F: FnMut(&str) + Send,
 {
@@ -575,7 +593,14 @@ where
             let iso_guard = MountedIsoGuard::mount(source_path, guard).await?;
             let drive_root = iso_guard.drive_root();
 
-            let export_res = match locate_install_image_in_root(&drive_root) {
+            let located =
+                tokio::task::spawn_blocking(move || locate_install_image_in_root(&drive_root))
+                    .await
+                    .map_err(|e| {
+                        ApiError::unknown(format!("ISO payload probe task failed: {e}"))
+                    })?;
+
+            let export_res = match located {
                 Some((install_path, kind)) => {
                     if kind == "esd" {
                         on_log(
@@ -589,9 +614,9 @@ where
                     })
                     .await
                 }
-                None => Err(
-                    "ISO does not contain sources\\install.wim or sources\\install.esd".to_string(),
-                ),
+                None => Err(ApiError::unknown(
+                    "ISO does not contain sources\\install.wim or sources\\install.esd",
+                )),
             };
 
             let _ = iso_guard.dismount().await;
@@ -607,7 +632,7 @@ async fn query_offline_services_for_catalog(
     workspace_dir: &Path,
     preferred_lang: Option<&str>,
     guard: Option<&ProcessGuard>,
-) -> Result<Vec<WindowsServiceInfo>, String> {
+) -> CoreResult<Vec<WindowsServiceInfo>> {
     let mount_clone = mount_dir.to_path_buf();
     let inspect_clone = inspect_dir.to_path_buf();
     let ws_clone = workspace_dir.to_path_buf();
@@ -626,36 +651,36 @@ async fn query_offline_services_for_catalog(
             },
             |_msg| {},
         )?;
-        Ok::<Vec<WindowsServiceInfo>, String>(build_services_from_raw(
+        Ok::<Vec<WindowsServiceInfo>, ApiError>(build_services_from_raw(
             &mount_clone,
             raw,
             lang_clone.as_deref(),
         ))
     })
     .await
-    .map_err(|e| format!("Offline services scan task panicked: {e}"))
+    .map_err(|e| ApiError::unknown(format!("Offline services scan task panicked: {e}")))
     .and_then(|r| r)
 }
 
-async fn save_cached_catalog(cache_path: &Path, catalog: &ImageCatalog) -> Result<(), String> {
+async fn save_cached_catalog(cache_path: &Path, catalog: &ImageCatalog) -> CoreResult<()> {
     let cache_clone = cache_path.to_path_buf();
     let cat_clone = catalog.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    tokio::task::spawn_blocking(move || -> CoreResult<()> {
         let cache_is_symlink = fs::symlink_metadata(&cache_clone)
             .map(|m| is_symlink_or_reparse(&m))
             .unwrap_or(false);
         if cache_is_symlink {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Refusing to write catalog cache to symlink '{}'.",
                 cache_clone.display()
-            ));
+            )));
         }
         let json = serde_json::to_string_pretty(&cat_clone)
-            .map_err(|e| format!("Failed serializing catalog cache: {e}"))?;
+            .map_err(|e| ApiError::unknown(format!("Failed serializing catalog cache: {e}")))?;
         write_file_atomic(&cache_clone, json.as_bytes())
     })
     .await
-    .map_err(|e| format!("Catalog cache write task panicked: {e}"))?
+    .map_err(|e| ApiError::unknown(format!("Catalog cache write task panicked: {e}")))?
 }
 
 /// Loads the catalog (Provisioned Appx, Optional Features, Capabilities, Drivers, Services) for a selected edition.
@@ -673,7 +698,7 @@ pub async fn load_image_catalog<F>(
     preferred_lang: Option<&str>,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<ImageCatalog, String>
+) -> CoreResult<ImageCatalog>
 where
     F: FnMut(&str) + Send,
 {
@@ -681,7 +706,7 @@ where
     let ws_for_cache = workspace_dir.to_path_buf();
     let src_for_cache = source_path.to_path_buf();
     let lang_for_cache = preferred_lang.map(str::to_string);
-    let cache_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+    let cache_path = tokio::task::spawn_blocking(move || -> CoreResult<PathBuf> {
         validate_catalog_source(&src_check)?;
         Ok(catalog_cache_path(
             &ws_for_cache,
@@ -691,7 +716,7 @@ where
         ))
     })
     .await
-    .map_err(|e| format!("Catalog source validation task failed: {e}"))??;
+    .map_err(|e| ApiError::unknown(format!("Catalog source validation task failed: {e}")))??;
 
     if !force_refresh && let Some(cached) = try_load_cached_catalog(&cache_path, index).await {
         on_log(&format!(
@@ -705,12 +730,16 @@ where
         return Ok(cached);
     }
 
-    let (ws_state, is_corrupted) = read_workspace_state_status(workspace_dir);
+    let ws_check = workspace_dir.to_path_buf();
+    let (ws_state, is_corrupted) =
+        tokio::task::spawn_blocking(move || read_workspace_state_status(&ws_check))
+            .await
+            .map_err(|e| ApiError::unknown(format!("Workspace state check task failed: {e}")))?;
     if is_corrupted || !ws_state.active_mounts.is_empty() || !ws_state.loaded_hives.is_empty() {
-        return Err(
-            "Workspace has active WIM mounts or loaded registry hives. Run workspace recovery before starting a build."
-                .to_string(),
-        );
+        return Err(ApiError::new(
+            ErrorCode::BuildDirtyWorkspace,
+            "Workspace has active WIM mounts or loaded registry hives. Run workspace recovery before starting a build.",
+        ));
     }
 
     let inspect_dir = workspace_dir.join("cache").join("ro_inspect");
@@ -724,12 +753,12 @@ where
         prepare_ro_inspect_dirs(&insp_clone, &mount_clone, &wim_clone)
     })
     .await
-    .map_err(|e| format!("Failed preparing inspect directories task: {e}"))??;
+    .map_err(|e| ApiError::unknown(format!("Failed preparing inspect directories task: {e}")))??;
 
     let mut temp_wim_guard =
         TempFileGuard::new(temp_wim.clone(), !matches!(source_kind, SourceKind::Wim));
 
-    let res: Result<ImageCatalog, String> = async {
+    let res: CoreResult<ImageCatalog> = async {
         let (wim_to_mount, mount_index) = prepare_wim_for_ro_mount(
             wimlib_path,
             source_path,
@@ -783,7 +812,9 @@ where
             (Err(qerr), Ok(())) => return Err(qerr),
             (Ok(_), Err(uerr)) => return Err(uerr),
             (Err(qerr), Err(uerr)) => {
-                return Err(format!("{qerr}; additionally unmount failed: {uerr}"));
+                return Err(ApiError::unknown(format!(
+                    "{qerr}; additionally unmount failed: {uerr}"
+                )));
             }
         };
 
@@ -791,7 +822,7 @@ where
             Ok(svcs) => (svcs, true),
             Err(err) => {
                 if guard.is_some_and(|g| g.is_cancel_requested()) {
-                    return Err("Operation cancelled by user.".to_string());
+                    return Err(ApiError::cancelled());
                 }
                 on_log(&format!(
                     "Warning: failed reading offline services catalog ({err}); continuing without services."
@@ -835,7 +866,7 @@ where
     }
     .await;
 
-    if temp_wim_guard.active && temp_wim.exists() {
+    if temp_wim_guard.active && tokio::fs::try_exists(&temp_wim).await.unwrap_or(false) {
         let _ = tokio::fs::remove_file(&temp_wim).await;
         temp_wim_guard.defuse();
     }

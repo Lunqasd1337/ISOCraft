@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult};
 use crate::fs_utils::is_symlink_or_reparse;
 use crate::services::{RawOfflineService, ServiceApplyReport, ServiceStartChange};
 use std::path::Path;
@@ -219,29 +220,30 @@ mod win32_impl {
         workspace_dir: &Path,
         is_cancelled: C,
         mut on_log: F,
-    ) -> Result<Vec<RawOfflineService>, String>
+    ) -> CoreResult<Vec<RawOfflineService>>
     where
         F: FnMut(&str),
         C: Fn() -> bool,
     {
         let src_system = mount_dir.join(OfflineHive::System.relative_hive_path());
         if !src_system.is_file() {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Offline registry hive file missing: {}",
                 src_system.display()
-            ));
+            )));
         }
 
         std::fs::create_dir_all(inspect_dir)
-            .map_err(|e| format!("Failed creating inspect dir: {e}"))?;
+            .map_err(|e| ApiError::unknown(format!("Failed creating inspect dir: {e}")))?;
         cleanup_temp_system_hive_files(inspect_dir);
         let _cleanup_guard = TempSystemHiveCleanup(inspect_dir);
 
         let hive_nonce = next_hive_nonce();
         let temp_base = make_temp_system_filename(&hive_nonce);
         let dst_system = inspect_dir.join(&temp_base);
-        std::fs::copy(&src_system, &dst_system)
-            .map_err(|e| format!("Failed copying SYSTEM hive for inspection: {e}"))?;
+        std::fs::copy(&src_system, &dst_system).map_err(|e| {
+            ApiError::unknown(format!("Failed copying SYSTEM hive for inspection: {e}"))
+        })?;
         clear_file_attributes_for_delete(&dst_system);
 
         for log_ext in ["LOG1", "LOG2"] {
@@ -260,9 +262,9 @@ mod win32_impl {
 
         enable_backup_restore_privileges()?;
         let mut session = LoadedHiveSession::new(workspace_dir);
-        let inner: Result<Vec<RawOfflineService>, String> = (|| {
+        let inner: CoreResult<Vec<RawOfflineService>> = (|| {
             if is_cancelled() {
-                return Err("Operation cancelled by user.".to_string());
+                return Err(ApiError::cancelled());
             }
             let temp_root = session.load_hive_file(
                 None,
@@ -285,7 +287,7 @@ mod win32_impl {
             let mut raw_services = Vec::with_capacity(names.len());
             for name in names {
                 if is_cancelled() {
-                    return Err("Operation cancelled by user.".to_string());
+                    return Err(ApiError::cancelled());
                 }
                 let trace = format!("{temp_root}\\{services_subkey}\\{name}");
                 let Ok(Some(entry_key)) = open_single_segment_no_link(
@@ -352,7 +354,7 @@ mod win32_impl {
         changes: &[ServiceStartChange],
         is_cancelled: C,
         mut on_log: F,
-    ) -> Result<ServiceApplyReport, String>
+    ) -> CoreResult<ServiceApplyReport>
     where
         F: FnMut(&str),
         C: Fn() -> bool,
@@ -369,9 +371,9 @@ mod win32_impl {
         let mut session = LoadedHiveSession::new(workspace_dir);
         let mut report = ServiceApplyReport::default();
 
-        let apply_res: Result<(), String> = (|| {
+        let apply_res: CoreResult<()> = (|| {
             if is_cancelled() {
-                return Err("Operation cancelled by user.".to_string());
+                return Err(ApiError::cancelled());
             }
             let sys_temp = session.load_hive(OfflineHive::System, mount_dir, &mut on_log)?;
             let control_set_name = read_current_control_set_name(&sys_temp, &mut on_log);
@@ -383,7 +385,7 @@ mod win32_impl {
             let access = REG_SAM_FLAGS(KEY_QUERY_VALUE.0 | KEY_SET_VALUE.0);
             for change in changes {
                 if is_cancelled() {
-                    return Err("Operation cancelled by user.".to_string());
+                    return Err(ApiError::cancelled());
                 }
                 let subkey = format!("{control_set_name}\\Services\\{}", change.name);
                 let Some(key) = open_subkey_no_links(&sys_temp, &subkey, access)? else {
@@ -425,10 +427,10 @@ mod win32_impl {
                     )
                 };
                 if err != ERROR_SUCCESS {
-                    return Err(format!(
+                    return Err(ApiError::unknown(format!(
                         "RegSetValueExW failed for service '{}\\Start': WIN32_ERROR({})",
                         change.name, err.0
-                    ));
+                    )));
                 }
 
                 let delayed_w = to_wide_null("DelayedAutostart");
@@ -444,18 +446,18 @@ mod win32_impl {
                         )
                     };
                     if derr != ERROR_SUCCESS {
-                        return Err(format!(
+                        return Err(ApiError::unknown(format!(
                             "RegSetValueExW failed for service '{}\\DelayedAutostart': WIN32_ERROR({})",
                             change.name, derr.0
-                        ));
+                        )));
                     }
                 } else {
                     let derr = unsafe { RegDeleteValueW(key.0, PCWSTR(delayed_w.as_ptr())) };
                     if derr != ERROR_SUCCESS && derr != ERROR_FILE_NOT_FOUND {
-                        return Err(format!(
+                        return Err(ApiError::unknown(format!(
                             "RegDeleteValueW failed for service '{}\\DelayedAutostart': WIN32_ERROR({})",
                             change.name, derr.0
-                        ));
+                        )));
                     }
                 }
 
@@ -487,12 +489,14 @@ pub fn read_offline_services_from_mount<F, C>(
     _workspace_dir: &Path,
     _is_cancelled: C,
     _on_log: F,
-) -> Result<Vec<RawOfflineService>, String>
+) -> CoreResult<Vec<RawOfflineService>>
 where
     F: FnMut(&str),
     C: Fn() -> bool,
 {
-    Err("Offline registry operations are only supported on Windows.".to_string())
+    Err(ApiError::unknown(
+        "Offline registry operations are only supported on Windows.",
+    ))
 }
 
 #[cfg(not(windows))]
@@ -502,12 +506,14 @@ pub fn apply_service_changes_to_mount_cancellable<F, C>(
     _changes: &[ServiceStartChange],
     _is_cancelled: C,
     _on_log: F,
-) -> Result<ServiceApplyReport, String>
+) -> CoreResult<ServiceApplyReport>
 where
     F: FnMut(&str),
     C: Fn() -> bool,
 {
-    Err("Offline registry operations are only supported on Windows.".to_string())
+    Err(ApiError::unknown(
+        "Offline registry operations are only supported on Windows.",
+    ))
 }
 
 #[cfg(test)]

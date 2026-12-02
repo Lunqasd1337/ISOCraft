@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{is_symlink_or_reparse, is_windows_reserved_name, replace_file_atomic};
 use crate::http::{
     HttpsError, PostBody, TempPathGuard, https_download_to_file, https_fetch_bounded,
@@ -61,20 +62,26 @@ pub fn resolve_win11_version_tag(build_number: u32) -> &'static str {
 }
 
 /// Validates and normalizes a Microsoft Update Catalog GUID (`8-4-4-4-12`).
-pub fn validate_catalog_update_id(raw: &str) -> Result<String, String> {
+pub fn validate_catalog_update_id(raw: &str) -> CoreResult<String> {
     let trimmed = raw.trim();
     let bytes = trimmed.as_bytes();
     if bytes.len() != 36 {
-        return Err(format!("Invalid catalog update ID '{raw}': expected UUID."));
+        return Err(ApiError::unknown(format!(
+            "Invalid catalog update ID '{raw}': expected UUID."
+        )));
     }
     for (idx, &b) in bytes.iter().enumerate() {
         let is_hyphen_pos = matches!(idx, 8 | 13 | 18 | 23);
         if is_hyphen_pos {
             if b != b'-' {
-                return Err(format!("Invalid catalog update ID '{raw}': expected UUID."));
+                return Err(ApiError::unknown(format!(
+                    "Invalid catalog update ID '{raw}': expected UUID."
+                )));
             }
         } else if !b.is_ascii_hexdigit() {
-            return Err(format!("Invalid catalog update ID '{raw}': expected UUID."));
+            return Err(ApiError::unknown(format!(
+                "Invalid catalog update ID '{raw}': expected UUID."
+            )));
         }
     }
     Ok(trimmed.to_ascii_lowercase())
@@ -553,22 +560,24 @@ fn percent_decode_utf8(raw: &str) -> String {
 }
 
 /// Validates a download URL filename and returns a sanitized Windows basename ending in `.msu` or `.cab`.
-pub fn sanitize_download_filename(url: &str) -> Result<String, String> {
+pub fn sanitize_download_filename(url: &str) -> CoreResult<String> {
     let trimmed = url.trim();
-    let scheme_pos = trimmed
-        .find("://")
-        .ok_or_else(|| format!("Invalid download URL '{trimmed}': missing scheme."))?;
+    let scheme_pos = trimmed.find("://").ok_or_else(|| {
+        ApiError::unknown(format!("Invalid download URL '{trimmed}': missing scheme."))
+    })?;
     let after_scheme = &trimmed[scheme_pos + 3..];
-    let slash_pos = after_scheme
-        .find('/')
-        .ok_or_else(|| format!("Invalid download URL '{trimmed}': missing path."))?;
+    let slash_pos = after_scheme.find('/').ok_or_else(|| {
+        ApiError::unknown(format!("Invalid download URL '{trimmed}': missing path."))
+    })?;
     let path_and_query = &after_scheme[slash_pos + 1..];
     let path_only = path_and_query.split(['?', '#']).next().unwrap_or("");
     let raw_name = path_only.rsplit('/').next().unwrap_or("").trim();
 
     let decoded = percent_decode_utf8(raw_name);
     if decoded.is_empty() || decoded == "." || decoded == ".." {
-        return Err(format!("Download URL has invalid filename: '{trimmed}'."));
+        return Err(ApiError::unknown(format!(
+            "Download URL has invalid filename: '{trimmed}'."
+        )));
     }
 
     let mut clean: String = decoded
@@ -586,14 +595,14 @@ pub fn sanitize_download_filename(url: &str) -> Result<String, String> {
     clean = clean.trim_matches([' ', '.']).to_string();
 
     if clean.is_empty() || clean.contains("..") || is_windows_reserved_name(&clean) {
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "Download URL produced unsafe filename: '{trimmed}'."
-        ));
+        )));
     }
     if is_update_file(Path::new(&clean)).is_none() {
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "Unsupported update download filename '{clean}': expected .msu or .cab."
-        ));
+        )));
     }
     Ok(clean)
 }
@@ -699,10 +708,13 @@ pub async fn search_microsoft_catalog(
     query: &str,
     only_win11_x64: bool,
     guard: Option<&ProcessGuard>,
-) -> Result<Vec<CatalogUpdateEntry>, String> {
+) -> CoreResult<Vec<CatalogUpdateEntry>> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Err("Search query must not be empty.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::CatalogQueryEmpty,
+            "Search query must not be empty.",
+        ));
     }
 
     let url = format!(
@@ -722,10 +734,13 @@ pub async fn search_microsoft_catalog(
     )
     .await
     .map_err(|e| match e {
-        HttpsError::CurlExit { exit_code, stderr } => {
-            format!("Microsoft Update Catalog search failed (exit {exit_code}): {stderr}")
-        }
-        other => other.into_message_with("Microsoft Update Catalog search failed"),
+        HttpsError::CurlExit { exit_code, stderr } => ApiError::new(
+            ErrorCode::CatalogSearchFailed,
+            format!("Microsoft Update Catalog search failed (exit {exit_code}): {stderr}"),
+        )
+        .with_param("code", exit_code.to_string())
+        .with_param("details", stderr),
+        other => other.into_api_error("Microsoft Update Catalog search failed"),
     })?;
 
     let body = String::from_utf8_lossy(&resp.body);
@@ -737,7 +752,7 @@ pub async fn resolve_catalog_download_urls(
     curl_path: &Path,
     update_id: &str,
     guard: Option<&ProcessGuard>,
-) -> Result<Vec<String>, String> {
+) -> CoreResult<Vec<String>> {
     let guid = validate_catalog_update_id(update_id)?;
     let form_body = format!(
         "updateIDs=[{{\"size\":0,\"languages\":\"\",\"uidInfo\":\"{guid}\",\"updateID\":\"{guid}\"}}]"
@@ -755,12 +770,16 @@ pub async fn resolve_catalog_download_urls(
     )
     .await
     .map_err(|e| match e {
-        HttpsError::CurlExit { exit_code, stderr } => {
+        HttpsError::CurlExit { exit_code, stderr } => ApiError::new(
+            ErrorCode::CatalogResolveLinksFailed,
             format!(
                 "Failed resolving catalog download links for {guid} (exit {exit_code}): {stderr}"
-            )
-        }
-        other => other.into_message_with(&format!(
+            ),
+        )
+        .with_param("guid", &guid)
+        .with_param("code", exit_code.to_string())
+        .with_param("details", stderr),
+        other => other.into_api_error(&format!(
             "Failed resolving catalog download links for {guid}"
         )),
     })?;
@@ -768,9 +787,13 @@ pub async fn resolve_catalog_download_urls(
     let body = String::from_utf8_lossy(&resp.body);
     let urls = parse_download_dialog_html(&body);
     if urls.is_empty() {
-        return Err(format!(
-            "No downloadable .msu or .cab links were returned by Microsoft Update Catalog for {guid}."
-        ));
+        return Err(ApiError::new(
+            ErrorCode::CatalogNoLinksReturned,
+            format!(
+                "No downloadable .msu or .cab links were returned by Microsoft Update Catalog for {guid}."
+            ),
+        )
+        .with_param("guid", guid));
     }
     Ok(urls)
 }
@@ -784,36 +807,50 @@ pub async fn download_catalog_update<FLog, FProg>(
     guard: Option<&ProcessGuard>,
     mut on_log: FLog,
     mut on_progress: FProg,
-) -> Result<CatalogDownloadResult, String>
+) -> CoreResult<CatalogDownloadResult>
 where
     FLog: FnMut(&str) + Send,
     FProg: FnMut(CatalogDownloadProgress) + Send,
 {
     let guid = validate_catalog_update_id(update_id)?;
-    let downloads_root = workspace_dir.join("downloads");
-    if let Ok(meta) = fs::symlink_metadata(&downloads_root)
-        && (is_symlink_or_reparse(&meta) || !meta.is_dir())
-    {
-        return Err(format!(
-            "Unsafe downloads directory '{}': symbolic links and reparse points are not allowed.",
-            downloads_root.display()
-        ));
-    }
-    let target_dir = downloads_root.join("updates");
-    fs::create_dir_all(&target_dir).map_err(|e| {
-        format!(
-            "Failed creating updates download folder '{}': {e}",
-            target_dir.display()
-        )
-    })?;
-    if let Ok(meta) = fs::symlink_metadata(&target_dir)
-        && (is_symlink_or_reparse(&meta) || !meta.is_dir())
-    {
-        return Err(format!(
-            "Unsafe updates download folder '{}': symbolic links and reparse points are not allowed.",
-            target_dir.display()
-        ));
-    }
+    let ws_dir_owned = workspace_dir.to_path_buf();
+    let target_dir = tokio::task::spawn_blocking(move || -> CoreResult<std::path::PathBuf> {
+        let downloads_root = ws_dir_owned.join("downloads");
+        if let Ok(meta) = fs::symlink_metadata(&downloads_root)
+            && (is_symlink_or_reparse(&meta) || !meta.is_dir())
+        {
+            let path_str = downloads_root.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::UnsafeDownloadsDir,
+                format!(
+                    "Unsafe downloads directory '{path_str}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", path_str));
+        }
+        let target_dir = downloads_root.join("updates");
+        fs::create_dir_all(&target_dir).map_err(|e| {
+            ApiError::unknown(format!(
+                "Failed creating updates download folder '{}': {e}",
+                target_dir.display()
+            ))
+        })?;
+        if let Ok(meta) = fs::symlink_metadata(&target_dir)
+            && (is_symlink_or_reparse(&meta) || !meta.is_dir())
+        {
+            let path_str = target_dir.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::UnsafeDownloadsDir,
+                format!(
+                    "Unsafe updates download folder '{path_str}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", path_str));
+        }
+        Ok(target_dir)
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Failed preparing downloads folder: {e}")))??;
 
     on_log(&format!(
         "Resolving Microsoft Update Catalog download URLs for {guid}..."
@@ -832,7 +869,7 @@ where
         if let Some(g) = guard
             && g.is_cancel_requested()
         {
-            return Err("Operation cancelled by user.".to_string());
+            return Err(ApiError::cancelled());
         }
 
         let base_name = sanitize_download_filename(url)?;
@@ -845,13 +882,15 @@ where
         let hdr_path = target_dir.join(format!(".{file_name}.{pid}.{nonce}.hdr"));
 
         for candidate in [&final_path, &part_path, &hdr_path] {
-            if let Ok(meta) = fs::symlink_metadata(candidate)
+            if let Ok(meta) = tokio::fs::symlink_metadata(candidate).await
                 && is_symlink_or_reparse(&meta)
             {
-                return Err(format!(
-                    "Refusing to overwrite symlink or reparse point at '{}'.",
-                    candidate.display()
-                ));
+                let path_str = candidate.to_string_lossy().to_string();
+                return Err(ApiError::new(
+                    ErrorCode::SymlinkOverwriteBlocked,
+                    format!("Refusing to overwrite symlink or reparse point at '{path_str}'."),
+                )
+                .with_param("path", path_str));
             }
         }
 
@@ -900,10 +939,10 @@ where
         )
         .await
         .map_err(|e| match e {
-            HttpsError::CurlExit { exit_code, stderr } => {
-                format!("Failed downloading '{file_name}' (exit {exit_code}): {stderr}")
-            }
-            other => other.into_message_with(&format!("Failed downloading '{file_name}'")),
+            HttpsError::CurlExit { exit_code, stderr } => ApiError::unknown(format!(
+                "Failed downloading '{file_name}' (exit {exit_code}): {stderr}"
+            )),
+            other => other.into_api_error(&format!("Failed downloading '{file_name}'")),
         })?;
 
         #[cfg(windows)]
@@ -915,9 +954,13 @@ where
             .await
             .unwrap_or(false);
             if !sig_ok {
-                return Err(format!(
-                    "Downloaded update '{file_name}' failed Microsoft Authenticode signature verification."
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::UpdateAuthenticodeFailed,
+                    format!(
+                        "Downloaded update '{file_name}' failed Microsoft Authenticode signature verification."
+                    ),
+                )
+                .with_param("file", file_name));
             }
         }
 
@@ -926,20 +969,28 @@ where
         tokio::task::spawn_blocking(move || replace_file_atomic(&part_move, &final_move))
             .await
             .map_err(|e| {
-                format!(
+                ApiError::unknown(format!(
                     "Failed saving downloaded update '{}': {e}",
                     final_path.display()
-                )
+                ))
             })?
             .map_err(|e| {
-                format!(
+                ApiError::unknown(format!(
                     "Failed saving downloaded update '{}': {e}",
                     final_path.display()
-                )
+                ))
             })?;
         temp_guard.disarm_file(&part_path);
 
-        let scan = inspect_update_path(&final_path)?;
+        let scan_path = final_path.clone();
+        let scan = tokio::task::spawn_blocking(move || inspect_update_path(&scan_path))
+            .await
+            .map_err(|e| {
+                ApiError::unknown(format!(
+                    "Failed inspecting downloaded update '{}': {e}",
+                    final_path.display()
+                ))
+            })??;
         on_progress(CatalogDownloadProgress {
             update_id: guid.clone(),
             file_name: file_name.clone(),

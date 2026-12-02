@@ -4,8 +4,10 @@ import { FluentModal, useAnimatedModalClose } from "../FluentModal";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, FolderOpen, Plus, Trash2, X } from "lucide-react";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import type {
   AddAppxRequest,
+  BackendErrorValue,
   DependencyScanResult,
   SkippedDependency,
   StubOption,
@@ -21,7 +23,7 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
   const [packagePath, setPackagePath] = useState("");
   const [dependencyPaths, setDependencyPaths] = useState<string[]>([]);
   const [skippedDeps, setSkippedDeps] = useState<SkippedDependency[]>([]);
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
   const [skipLicense, setSkipLicense] = useState(true);
   const [licensePath, setLicensePath] = useState("");
   const [stubOption, setStubOption] = useState<StubOption>("None");
@@ -44,7 +46,7 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
         setPackagePath(selected);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -62,7 +64,7 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
         setSkippedDeps(scan.skippedIncompatible);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -81,7 +83,7 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
         await scanAndMergeDeps(selected);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -95,7 +97,7 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
         await scanAndMergeDeps([selected]);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -109,7 +111,7 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
         setLicensePath(selected);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -247,7 +249,7 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
 
             {scanError && (
               <div className="animate-fluent-item px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px] break-words">
-                {scanError}
+                {localizeApiError(scanError)}
               </div>
             )}
           </div>

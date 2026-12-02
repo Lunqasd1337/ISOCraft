@@ -3,6 +3,7 @@ pub mod authenticode;
 pub mod dism;
 pub mod drivers;
 pub mod env;
+pub mod error;
 pub mod features;
 pub mod files;
 pub mod fs_utils;

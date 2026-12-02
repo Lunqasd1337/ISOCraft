@@ -30,6 +30,8 @@ pub fn run() {
         process_guard: ProcessGuard::new(),
         background_process_guard: ProcessGuard::new_background(),
         winget_index_lock: std::sync::Arc::new(tokio::sync::RwLock::new(())),
+        cached_host_drivers: Mutex::new(None),
+        settings_io_lock: tokio::sync::Mutex::new(()),
     };
 
     tauri::Builder::default()
@@ -124,6 +126,7 @@ pub fn run() {
             commands::save_settings,
             commands::set_app_theme,
             commands::get_logs,
+            commands::log_frontend_error,
             commands::export_diagnostics,
             commands::inspect_image,
             commands::load_image_catalog,

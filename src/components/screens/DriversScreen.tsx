@@ -27,9 +27,10 @@ import {
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
-import { localizeBackendError } from "../../utils/backendErrors";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import { driverCategoryLabelKey } from "../../utils/driverCategories";
 import type {
+  BackendErrorValue,
   DriverQueueItem,
   DriverScanResult,
   DriversQueueState,
@@ -77,7 +78,7 @@ export function DriversScreen({
 }: DriversScreenProps) {
   const { t } = useTranslation();
   const [tab, setTab] = useState<DriversTab>("add");
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
   const [exportSuccessBanner, setExportSuccessBanner] = useState<string | null>(null);
   const [isHostExportOpen, setIsHostExportOpen] = useState(false);
 
@@ -105,7 +106,7 @@ export function DriversScreen({
           injectToBootWim: false,
         });
       } catch (err) {
-        setScanError(String(err));
+        setScanError(toBackendError(err));
       }
     }
     if (added.length > 0) {
@@ -194,7 +195,7 @@ export function DriversScreen({
         await scanAndAddPaths([selected]);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -209,7 +210,7 @@ export function DriversScreen({
         await scanAndAddPaths(selected);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -377,7 +378,7 @@ export function DriversScreen({
                 <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                 <span className="break-words">
                   {t("screens.drivers.scanError", {
-                    error: localizeBackendError(scanError),
+                    error: localizeApiError(scanError),
                   })}
                 </span>
               </div>

@@ -1,4 +1,5 @@
 use crate::env::find_powershell;
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{
     DEFAULT_COPY_BUFFER_SIZE, copy_file_cancellable_with_buf, is_symlink_or_reparse,
     is_unc_or_device_path,
@@ -230,7 +231,7 @@ fn decode_xml_entity(raw: &str) -> String {
     }
 }
 
-pub fn parse_wim_xml(xml: &str) -> Result<Vec<WimEditionInfo>, String> {
+pub fn parse_wim_xml(xml: &str) -> CoreResult<Vec<WimEditionInfo>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
@@ -258,10 +259,12 @@ pub fn parse_wim_xml(xml: &str) -> Result<Vec<WimEditionInfo>, String> {
                         }
                     }
                     if idx == 0 {
-                        return Err(
-                            "Failed to parse WIM XML metadata: invalid or missing IMAGE INDEX (expected >= 1)."
-                                .to_string(),
-                        );
+                        let details = "invalid or missing IMAGE INDEX (expected >= 1).";
+                        return Err(ApiError::new(
+                            ErrorCode::FailedParseWimXml,
+                            format!("Failed to parse WIM XML metadata: {details}"),
+                        )
+                        .with_param("details", details));
                     }
                     current = Some(WimEditionInfo {
                         index: idx,
@@ -366,38 +369,60 @@ pub fn parse_wim_xml(xml: &str) -> Result<Vec<WimEditionInfo>, String> {
                 path_stack.pop();
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(format!("Failed to parse WIM XML metadata: {e}")),
+            Err(e) => {
+                let details = e.to_string();
+                return Err(ApiError::new(
+                    ErrorCode::FailedParseWimXml,
+                    format!("Failed to parse WIM XML metadata: {details}"),
+                )
+                .with_param("details", details));
+            }
             _ => {}
         }
     }
 
     if editions.is_empty() {
-        return Err("No image indices found in WIM/ESD metadata.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::NoImageIndices,
+            "No image indices found in WIM/ESD metadata.",
+        ));
     }
     Ok(editions)
 }
 
 #[allow(clippy::permissions_set_readonly_false)]
-pub fn clear_readonly_recursive(root: &Path) -> Result<usize, String> {
+pub fn clear_readonly_recursive(root: &Path) -> CoreResult<usize> {
     let mut cleared = 0usize;
     let mut stack = vec![root.to_path_buf()];
 
     while let Some(path) = stack.pop() {
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("Failed to read metadata for '{}': {e}", path.display()))?;
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            ApiError::unknown(format!(
+                "Failed to read metadata for '{}': {e}",
+                path.display()
+            ))
+        })?;
         if is_symlink_or_reparse(&meta) {
             continue;
         }
         let mut perms = meta.permissions();
         if perms.readonly() {
             perms.set_readonly(false);
-            fs::set_permissions(&path, perms)
-                .map_err(|e| format!("Failed to clear ReadOnly on '{}': {e}", path.display()))?;
+            fs::set_permissions(&path, perms).map_err(|e| {
+                ApiError::unknown(format!(
+                    "Failed to clear ReadOnly on '{}': {e}",
+                    path.display()
+                ))
+            })?;
             cleared += 1;
         }
         if meta.is_dir() {
-            let entries = fs::read_dir(&path)
-                .map_err(|e| format!("Failed to read directory '{}': {e}", path.display()))?;
+            let entries = fs::read_dir(&path).map_err(|e| {
+                ApiError::unknown(format!(
+                    "Failed to read directory '{}': {e}",
+                    path.display()
+                ))
+            })?;
             for entry in entries.flatten() {
                 stack.push(entry.path());
             }
@@ -437,28 +462,34 @@ fn copy_dir_recursive<C, P>(
     skip_install_payload: bool,
     is_cancelled: C,
     mut on_progress: P,
-) -> Result<u64, String>
+) -> CoreResult<u64>
 where
     C: Fn() -> bool,
     P: FnMut(u64),
 {
-    fs::create_dir_all(dst)
-        .map_err(|e| format!("Failed to create directory '{}': {e}", dst.display()))?;
+    fs::create_dir_all(dst).map_err(|e| {
+        ApiError::unknown(format!(
+            "Failed to create directory '{}': {e}",
+            dst.display()
+        ))
+    })?;
     let mut total_files = 0u64;
     let mut copy_buf = vec![0u8; DEFAULT_COPY_BUFFER_SIZE];
     let mut stack = vec![(src.to_path_buf(), dst.to_path_buf(), PathBuf::new())];
 
     while let Some((cur_src, cur_dst, cur_rel)) = stack.pop() {
         if is_cancelled() {
-            return Err("Operation cancelled by user.".to_string());
+            return Err(ApiError::cancelled());
         }
-        let entries = fs::read_dir(&cur_src)
-            .map_err(|e| format!("Failed to list '{}': {e}", cur_src.display()))?;
+        let entries = fs::read_dir(&cur_src).map_err(|e| {
+            ApiError::unknown(format!("Failed to list '{}': {e}", cur_src.display()))
+        })?;
         for entry in entries {
             if is_cancelled() {
-                return Err("Operation cancelled by user.".to_string());
+                return Err(ApiError::cancelled());
             }
-            let entry = entry.map_err(|e| format!("Failed reading dir entry: {e}"))?;
+            let entry =
+                entry.map_err(|e| ApiError::unknown(format!("Failed reading dir entry: {e}")))?;
             let file_name = entry.file_name();
             let next_rel = cur_rel.join(&file_name);
             if skip_install_payload && should_skip_iso_install_payload(&next_rel) {
@@ -466,14 +497,19 @@ where
             }
             let src_path = entry.path();
             let dst_path = cur_dst.join(&file_name);
-            let meta = fs::symlink_metadata(&src_path)
-                .map_err(|e| format!("Failed reading metadata '{}': {e}", src_path.display()))?;
+            let meta = fs::symlink_metadata(&src_path).map_err(|e| {
+                ApiError::unknown(format!(
+                    "Failed reading metadata '{}': {e}",
+                    src_path.display()
+                ))
+            })?;
             if is_symlink_or_reparse(&meta) {
                 continue;
             }
             if meta.is_dir() {
-                fs::create_dir_all(&dst_path)
-                    .map_err(|e| format!("Failed creating dir '{}': {e}", dst_path.display()))?;
+                fs::create_dir_all(&dst_path).map_err(|e| {
+                    ApiError::unknown(format!("Failed creating dir '{}': {e}", dst_path.display()))
+                })?;
                 stack.push((src_path, dst_path, next_rel));
             } else if meta.is_file() {
                 copy_file_cancellable_with_buf(&src_path, &dst_path, &mut copy_buf, &is_cancelled)?;
@@ -492,7 +528,7 @@ async fn read_wim_xml_with_wimlib(
     wimlib_path: &Path,
     image_path: &Path,
     guard: Option<&ProcessGuard>,
-) -> Result<String, String> {
+) -> CoreResult<String> {
     let args = vec![
         "info".to_string(),
         image_path.to_string_lossy().to_string(),
@@ -502,15 +538,18 @@ async fn read_wim_xml_with_wimlib(
 
     if out.exit_code != 0 {
         let stderr = decode_text_bytes(&out.stderr);
-        return Err(format!(
-            "wimlib-imagex info failed (code {}): {}",
-            out.exit_code,
-            stderr.trim()
-        ));
+        let details = format!("info failed (code {}): {}", out.exit_code, stderr.trim());
+        return Err(ApiError::new(
+            ErrorCode::FailedRunWimlib,
+            format!("Failed to execute wimlib-imagex: {details}"),
+        )
+        .with_param("details", details));
     }
 
     if out.stdout_truncated {
-        return Err("wimlib-imagex XML metadata exceeded the 32 MiB capture limit.".to_string());
+        return Err(ApiError::unknown(
+            "wimlib-imagex XML metadata exceeded the 32 MiB capture limit.",
+        ));
     }
 
     Ok(decode_text_bytes(&out.stdout))
@@ -530,14 +569,14 @@ pub fn escape_ps_single_quoted(s: &str) -> String {
     out
 }
 
-pub async fn run_powershell_script(script: &str) -> Result<String, String> {
+pub async fn run_powershell_script(script: &str) -> CoreResult<String> {
     run_powershell_script_tracked(script, None).await
 }
 
 pub async fn run_powershell_script_tracked(
     script: &str,
     guard: Option<&ProcessGuard>,
-) -> Result<String, String> {
+) -> CoreResult<String> {
     run_powershell_script_with_env(script, &[], guard).await
 }
 
@@ -545,10 +584,13 @@ pub async fn run_powershell_script_with_env(
     script: &str,
     envs: &[(&str, &std::ffi::OsStr)],
     guard: Option<&ProcessGuard>,
-) -> Result<String, String> {
-    let ps_path = find_powershell()
-        .path
-        .ok_or_else(|| "powershell.exe not found in Windows system directory.".to_string())?;
+) -> CoreResult<String> {
+    let ps_path = tokio::task::spawn_blocking(|| find_powershell().path)
+        .await
+        .map_err(|e| ApiError::unknown(format!("PowerShell lookup task failed: {e}")))?
+        .ok_or_else(|| {
+            ApiError::unknown("powershell.exe not found in Windows system directory.")
+        })?;
     let full_script = format!(
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); {script}"
     );
@@ -566,16 +608,18 @@ pub async fn run_powershell_script_with_env(
     if out.exit_code != 0 {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "PowerShell failed (code {}): {} {}",
             out.exit_code,
             stderr.trim(),
             stdout.trim()
-        ));
+        )));
     }
 
     if out.stdout_truncated {
-        return Err("PowerShell output exceeded the 32 MiB capture limit.".to_string());
+        return Err(ApiError::unknown(
+            "PowerShell output exceeded the 32 MiB capture limit.",
+        ));
     }
 
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -587,7 +631,7 @@ pub struct MountedIso {
     pub was_already_mounted: bool,
 }
 
-pub fn parse_mounted_iso_marker(stdout: &str) -> Result<MountedIso, String> {
+pub fn parse_mounted_iso_marker(stdout: &str) -> CoreResult<MountedIso> {
     for line in stdout.lines().rev() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("ISOCRAFT_ISO:")
@@ -606,7 +650,9 @@ pub fn parse_mounted_iso_marker(stdout: &str) -> Result<MountedIso, String> {
             }
         }
     }
-    Err("Failed to determine mounted ISO drive letter from PowerShell output.".to_string())
+    Err(ApiError::unknown(
+        "Failed to determine mounted ISO drive letter from PowerShell output.",
+    ))
 }
 
 enum PreMountIsoState {
@@ -653,7 +699,7 @@ async fn query_pre_mount_iso_state(
 pub async fn mount_iso_drive_letter(
     iso_path: &Path,
     guard: Option<&ProcessGuard>,
-) -> Result<MountedIso, String> {
+) -> CoreResult<MountedIso> {
     let was_already_mounted = match query_pre_mount_iso_state(iso_path, guard).await {
         PreMountIsoState::AlreadyMountedWithLetter(drive_letter) => {
             return Ok(MountedIso {
@@ -666,7 +712,7 @@ pub async fn mount_iso_drive_letter(
     };
 
     if guard.is_some_and(|g| g.is_cancel_requested()) {
-        return Err("Operation cancelled by user.".to_string());
+        return Err(ApiError::cancelled());
     }
 
     let script = "$ErrorActionPreference = 'Stop'; \
@@ -754,7 +800,7 @@ pub struct MountedIsoGuard {
 }
 
 impl MountedIsoGuard {
-    pub async fn mount(iso_path: &Path, guard: Option<&ProcessGuard>) -> Result<Self, String> {
+    pub async fn mount(iso_path: &Path, guard: Option<&ProcessGuard>) -> CoreResult<Self> {
         let mounted = mount_iso_drive_letter(iso_path, guard).await?;
         Ok(Self {
             iso_path: iso_path.to_path_buf(),
@@ -811,51 +857,65 @@ pub async fn inspect_image(
     source_path: &Path,
     wimlib_path: &Path,
     guard: Option<&ProcessGuard>,
-) -> Result<ImageInspectionResult, String> {
+) -> CoreResult<ImageInspectionResult> {
     if guard.is_some_and(|g| g.is_cancel_requested()) {
-        return Err("Operation cancelled by user.".to_string());
+        return Err(ApiError::cancelled());
     }
 
-    if is_unc_or_device_path(source_path) {
-        return Err(format!(
-            "Source image must be a regular non-symlink file: '{}'",
-            source_path.display()
-        ));
-    }
+    let src_check = source_path.to_path_buf();
+    let (source_kind, file_name_lower, total_size_bytes) =
+        tokio::task::spawn_blocking(move || -> CoreResult<(SourceKind, String, u64)> {
+            let path_str = src_check.to_string_lossy().to_string();
+            if is_unc_or_device_path(&src_check) {
+                return Err(ApiError::new(
+                    ErrorCode::SourceSymlinkUnsupported,
+                    format!("Source image must be a regular non-symlink file: '{path_str}'"),
+                )
+                .with_param("path", path_str));
+            }
 
-    let meta = fs::symlink_metadata(source_path)
-        .map_err(|_| format!("Image file not found: {}", source_path.display()))?;
-    if is_symlink_or_reparse(&meta) || !meta.is_file() {
-        return Err(format!(
-            "Source image must be a regular non-symlink file: '{}'",
-            source_path.display()
-        ));
-    }
+            let meta = fs::symlink_metadata(&src_check).map_err(|_| {
+                ApiError::new(
+                    ErrorCode::ImageFileNotFound,
+                    format!("Image file not found: {path_str}"),
+                )
+                .with_param("path", &path_str)
+            })?;
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                return Err(ApiError::new(
+                    ErrorCode::SourceSymlinkUnsupported,
+                    format!("Source image must be a regular non-symlink file: '{path_str}'"),
+                )
+                .with_param("path", path_str));
+            }
 
-    let file_name_lower = source_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+            let file_name_lower = src_check
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
 
-    let ext = source_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+            let ext = src_check
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
 
-    let source_kind = match ext.as_str() {
-        "iso" => SourceKind::Iso,
-        "wim" => SourceKind::Wim,
-        "esd" => SourceKind::Esd,
-        _ => {
-            return Err(format!(
-                "Unsupported image extension '.{ext}'. Expected .iso, .wim, or .esd."
-            ));
-        }
-    };
+            let source_kind = match ext.as_str() {
+                "iso" => SourceKind::Iso,
+                "wim" => SourceKind::Wim,
+                "esd" => SourceKind::Esd,
+                _ => {
+                    return Err(ApiError::unknown(format!(
+                        "Unsupported image extension '.{ext}'. Expected .iso, .wim, or .esd."
+                    )));
+                }
+            };
 
-    let total_size_bytes = fs::metadata(source_path).map(|m| m.len()).unwrap_or(0);
+            Ok((source_kind, file_name_lower, meta.len()))
+        })
+        .await
+        .map_err(|e| ApiError::unknown(format!("Image metadata inspection task failed: {e}")))??;
 
     if file_name_lower == "boot.wim" {
         return Ok(ImageInspectionResult {
@@ -905,11 +965,18 @@ pub async fn inspect_image(
     let iso_guard = MountedIsoGuard::mount(source_path, guard).await?;
     let drive_root = iso_guard.drive_root();
 
-    let inspect_res = async {
-        let has_boot_wim = drive_root.join("sources").join("boot.wim").is_file();
-        let has_sxs = drive_root.join("sources").join("sxs").is_dir();
+    let inspect_res: CoreResult<ImageInspectionResult> = async {
+        let drive_clone = drive_root.clone();
+        let (has_boot_wim, has_sxs, located) = tokio::task::spawn_blocking(move || {
+            let has_boot_wim = drive_clone.join("sources").join("boot.wim").is_file();
+            let has_sxs = drive_clone.join("sources").join("sxs").is_dir();
+            let located = locate_install_image_in_root(&drive_clone);
+            (has_boot_wim, has_sxs, located)
+        })
+        .await
+        .map_err(|e| ApiError::unknown(format!("ISO root probe task failed: {e}")))?;
 
-        let Some((install_path, format)) = locate_install_image_in_root(&drive_root) else {
+        let Some((install_path, format)) = located else {
             return Ok(ImageInspectionResult {
                 source_path: source_path.to_string_lossy().to_string(),
                 source_kind: SourceKind::Iso,
@@ -953,18 +1020,20 @@ pub async fn inspect_image(
     inspect_res
 }
 
-async fn reset_iso_root_dir(dest_iso_root: &Path) -> Result<(), String> {
+async fn reset_iso_root_dir(dest_iso_root: &Path) -> CoreResult<()> {
     let dir = dest_iso_root.to_path_buf();
     tokio::task::spawn_blocking(move || {
         if dir.exists() {
             let _ = clear_readonly_recursive(&dir);
-            fs::remove_dir_all(&dir)
-                .map_err(|e| format!("Failed cleaning existing iso_root: {e}"))?;
+            fs::remove_dir_all(&dir).map_err(|e| {
+                ApiError::unknown(format!("Failed cleaning existing iso_root: {e}"))
+            })?;
         }
-        fs::create_dir_all(&dir).map_err(|e| format!("Failed creating iso_root: {e}"))
+        fs::create_dir_all(&dir)
+            .map_err(|e| ApiError::unknown(format!("Failed creating iso_root: {e}")))
     })
     .await
-    .map_err(|e| format!("Failed preparing iso_root task: {e}"))?
+    .map_err(|e| ApiError::unknown(format!("Failed preparing iso_root task: {e}")))?
 }
 
 async fn copy_mounted_iso_to_workspace(
@@ -972,11 +1041,11 @@ async fn copy_mounted_iso_to_workspace(
     dest_iso_root: &Path,
     skip_install_payload: bool,
     guard: Option<&ProcessGuard>,
-) -> Result<(u64, usize), String> {
+) -> CoreResult<(u64, usize)> {
     let cancel_flag = guard.map(|g| g.cancel_handle());
     let src = drive_root.to_path_buf();
     let dst = dest_iso_root.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<(u64, usize), String> {
+    tokio::task::spawn_blocking(move || -> CoreResult<(u64, usize)> {
         let copied = copy_dir_recursive(
             &src,
             &dst,
@@ -994,13 +1063,13 @@ async fn copy_mounted_iso_to_workspace(
             .map(|f| f.load(Ordering::SeqCst))
             .unwrap_or(false)
         {
-            return Err("Operation cancelled by user.".to_string());
+            return Err(ApiError::cancelled());
         }
         let cleared = clear_readonly_recursive(&dst)?;
         Ok((copied, cleared))
     })
     .await
-    .map_err(|e| format!("ISO copy task panicked: {e}"))?
+    .map_err(|e| ApiError::unknown(format!("ISO copy task panicked: {e}")))?
 }
 
 pub async fn extract_iso_to_workspace<F>(
@@ -1008,14 +1077,14 @@ pub async fn extract_iso_to_workspace<F>(
     dest_iso_root: &Path,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<PathBuf, String>
+) -> CoreResult<PathBuf>
 where
     F: FnMut(&str) + Send,
 {
     if let Some(g) = guard
         && g.is_cancel_requested()
     {
-        return Err("Operation cancelled by user.".to_string());
+        return Err(ApiError::cancelled());
     }
 
     reset_iso_root_dir(dest_iso_root).await?;
@@ -1035,11 +1104,15 @@ where
         "Extracted {copied_files} files from ISO (cleared ReadOnly on {cleared_ro} items)."
     ));
 
-    locate_install_image_in_root(dest_iso_root)
+    let dest_clone = dest_iso_root.to_path_buf();
+    tokio::task::spawn_blocking(move || locate_install_image_in_root(&dest_clone))
+        .await
+        .map_err(|e| ApiError::unknown(format!("ISO payload probe task failed: {e}")))?
         .map(|(p, _)| p)
         .ok_or_else(|| {
-            "Extracted ISO does not contain sources\\install.wim or sources\\install.esd"
-                .to_string()
+            ApiError::unknown(
+                "Extracted ISO does not contain sources\\install.wim or sources\\install.esd",
+            )
         })
 }
 
@@ -1056,13 +1129,13 @@ pub async fn extract_iso_and_export_edition<FLog, FExportLog>(
     guard: Option<&ProcessGuard>,
     mut on_extract_log: FLog,
     mut on_export_log: FExportLog,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     FLog: FnMut(&str) + Send,
     FExportLog: FnMut(&str) + Send,
 {
     if guard.is_some_and(|g| g.is_cancel_requested()) {
-        return Err("Operation cancelled by user.".to_string());
+        return Err(ApiError::cancelled());
     }
 
     reset_iso_root_dir(dest_iso_root).await?;
@@ -1071,7 +1144,7 @@ where
     let iso_guard = MountedIsoGuard::mount(iso_path, guard).await?;
     let drive_root = iso_guard.drive_root();
 
-    let res: Result<(), String> = async {
+    let res: CoreResult<()> = async {
         let (copied_files, cleared_ro) =
             copy_mounted_iso_to_workspace(&drive_root, dest_iso_root, true, guard).await?;
 
@@ -1079,11 +1152,15 @@ where
             "Extracted {copied_files} boot/setup files from ISO (cleared ReadOnly on {cleared_ro} items)."
         ));
 
-        let Some((src_install, _)) = locate_install_image_in_root(&drive_root) else {
-            return Err(
-                "Extracted ISO does not contain sources\\install.wim or sources\\install.esd"
-                    .to_string(),
-            );
+        let drive_clone = drive_root.clone();
+        let located = tokio::task::spawn_blocking(move || locate_install_image_in_root(&drive_clone))
+            .await
+            .map_err(|e| ApiError::unknown(format!("ISO payload probe task failed: {e}")))?;
+
+        let Some((src_install, _)) = located else {
+            return Err(ApiError::unknown(
+                "Extracted ISO does not contain sources\\install.wim or sources\\install.esd",
+            ));
         };
 
         export_single_edition(

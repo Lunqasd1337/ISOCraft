@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::read_file_bounded;
 use crate::image::decode_text_bytes;
 use serde::{Deserialize, Serialize};
@@ -260,15 +261,15 @@ pub struct RegFilePreview {
     pub total_delete: usize,
     pub affected_hives: Vec<String>,
     pub operations: Vec<RegPreviewOperation>,
-    pub warnings: Vec<String>,
-    pub errors: Vec<String>,
+    pub warnings: Vec<ApiError>,
+    pub errors: Vec<ApiError>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ParsedRegFile {
     pub operations: Vec<ParsedRegOp>,
-    pub warnings: Vec<String>,
-    pub errors: Vec<String>,
+    pub warnings: Vec<ApiError>,
+    pub errors: Vec<ApiError>,
 }
 
 #[derive(Debug, Clone)]
@@ -282,7 +283,14 @@ struct MappedSection {
 enum KeyMapOutcome {
     Mapped(MappedSection),
     Unsupported(String),
-    Invalid(String),
+    Invalid(ApiError),
+}
+
+fn line_reg_msg(line: usize, inner: ApiError) -> ApiError {
+    let raw = format!("Line {line}: {}", inner.raw);
+    ApiError::new(ErrorCode::RegLinePrefix, raw)
+        .with_param("line", line)
+        .with_nested("message", inner)
 }
 
 fn split_first_component(path: &str) -> (&str, &str) {
@@ -295,13 +303,17 @@ fn split_first_component(path: &str) -> (&str, &str) {
 
 fn map_offline_key_path(raw_key: &str) -> KeyMapOutcome {
     if raw_key.contains('\0') {
-        return KeyMapOutcome::Invalid(
-            "Registry key path contains an embedded NUL character".to_string(),
-        );
+        return KeyMapOutcome::Invalid(ApiError::new(
+            ErrorCode::RegKeyContainsNul,
+            "Registry key path contains an embedded NUL character",
+        ));
     }
     let trimmed = raw_key.trim();
     if trimmed.is_empty() {
-        return KeyMapOutcome::Invalid("Empty registry key path".to_string());
+        return KeyMapOutcome::Invalid(ApiError::new(
+            ErrorCode::RegEmptyKeyPath,
+            "Empty registry key path",
+        ));
     }
 
     let (root, after_root) = split_first_component(trimmed);
@@ -389,11 +401,13 @@ fn map_offline_key_path(raw_key: &str) -> KeyMapOutcome {
             }
         }
         "HKEY_CURRENT_CONFIG" | "HKCC" => KeyMapOutcome::Unsupported(trimmed.to_string()),
-        _ => KeyMapOutcome::Invalid(format!("Unknown registry root '{root}' in '{trimmed}'")),
+        _ => KeyMapOutcome::Invalid(ApiError::unknown(format!(
+            "Unknown registry root '{root}' in '{trimmed}'"
+        ))),
     }
 }
 
-fn unescape_reg_string(raw: &str) -> Result<String, String> {
+fn unescape_reg_string(raw: &str) -> CoreResult<String> {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
@@ -405,7 +419,12 @@ fn unescape_reg_string(raw: &str) -> Result<String, String> {
                     out.push('\\');
                     out.push(other);
                 }
-                None => return Err("Dangling escape '\\' inside quoted string".to_string()),
+                None => {
+                    return Err(ApiError::new(
+                        ErrorCode::RegDanglingEscape,
+                        "Dangling escape '\\' inside quoted string",
+                    ));
+                }
             }
         } else {
             out.push(ch);
@@ -414,9 +433,12 @@ fn unescape_reg_string(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn parse_quoted_string_literal(s: &str) -> Result<(String, &str), String> {
+fn parse_quoted_string_literal(s: &str) -> CoreResult<(String, &str)> {
     if !s.starts_with('"') {
-        return Err("Expected opening quote '\"'".to_string());
+        return Err(ApiError::new(
+            ErrorCode::RegExpectedOpeningQuote,
+            "Expected opening quote '\"'",
+        ));
     }
     let bytes = s.as_bytes();
     let mut idx = 1usize;
@@ -441,10 +463,10 @@ fn parse_quoted_string_literal(s: &str) -> Result<(String, &str), String> {
         }
         idx += 1;
     }
-    Err("Unterminated quoted string literal".to_string())
+    Err(ApiError::unknown("Unterminated quoted string literal"))
 }
 
-fn parse_hex_byte_list(raw: &str) -> Result<Vec<u8>, String> {
+fn parse_hex_byte_list(raw: &str) -> CoreResult<Vec<u8>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -455,8 +477,13 @@ fn parse_hex_byte_list(raw: &str) -> Result<Vec<u8>, String> {
         if token.is_empty() {
             continue;
         }
-        let byte = u8::from_str_radix(token, 16)
-            .map_err(|_| format!("Invalid hex byte '{token}' in hex list"))?;
+        let byte = u8::from_str_radix(token, 16).map_err(|_| {
+            ApiError::new(
+                ErrorCode::RegInvalidHexByte,
+                format!("Invalid hex byte '{token}' in hex list"),
+            )
+            .with_param("token", token)
+        })?;
         bytes.push(byte);
     }
     Ok(bytes)
@@ -613,7 +640,7 @@ fn regedit4_bytes_to_utf16le(bytes: &[u8], double_null: bool) -> Vec<u8> {
     out
 }
 
-fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>, String> {
+fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> CoreResult<Option<RegValueData>> {
     let trimmed = rhs.trim();
     if trimmed == "-" {
         return Ok(None);
@@ -623,9 +650,11 @@ fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>,
         let (val, rest) = parse_quoted_string_literal(trimmed)?;
         let rest_clean = rest.trim();
         if !rest_clean.is_empty() && !rest_clean.starts_with(';') {
-            return Err(format!(
-                "Unexpected trailing characters after string value: '{rest_clean}'"
-            ));
+            return Err(ApiError::new(
+                ErrorCode::RegUnexpectedTrailingChars,
+                format!("Unexpected trailing characters after string value: '{rest_clean}'"),
+            )
+            .with_param("rest", rest_clean));
         }
         return Ok(Some(RegValueData::Sz(val)));
     }
@@ -633,8 +662,13 @@ fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>,
     let lower = trimmed.to_ascii_lowercase();
     if let Some(hex_str) = lower.strip_prefix("dword:") {
         let clean = hex_str.trim();
-        let val = u32::from_str_radix(clean, 16)
-            .map_err(|_| format!("Invalid DWORD hex value '{clean}'"))?;
+        let val = u32::from_str_radix(clean, 16).map_err(|_| {
+            ApiError::new(
+                ErrorCode::RegInvalidDwordHex,
+                format!("Invalid DWORD hex value '{clean}'"),
+            )
+            .with_param("value", clean)
+        })?;
         return Ok(Some(RegValueData::Dword(val)));
     }
 
@@ -647,8 +681,13 @@ fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>,
         && let Some(close_paren) = trimmed.find("):")
     {
         let type_str = trimmed[4..close_paren].trim();
-        let reg_type = u32::from_str_radix(type_str, 16)
-            .map_err(|_| format!("Invalid hex(<type>) specifier '{type_str}'"))?;
+        let reg_type = u32::from_str_radix(type_str, 16).map_err(|_| {
+            ApiError::new(
+                ErrorCode::RegInvalidHexType,
+                format!("Invalid hex(<type>) specifier '{type_str}'"),
+            )
+            .with_param("spec", type_str)
+        })?;
         let bytes = parse_hex_byte_list(&trimmed[close_paren + 2..])?;
         let data = match reg_type {
             0 => RegValueData::None(bytes),
@@ -659,10 +698,14 @@ fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>,
                     RegValueData::Sz(decoded)
                 } else {
                     if !bytes.len().is_multiple_of(2) {
-                        return Err(format!(
-                            "REG_SZ (hex(1)) byte count must be even, got {}",
-                            bytes.len()
-                        ));
+                        return Err(ApiError::new(
+                            ErrorCode::RegSzOddBytes,
+                            format!(
+                                "REG_SZ (hex(1)) byte count must be even, got {}",
+                                bytes.len()
+                            ),
+                        )
+                        .with_param("count", bytes.len()));
                     }
                     RegValueData::Sz(decode_utf16le_z(&bytes))
                 }
@@ -672,10 +715,14 @@ fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>,
                     RegValueData::ExpandSz(regedit4_bytes_to_utf16le(&bytes, false))
                 } else {
                     if !bytes.len().is_multiple_of(2) {
-                        return Err(format!(
-                            "REG_EXPAND_SZ (hex(2)) byte count must be even, got {}",
-                            bytes.len()
-                        ));
+                        return Err(ApiError::new(
+                            ErrorCode::RegExpandSzOddBytes,
+                            format!(
+                                "REG_EXPAND_SZ (hex(2)) byte count must be even, got {}",
+                                bytes.len()
+                            ),
+                        )
+                        .with_param("count", bytes.len()));
                     }
                     RegValueData::ExpandSz(bytes)
                 }
@@ -683,38 +730,44 @@ fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>,
             3 => RegValueData::Binary(bytes),
             4 => {
                 if bytes.len() != 4 {
-                    return Err(format!(
-                        "REG_DWORD (hex(4)) requires 4 bytes, got {}",
-                        bytes.len()
-                    ));
+                    return Err(ApiError::new(
+                        ErrorCode::RegDwordByteCount,
+                        format!("REG_DWORD (hex(4)) requires 4 bytes, got {}", bytes.len()),
+                    )
+                    .with_param("count", bytes.len()));
                 }
                 RegValueData::Dword(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
             }
             6 => {
-                return Err(
-                    "REG_LINK (hex(6)) values are not allowed in offline registry files."
-                        .to_string(),
-                );
+                return Err(ApiError::new(
+                    ErrorCode::RegLinkNotAllowed,
+                    "REG_LINK (hex(6)) values are not allowed in offline registry files.",
+                ));
             }
             7 => {
                 if is_regedit4 {
                     RegValueData::MultiSz(regedit4_bytes_to_utf16le(&bytes, true))
                 } else {
                     if !bytes.len().is_multiple_of(2) {
-                        return Err(format!(
-                            "REG_MULTI_SZ (hex(7)) byte count must be even, got {}",
-                            bytes.len()
-                        ));
+                        return Err(ApiError::new(
+                            ErrorCode::RegMultiSzOddBytes,
+                            format!(
+                                "REG_MULTI_SZ (hex(7)) byte count must be even, got {}",
+                                bytes.len()
+                            ),
+                        )
+                        .with_param("count", bytes.len()));
                     }
                     RegValueData::MultiSz(bytes)
                 }
             }
             11 => {
                 if bytes.len() != 8 {
-                    return Err(format!(
-                        "REG_QWORD (hex(b)) requires 8 bytes, got {}",
-                        bytes.len()
-                    ));
+                    return Err(ApiError::new(
+                        ErrorCode::RegQwordByteCount,
+                        format!("REG_QWORD (hex(b)) requires 8 bytes, got {}", bytes.len()),
+                    )
+                    .with_param("count", bytes.len()));
                 }
                 RegValueData::Qword(u64::from_le_bytes([
                     bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -728,25 +781,40 @@ fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>,
         return Ok(Some(data));
     }
 
-    Err(format!("Unsupported registry value syntax: '{trimmed}'"))
+    Err(ApiError::new(
+        ErrorCode::RegUnsupportedValueSyntax,
+        format!("Unsupported registry value syntax: '{trimmed}'"),
+    )
+    .with_param("syntax", trimmed))
 }
 
-fn split_value_lhs_rhs(line: &str) -> Result<(String, &str), String> {
+fn split_value_lhs_rhs(line: &str) -> CoreResult<(String, &str)> {
     if let Some(after_at) = line.strip_prefix('@') {
         let after_at_trimmed = after_at.trim_start();
         let Some(rhs) = after_at_trimmed.strip_prefix('=') else {
-            return Err("Expected '=' after '@' default value.".to_string());
+            return Err(ApiError::new(
+                ErrorCode::RegExpectedEqualsAfterAt,
+                "Expected '=' after '@' default value.",
+            ));
         };
         Ok((String::new(), rhs))
     } else if line.starts_with('"') {
         let (name, rest) = parse_quoted_string_literal(line)?;
         let rest_trimmed = rest.trim_start();
         let Some(rhs) = rest_trimmed.strip_prefix('=') else {
-            return Err(format!("Expected '=' after value name \"{name}\"."));
+            return Err(ApiError::new(
+                ErrorCode::RegExpectedEqualsAfterName,
+                format!("Expected '=' after value name \"{name}\"."),
+            )
+            .with_param("name", &name));
         };
         Ok((name, rhs))
     } else {
-        Err(format!("Invalid registry entry '{line}'."))
+        Err(ApiError::new(
+            ErrorCode::RegInvalidEntry,
+            format!("Invalid registry entry '{line}'."),
+        )
+        .with_param("entry", line))
     }
 }
 
@@ -788,8 +856,12 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
                 is_regedit4 = true;
                 continue;
             }
-            errors.push(format!(
-                "Line {start_line_num}: Missing or unsupported .reg header (expected 'Windows Registry Editor Version 5.00')."
+            errors.push(line_reg_msg(
+                start_line_num,
+                ApiError::new(
+                    ErrorCode::RegMissingHeader,
+                    "Missing or unsupported .reg header (expected 'Windows Registry Editor Version 5.00').",
+                ),
             ));
             return ParsedRegFile {
                 operations,
@@ -801,8 +873,13 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
         // Section header [Key] or [-Key]
         if line_trimmed.starts_with('[') {
             if !line_trimmed.ends_with(']') {
-                errors.push(format!(
-                    "Line {start_line_num}: Unclosed registry section header '{line_trimmed}'."
+                errors.push(line_reg_msg(
+                    start_line_num,
+                    ApiError::new(
+                        ErrorCode::RegUnclosedSection,
+                        format!("Unclosed registry section header '{line_trimmed}'."),
+                    )
+                    .with_param("header", line_trimmed),
                 ));
                 current_section = None;
                 in_unsupported_section = false;
@@ -829,10 +906,18 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
                             mapped.subkey.clone()
                         };
                         if is_protected_root_delete(mapped.hive, &resolved) {
-                            errors.push(format!(
-                                "Line {start_line_num}: Refusing to delete protected root key '{}' in offline hive '{}'.",
-                                mapped.original_key,
-                                mapped.hive.label()
+                            errors.push(line_reg_msg(
+                                start_line_num,
+                                ApiError::new(
+                                    ErrorCode::RegProtectedRootDelete,
+                                    format!(
+                                        "Refusing to delete protected root key '{}' in offline hive '{}'.",
+                                        mapped.original_key,
+                                        mapped.hive.label()
+                                    ),
+                                )
+                                .with_param("key", &mapped.original_key)
+                                .with_param("hive", mapped.hive.label()),
                             ));
                             current_section = None;
                             in_unsupported_section = false;
@@ -858,14 +943,19 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
                     current_section = if is_delete { None } else { Some(mapped) };
                 }
                 KeyMapOutcome::Unsupported(raw) => {
-                    warnings.push(format!(
-                        "Line {start_line_num}: Skipped unsupported offline root '{raw}'."
+                    warnings.push(line_reg_msg(
+                        start_line_num,
+                        ApiError::new(
+                            ErrorCode::RegSkippedUnsupportedRoot,
+                            format!("Skipped unsupported offline root '{raw}'."),
+                        )
+                        .with_param("root", raw),
                     ));
                     current_section = None;
                     in_unsupported_section = true;
                 }
                 KeyMapOutcome::Invalid(err) => {
-                    errors.push(format!("Line {start_line_num}: {err}"));
+                    errors.push(line_reg_msg(start_line_num, err));
                     current_section = None;
                     in_unsupported_section = false;
                 }
@@ -889,8 +979,12 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
         }
 
         let Some(ref section) = current_section else {
-            errors.push(format!(
-                "Line {start_line_num}: Registry value defined outside of any [Key] section."
+            errors.push(line_reg_msg(
+                start_line_num,
+                ApiError::new(
+                    ErrorCode::RegValueOutsideSection,
+                    "Registry value defined outside of any [Key] section.",
+                ),
             ));
             continue;
         };
@@ -898,14 +992,18 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
         let (value_name, rhs) = match split_value_lhs_rhs(&logical) {
             Ok(parts) => parts,
             Err(err) => {
-                errors.push(format!("Line {start_line_num}: {err}"));
+                errors.push(line_reg_msg(start_line_num, err));
                 continue;
             }
         };
 
         if value_name.contains('\0') {
-            errors.push(format!(
-                "Line {start_line_num}: Registry value name contains an embedded NUL character."
+            errors.push(line_reg_msg(
+                start_line_num,
+                ApiError::new(
+                    ErrorCode::RegValueNameContainsNul,
+                    "Registry value name contains an embedded NUL character.",
+                ),
             ));
             continue;
         }
@@ -936,13 +1034,16 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
                 });
             }
             Err(e) => {
-                errors.push(format!("Line {start_line_num}: {e}"));
+                errors.push(line_reg_msg(start_line_num, e));
             }
         }
     }
 
     if !header_seen && errors.is_empty() {
-        errors.push("Registry file is empty or has no valid header.".to_string());
+        errors.push(ApiError::new(
+            ErrorCode::RegEmptyOrNoHeader,
+            "Registry file is empty or has no valid header.",
+        ));
     }
 
     ParsedRegFile {
@@ -952,12 +1053,14 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
     }
 }
 
-pub fn preview_reg_file(path: &Path) -> Result<RegFilePreview, String> {
+pub fn preview_reg_file(path: &Path) -> CoreResult<RegFilePreview> {
     if crate::fs_utils::is_unc_or_device_path(path) {
-        return Err(format!(
-            "UNC network or device paths are not allowed for '{}'.",
-            path.display()
-        ));
+        let path_str = path.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("UNC network or device paths are not allowed for '{path_str}'."),
+        )
+        .with_param("path", path_str));
     }
     let bytes = read_file_bounded(path, MAX_REG_FILE_BYTES, true)?;
     let content = decode_reg_file_bytes(&bytes);
@@ -1004,10 +1107,17 @@ pub fn preview_reg_file(path: &Path) -> Result<RegFilePreview, String> {
     }
 
     if parsed.operations.len() > MAX_PREVIEW_OPS {
-        warnings.push(format!(
-            "Preview truncated to first {MAX_PREVIEW_OPS} operations (total: {}).",
-            parsed.operations.len()
-        ));
+        let total = parsed.operations.len();
+        warnings.push(
+            ApiError::new(
+                ErrorCode::RegPreviewTruncated,
+                format!(
+                    "Preview truncated to first {MAX_PREVIEW_OPS} operations (total: {total})."
+                ),
+            )
+            .with_param("limit", MAX_PREVIEW_OPS)
+            .with_param("total", total),
+        );
     }
 
     Ok(RegFilePreview {
@@ -1295,7 +1405,7 @@ Windows Registry Editor Version 5.00
 \"SymbolicLinkValue\"=hex(6):5c,00,52,00,00,00\r\n";
         let parsed = parse_reg_content(reg);
         assert_eq!(parsed.errors.len(), 1);
-        assert!(parsed.errors[0].contains("REG_LINK (hex(6))"));
+        assert!(parsed.errors[0].raw.contains("REG_LINK (hex(6))"));
     }
 
     #[test]
@@ -1349,7 +1459,7 @@ Windows Registry Editor Version 5.00
             parsed
                 .errors
                 .iter()
-                .all(|e| e.contains("Refusing to delete protected root key"))
+                .all(|e| e.raw.contains("Refusing to delete protected root key"))
         );
         assert_eq!(parsed.operations.len(), 2);
         assert!(
@@ -1386,7 +1496,7 @@ Windows Registry Editor Version 5.00
 \"OddSz\"=hex(1):41,00,42\r\n";
         let parsed_v5 = parse_reg_content(reg_v5);
         assert_eq!(parsed_v5.errors.len(), 1, "errors: {:?}", parsed_v5.errors);
-        assert!(parsed_v5.errors[0].contains("REG_SZ (hex(1))"));
+        assert!(parsed_v5.errors[0].raw.contains("REG_SZ (hex(1))"));
         assert_eq!(
             parsed_v5.operations[1].value_data,
             Some(RegValueData::Sz("Hi".to_string()))
@@ -1531,7 +1641,7 @@ Windows Registry Editor Version 5.00
         let parsed = parse_reg_content(reg);
         assert_eq!(parsed.warnings.len(), 1);
         assert_eq!(parsed.errors.len(), 1, "errors: {:?}", parsed.errors);
-        assert!(parsed.errors[0].contains("Unterminated quoted string"));
+        assert!(parsed.errors[0].raw.contains("Unterminated quoted string"));
 
         // CreateKey(AfterUnsupported), PathWithComment, AfterComment, AfterBadString, HexMulti
         assert_eq!(parsed.operations.len(), 5);
@@ -1561,6 +1671,6 @@ Windows Registry Editor Version 5.00
     #[test]
     fn preview_reg_file_rejects_unc_path() {
         let err = preview_reg_file(Path::new(r"\\server\share\tweaks.reg")).unwrap_err();
-        assert!(err.contains("UNC"));
+        assert_eq!(err.code, ErrorCode::UncPathNotAllowed);
     }
 }

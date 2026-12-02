@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{copy_file_cancellable, is_symlink_or_reparse, normalize_path_for_prefix};
 use crate::process::{ProcessGuard, run_tracked_command};
 use crate::workspace_state::{
@@ -130,7 +131,7 @@ pub async fn run_wimlib_command<F>(
     args: &[String],
     guard: Option<&ProcessGuard>,
     on_line: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -138,11 +139,12 @@ where
         run_tracked_command(&wimlib_path.to_string_lossy(), args, None, guard, on_line).await?;
 
     if out.exit_code != 0 {
-        return Err(format!(
-            "wimlib-imagex failed (exit code {}): {}",
-            out.exit_code,
-            out.stderr.trim()
-        ));
+        let details = format!("exit code {}: {}", out.exit_code, out.stderr.trim());
+        return Err(ApiError::new(
+            ErrorCode::FailedRunWimlib,
+            format!("Failed to execute wimlib-imagex: {details}"),
+        )
+        .with_param("details", details));
     }
     Ok(())
 }
@@ -156,19 +158,25 @@ pub async fn export_single_edition<F>(
     dest_wim: &Path,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
     if let Some(parent) = dest_wim.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("Failed creating directory '{}': {e}", parent.display()))?;
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            ApiError::unknown(format!(
+                "Failed creating directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
     }
-    if dest_wim.exists() {
-        tokio::fs::remove_file(dest_wim)
-            .await
-            .map_err(|e| format!("Failed removing existing '{}': {e}", dest_wim.display()))?;
+    if tokio::fs::try_exists(dest_wim).await.unwrap_or(false) {
+        tokio::fs::remove_file(dest_wim).await.map_err(|e| {
+            ApiError::unknown(format!(
+                "Failed removing existing '{}': {e}",
+                dest_wim.display()
+            ))
+        })?;
     }
 
     on_log(&format!(
@@ -204,7 +212,9 @@ async fn verify_and_unregister_failed_mount<F>(
 {
     let live_mounts = query_dism_mounted_dirs(dism_path, log_path).await;
     if should_unregister_failed_mount(mount_dir, live_mounts.as_deref()) {
-        let _ = unregister_mount_in_state(workspace_dir, mount_dir);
+        let ws = workspace_dir.to_path_buf();
+        let mnt = mount_dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || unregister_mount_in_state(&ws, &mnt)).await;
     } else if live_mounts.is_some() {
         on_log(&format!(
             "Mount directory '{}' is still reported by DISM after failed mount; keeping registration in workspace_state.json for recovery.",
@@ -228,25 +238,43 @@ pub async fn mount_wim<F>(
     workspace_dir: &Path,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
-    if is_mount_registered_in_state(workspace_dir, mount_dir) {
-        return Err(format!(
-            "Mount directory '{}' is already registered as an active WIM mount. Run workspace recovery first.",
-            mount_dir.display()
+    let ws_check = workspace_dir.to_path_buf();
+    let mnt_check = mount_dir.to_path_buf();
+    let already_registered =
+        tokio::task::spawn_blocking(move || is_mount_registered_in_state(&ws_check, &mnt_check))
+            .await
+            .map_err(|e| ApiError::unknown(format!("Mount state check task failed: {e}")))?;
+
+    if already_registered {
+        return Err(ApiError::new(
+            ErrorCode::BuildDirtyWorkspace,
+            format!(
+                "Mount directory '{}' is already registered as an active WIM mount. Run workspace recovery first.",
+                mount_dir.display()
+            ),
         ));
     }
 
     if guard.is_some_and(|g| g.is_cancel_requested()) {
-        return Err("Operation cancelled by user.".to_string());
+        return Err(ApiError::cancelled());
     }
 
-    fs::create_dir_all(mount_dir)
-        .map_err(|e| format!("Failed creating mount dir '{}': {e}", mount_dir.display()))?;
+    tokio::fs::create_dir_all(mount_dir).await.map_err(|e| {
+        ApiError::unknown(format!(
+            "Failed creating mount dir '{}': {e}",
+            mount_dir.display()
+        ))
+    })?;
 
-    register_mount_in_state(workspace_dir, mount_dir)?;
+    let ws_reg = workspace_dir.to_path_buf();
+    let mnt_reg = mount_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || register_mount_in_state(&ws_reg, &mnt_reg))
+        .await
+        .map_err(|e| ApiError::unknown(format!("Mount registration task failed: {e}")))??;
 
     let log_path = workspace_dir.join("dism.log");
     let mut args = vec![
@@ -285,12 +313,12 @@ where
                 &mut on_log,
             )
             .await;
-            Err(format!(
+            Err(ApiError::unknown(format!(
                 "DISM /Mount-Image failed (code {}): {} {}",
                 out.exit_code,
                 out.stdout.trim(),
                 out.stderr.trim()
-            ))
+            )))
         }
         Err(e) => {
             let cancelled = guard.map(|g| g.is_cancel_requested()).unwrap_or(false);
@@ -316,7 +344,7 @@ pub async fn unmount_wim<F>(
     workspace_dir: &Path,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -340,15 +368,19 @@ where
     .await?;
 
     if out.exit_code != 0 {
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "DISM /Unmount-Image {mode} failed (code {}): {} {}",
             out.exit_code,
             out.stdout.trim(),
             out.stderr.trim()
-        ));
+        )));
     }
 
-    unregister_mount_in_state(workspace_dir, mount_dir)?;
+    let ws_unreg = workspace_dir.to_path_buf();
+    let mnt_unreg = mount_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || unregister_mount_in_state(&ws_unreg, &mnt_unreg))
+        .await
+        .map_err(|e| ApiError::unknown(format!("Mount unregistration task failed: {e}")))??;
     Ok(())
 }
 
@@ -389,46 +421,50 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
 }
 
 #[allow(clippy::permissions_set_readonly_false)]
-fn remove_regular_file_strict(path: &Path) -> Result<(), String> {
+fn remove_regular_file_strict(path: &Path) -> CoreResult<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Failed inspecting existing image '{}': {e}",
                 path.display()
-            ));
+            )));
         }
     };
     if is_symlink_or_reparse(&meta) {
-        return Err(format!(
-            "Refusing to overwrite symlink or reparse point at '{}'.",
-            path.display()
-        ));
+        let path_str = path.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::SymlinkOverwriteBlocked,
+            format!("Refusing to overwrite symlink or reparse point at '{path_str}'."),
+        )
+        .with_param("path", path_str));
     }
     if meta.is_dir() {
-        return Err(format!(
-            "Output path '{}' points to an existing directory.",
-            path.display()
-        ));
+        let path_str = path.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::OutputIsDirectory,
+            format!("Output path '{path_str}' points to an existing directory."),
+        )
+        .with_param("path", path_str));
     }
     let mut perms = meta.permissions();
     if perms.readonly() {
         perms.set_readonly(false);
         fs::set_permissions(path, perms).map_err(|e| {
-            format!(
+            ApiError::unknown(format!(
                 "Failed clearing ReadOnly on existing '{}': {e}",
                 path.display()
-            )
+            ))
         })?;
     }
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!(
+        Err(e) => Err(ApiError::unknown(format!(
             "Failed removing existing image '{}': {e}",
             path.display()
-        )),
+        ))),
     }
 }
 
@@ -443,7 +479,7 @@ pub async fn package_install_image<F>(
     skip_recompress_wim: bool,
     guard: Option<&ProcessGuard>,
     on_log: F,
-) -> Result<Vec<PathBuf>, String>
+) -> CoreResult<Vec<PathBuf>>
 where
     F: FnMut(&str) + Send,
 {
@@ -475,7 +511,7 @@ pub async fn package_install_image_to_path<F>(
     skip_recompress_wim: bool,
     guard: Option<&ProcessGuard>,
     on_log: F,
-) -> Result<Vec<PathBuf>, String>
+) -> CoreResult<Vec<PathBuf>>
 where
     F: FnMut(&str) + Send,
 {
@@ -502,7 +538,7 @@ async fn package_install_image_impl<F>(
     skip_recompress_wim: bool,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<Vec<PathBuf>, String>
+) -> CoreResult<Vec<PathBuf>>
 where
     F: FnMut(&str) + Send,
 {
@@ -512,39 +548,46 @@ where
         .unwrap_or_else(|| Path::new("."));
 
     tokio::fs::create_dir_all(dest_dir).await.map_err(|e| {
-        format!(
+        ApiError::unknown(format!(
             "Failed creating destination dir '{}': {e}",
             dest_dir.display()
-        )
+        ))
     })?;
 
-    if let Ok(meta) = fs::symlink_metadata(target_file)
-        && is_symlink_or_reparse(&meta)
-    {
-        return Err(format!(
-            "Refusing to overwrite symlink or reparse point at '{}'.",
-            target_file.display()
-        ));
-    }
-
-    let same_file = paths_refer_to_same_file(src_wim, target_file);
+    let src_check = src_wim.to_path_buf();
+    let target_check = target_file.to_path_buf();
+    let same_file = tokio::task::spawn_blocking(move || -> CoreResult<bool> {
+        if let Ok(meta) = fs::symlink_metadata(&target_check)
+            && is_symlink_or_reparse(&meta)
+        {
+            let target_str = target_check.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkOverwriteBlocked,
+                format!("Refusing to overwrite symlink or reparse point at '{target_str}'."),
+            )
+            .with_param("path", target_str));
+        }
+        Ok(paths_refer_to_same_file(&src_check, &target_check))
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Target inspection task failed: {e}")))??;
 
     if clean_all_install_artifacts {
         let dest_clone = dest_dir.to_path_buf();
         let src_clone = src_wim.to_path_buf();
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
+        tokio::task::spawn_blocking(move || -> CoreResult<()> {
             let entries = fs::read_dir(&dest_clone).map_err(|e| {
-                format!(
+                ApiError::unknown(format!(
                     "Failed reading destination dir '{}': {e}",
                     dest_clone.display()
-                )
+                ))
             })?;
             for entry in entries {
                 let entry = entry.map_err(|e| {
-                    format!(
+                    ApiError::unknown(format!(
                         "Failed iterating destination dir '{}': {e}",
                         dest_clone.display()
-                    )
+                    ))
                 })?;
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
                 let is_install_art = name == "install.wim"
@@ -558,12 +601,14 @@ where
             Ok(())
         })
         .await
-        .map_err(|e| format!("Cleanup destination dir task failed: {e}"))??;
+        .map_err(|e| ApiError::unknown(format!("Cleanup destination dir task failed: {e}")))??;
     } else if !same_file {
         let target_clone = target_file.to_path_buf();
         tokio::task::spawn_blocking(move || remove_regular_file_strict(&target_clone))
             .await
-            .map_err(|e| format!("Cleanup existing output task failed: {e}"))??;
+            .map_err(|e| {
+                ApiError::unknown(format!("Cleanup existing output task failed: {e}"))
+            })??;
     }
 
     match format {
@@ -586,7 +631,7 @@ where
                             })
                         })
                         .await
-                        .map_err(|e| format!("WIM copy task failed: {e}"))??;
+                        .map_err(|e| ApiError::unknown(format!("WIM copy task failed: {e}")))??;
                         let s_del = src_wim.to_path_buf();
                         let _ =
                             tokio::task::spawn_blocking(move || remove_regular_file_strict(&s_del))
@@ -616,9 +661,12 @@ where
         }
         InstallOutputFormat::Esd => {
             if same_file {
-                return Err(format!(
-                    "Source WIM and target ESD cannot be the same file '{}'.",
-                    target_file.display()
+                return Err(ApiError::new(
+                    ErrorCode::OutputOverwritesSource,
+                    format!(
+                        "Source WIM and target ESD cannot be the same file '{}'.",
+                        target_file.display()
+                    ),
                 ));
             }
             on_log(&format!(
@@ -764,7 +812,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("existing directory"));
+        assert_eq!(err.code, ErrorCode::OutputIsDirectory);
 
         let _ = fs::remove_dir_all(&dir);
     }
