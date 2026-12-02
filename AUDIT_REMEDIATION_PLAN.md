@@ -92,11 +92,11 @@ cargo clippy -p isocraft-core --all-targets --locked -- -D warnings
 - [ ] Корректно обрабатывать `exit` в конце пользовательского `SetupComplete.cmd`; перенести обновление `AppInstaller` до 120-секундного ожидания готовности `winget` и проверять `$LASTEXITCODE` после `tar.exe`.
 
 ### 2.2. Оффлайн-реестр и `.reg`-парсер ([`registry.rs`](src-tauri/crates/core/src/registry.rs), [`reg_parser.rs`](src-tauri/crates/core/src/reg_parser.rs))
-- [ ] Генерировать уникальные имена временных кустов (`ISOCRAFT_{pid}_{nonce}_{suffix}` и `temp_SYSTEM_{nonce}`) и очищать оставшиеся TxR-артефакты `*.blf`/`*.regtrans-ms` (устраняет коллизию `RegLoadKeyW`, удаляющую всё ещё загруженный куст из `workspace_state.json` в [`registry.rs`](src-tauri/crates/core/src/registry.rs#L221-L235)).
-- [ ] В `LoadedHiveSession::unload_all` открывать куст с `REG_OPTION_BACKUP_RESTORE` перед `RegFlushKey` и агрегировать ошибки всех выгрузок; в `read_current_control_set_name` логировать предупреждение при fallback на `ControlSet001`.
-- [ ] Выделить адаптер чтения/записи служб Windows ([`registry.rs`](src-tauri/crates/core/src/registry.rs#L884-L1293)) в отдельный модуль.
-- [ ] Перенести `is_protected_root_delete` ([`registry.rs`](src-tauri/crates/core/src/registry.rs#L38-L53)) в [`reg_parser.rs`](src-tauri/crates/core/src/reg_parser.rs) и валидировать защищённые удаления на этапах `parse_reg_content`, `preview_reg_file` и preflight.
-- [ ] В [`reg_parser.rs`](src-tauri/crates/core/src/reg_parser.rs) исправить декодирование `hex(1)` (включая `REGEDIT4`), конвертацию не-ASCII ANSI строк в `REGEDIT4`, остановку на `\0\0` в `REG_MULTI_SZ`, удаление UTF-8 BOM на входе `parse_reg_content` и ограничить переносы `\` только для `hex`-значений.
+- [x] Генерировать уникальные имена временных кустов (`ISOCRAFT_{pid}_{nonce}_{suffix}` и `temp_SYSTEM_{nonce}`) и очищать оставшиеся TxR-артефакты `*.blf`/`*.regtrans-ms` (устраняет коллизию `RegLoadKeyW`, удаляющую всё ещё загруженный куст из `workspace_state.json` в [`registry.rs`](src-tauri/crates/core/src/registry.rs#L221-L235)).
+- [x] В `LoadedHiveSession::unload_all` открывать куст с `REG_OPTION_BACKUP_RESTORE` перед `RegFlushKey` и агрегировать ошибки всех выгрузок; в `read_current_control_set_name` логировать предупреждение при fallback на `ControlSet001`.
+- [x] Выделить адаптер чтения/записи служб Windows ([`registry.rs`](src-tauri/crates/core/src/registry.rs#L884-L1293)) в отдельный модуль.
+- [x] Перенести `is_protected_root_delete` ([`registry.rs`](src-tauri/crates/core/src/registry.rs#L38-L53)) в [`reg_parser.rs`](src-tauri/crates/core/src/reg_parser.rs) и валидировать защищённые удаления на этапах `parse_reg_content`, `preview_reg_file` и preflight.
+- [x] В [`reg_parser.rs`](src-tauri/crates/core/src/reg_parser.rs) исправить декодирование `hex(1)` (включая `REGEDIT4`), конвертацию не-ASCII ANSI строк в `REGEDIT4`, остановку на `\0\0` в `REG_MULTI_SZ`, удаление UTF-8 BOM на входе `parse_reg_content` и ограничить переносы `\` только для `hex`-значений.
 
 ### 2.3. Службы и MUI-резолвер ([`services.rs`](src-tauri/crates/core/src/services.rs))
 - [ ] Добавить проверки `is_symlink_or_reparse` на промежуточных папках и бинарниках в `MuiResolver` ([`services.rs`](src-tauri/crates/core/src/services.rs#L607-L748)), привести ключ кеша `modules` к нижнему регистру и поддержать `\SystemRoot\`.

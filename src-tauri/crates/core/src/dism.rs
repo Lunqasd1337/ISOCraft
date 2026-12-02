@@ -8,7 +8,7 @@ use crate::image::{
     SourceKind, dismount_iso, mount_iso_drive_letter, run_powershell_script_with_env,
 };
 use crate::process::ProcessGuard;
-use crate::registry::read_offline_services_from_mount;
+use crate::registry_services::read_offline_services_from_mount;
 use crate::services::{WindowsServiceInfo, build_services_from_raw, reclassify_services};
 use crate::wim::{export_single_edition, mount_wim, unmount_wim};
 use crate::workspace_state::read_workspace_state_status;

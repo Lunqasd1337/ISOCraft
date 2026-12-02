@@ -909,11 +909,13 @@
     "invalidDwordHex": "Некорректное hex-значение DWORD «{{value}}».",
     "invalidHexType": "Некорректный спецификатор типа hex(<type>) «{{spec}}».",
     "expandSzOddBytes": "REG_EXPAND_SZ (hex(2)) требует чётное число байтов, получено {{count}}.",
+    "szOddBytes": "REG_SZ (hex(1)) требует чётное число байтов, получено {{count}}.",
     "dwordByteCount": "REG_DWORD (hex(4)) требует ровно 4 байта, получено {{count}}.",
     "multiSzOddBytes": "REG_MULTI_SZ (hex(7)) требует чётное число байтов, получено {{count}}.",
     "qwordByteCount": "REG_QWORD (hex(b)) требует ровно 8 байтов, получено {{count}}.",
     "unsupportedValueSyntax": "Неподдерживаемый синтаксис значения реестра: «{{syntax}}».",
     "regLinkNotAllowed": "Значения REG_LINK (hex(6)) запрещены в оффлайн-файлах реестра.",
+    "protectedRootDelete": "Удаление защищённого корневого ключа «{{key}}» в оффлайн-кусте «{{hive}}» запрещено.",
     "failedReadFile": "Не удалось прочитать «{{path}}»: {{details}}",
     "previewTruncated": "Предпросмотр ограничен первыми {{limit}} операциями (всего: {{total}})."
   },
