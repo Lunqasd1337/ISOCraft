@@ -99,9 +99,9 @@ cargo clippy -p isocraft-core --all-targets --locked -- -D warnings
 - [x] В [`reg_parser.rs`](src-tauri/crates/core/src/reg_parser.rs) исправить декодирование `hex(1)` (включая `REGEDIT4`), конвертацию не-ASCII ANSI строк в `REGEDIT4`, остановку на `\0\0` в `REG_MULTI_SZ`, удаление UTF-8 BOM на входе `parse_reg_content` и ограничить переносы `\` только для `hex`-значений.
 
 ### 2.3. Службы и MUI-резолвер ([`services.rs`](src-tauri/crates/core/src/services.rs))
-- [ ] Добавить проверки `is_symlink_or_reparse` на промежуточных папках и бинарниках в `MuiResolver` ([`services.rs`](src-tauri/crates/core/src/services.rs#L607-L748)), привести ключ кеша `modules` к нижнему регистру и поддержать `\SystemRoot\`.
-- [ ] Переставить проверку числового ID ресурса перед `;Fallback` в `parse_indirect_string` ([`services.rs`](src-tauri/crates/core/src/services.rs#L476-L481)).
-- [ ] Реализовать разрешение групповых зависимостей вида `+GroupName` в `reclassify_services` ([`services.rs`](src-tauri/crates/core/src/services.rs#L386-L427)).
+- [x] Добавить проверки `is_symlink_or_reparse` на промежуточных папках и бинарниках в `MuiResolver` ([`services.rs`](src-tauri/crates/core/src/services.rs#L607-L748)), привести ключ кеша `modules` к нижнему регистру и поддержать `\SystemRoot\`.
+- [x] Переставить проверку числового ID ресурса перед `;Fallback` в `parse_indirect_string` ([`services.rs`](src-tauri/crates/core/src/services.rs#L476-L481)).
+- [x] Реализовать разрешение групповых зависимостей вида `+GroupName` в `reclassify_services` ([`services.rs`](src-tauri/crates/core/src/services.rs#L386-L427)).
 
 ### 2.4. Сеть, Winget-каталог и Microsoft Update Catalog ([`winget_catalog.rs`](src-tauri/crates/core/src/winget_catalog.rs), [`update_catalog.rs`](src-tauri/crates/core/src/update_catalog.rs))
 - [ ] Устранить UTF-8 панику по границе символа в `resolve_redirect_url` ([`update_catalog.rs`](src-tauri/crates/core/src/update_catalog.rs#L523-L527)), ужесточить допустимые символы хоста в `is_allowed_microsoft_host`, исправить кейс-чувствительность `strip_prefix("https://")` и относительные редиректы без ведущего `/`, устранить пропуск проверки хоста при `eff_opt == None` ([`update_catalog.rs`](src-tauri/crates/core/src/update_catalog.rs#L759), [`#L815`](src-tauri/crates/core/src/update_catalog.rs#L815)), починить `extract_attr_value` (пропуск кавычек) и `parse_human_size_bytes`.

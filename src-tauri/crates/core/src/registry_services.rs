@@ -314,7 +314,18 @@ mod win32_impl {
                 let display_name = query_string_value(entry_key.0, "DisplayName");
                 let description = query_string_value(entry_key.0, "Description");
                 let group = query_string_value(entry_key.0, "Group");
-                let depends_on = query_multi_sz_value(entry_key.0, "DependOnService");
+                let mut depends_on = query_multi_sz_value(entry_key.0, "DependOnService");
+                for grp in query_multi_sz_value(entry_key.0, "DependOnGroup") {
+                    let g = grp.trim();
+                    if g.is_empty() {
+                        continue;
+                    }
+                    if g.starts_with('+') {
+                        depends_on.push(g.to_string());
+                    } else {
+                        depends_on.push(format!("+{g}"));
+                    }
+                }
                 let has_trigger_start = has_subkey(entry_key.0, "TriggerInfo");
 
                 raw_services.push(RawOfflineService {
