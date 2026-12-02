@@ -12,6 +12,7 @@ use isocraft_core::drivers::{
 use isocraft_core::env::{find_bundled_or_path, find_dism, find_oscdimg};
 use isocraft_core::features::{
     apply_add_capability, apply_disable_feature, apply_enable_feature, apply_remove_capability,
+    validate_capability_name, validate_feature_name,
 };
 use isocraft_core::files::{FileTarget, apply_file_injections, validate_file_injection_item};
 use isocraft_core::fs_utils::{
@@ -221,14 +222,22 @@ pub(crate) fn preflight_validate_build_config(
         validate_sxs_dir(sxs, &session_dir, "Default SxS source")?;
     }
     for feat in &config.features.enable {
+        validate_feature_name(&feat.name)?;
         if let Some(ref sxs) = feat.custom_sxs_path {
             validate_sxs_dir(sxs, &session_dir, "Feature custom SxS source")?;
         }
     }
+    for feat_name in &config.features.disable {
+        validate_feature_name(feat_name)?;
+    }
     for cap in &config.features.capabilities_add {
+        validate_capability_name(&cap.name)?;
         if let Some(ref sxs) = cap.custom_sxs_path {
             validate_sxs_dir(sxs, &session_dir, "Capability custom SxS source")?;
         }
+    }
+    for cap_name in &config.features.capabilities_remove {
+        validate_capability_name(cap_name)?;
     }
 
     for pkg in &config.apps.add_packages {
@@ -238,11 +247,23 @@ pub(crate) fn preflight_validate_build_config(
             "Appx package path",
         )?;
         for dep in &pkg.dependency_paths {
+            let dep_trimmed = dep.trim();
+            if dep_trimmed.is_empty() {
+                continue;
+            }
             reject_unc_or_session_path(
-                Path::new(dep.trim()),
+                Path::new(dep_trimmed),
                 &session_dir,
                 "Appx dependency path",
             )?;
+        }
+        if let Some(lic) = pkg
+            .license_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            reject_unc_or_session_path(Path::new(lic), &session_dir, "Appx license path")?;
         }
         validate_appx_request_paths(pkg)?;
     }
@@ -250,13 +271,45 @@ pub(crate) fn preflight_validate_build_config(
     for upd in &config.updates.items {
         let p = Path::new(upd.path.trim());
         reject_unc_or_session_path(p, &session_dir, "Update package path")?;
-        inspect_update_path(p)?;
+        let info = inspect_update_path(p)?;
+        if info.is_directory != upd.is_directory {
+            return Err(format!(
+                "Update path '{}' type mismatch: expected {}, found {}.",
+                p.display(),
+                if upd.is_directory {
+                    "directory"
+                } else {
+                    "file"
+                },
+                if info.is_directory {
+                    "directory"
+                } else {
+                    "file"
+                }
+            ));
+        }
     }
 
     for drv in &config.drivers.items {
         let p = Path::new(drv.path.trim());
         reject_unc_or_session_path(p, &session_dir, "Driver path")?;
-        scan_driver_path(p)?;
+        let scan = scan_driver_path(p)?;
+        if scan.is_directory != drv.is_directory {
+            return Err(format!(
+                "Driver path '{}' type mismatch: expected {}, found {}.",
+                p.display(),
+                if drv.is_directory {
+                    "directory"
+                } else {
+                    "file"
+                },
+                if scan.is_directory {
+                    "directory"
+                } else {
+                    "file"
+                }
+            ));
+        }
     }
 
     for pub_name in &config.drivers.remove_published_names {
@@ -416,7 +469,7 @@ pub(crate) async fn run_build_pipeline(
             "Preparing workspace directory...",
         );
 
-        let src_path = PathBuf::from(&config.source_path);
+        let src_path = PathBuf::from(config.source_path.trim());
         if config.source_kind == SourceKind::Iso {
             let mut export_phase_emitted = false;
             let mut step2_cb = make_progress_cb(
@@ -626,7 +679,8 @@ pub(crate) async fn run_build_pipeline(
                         .features
                         .default_sxs_path
                         .as_deref()
-                        .filter(|s| !s.trim().is_empty())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(PathBuf::from);
                     let fallback_sxs: Option<PathBuf> = user_sxs.or_else(|| {
                         if auto_iso_sxs.is_dir() {
@@ -1144,7 +1198,7 @@ pub(crate) async fn run_build_pipeline(
                     .reg_files
                     .iter()
                     .filter(|r| r.enabled)
-                    .map(|r| PathBuf::from(&r.path))
+                    .map(|r| PathBuf::from(r.path.trim()))
                     .collect();
 
                 if install_mounted && !enabled_regs.is_empty() {
@@ -1374,7 +1428,7 @@ pub(crate) async fn run_build_pipeline(
             "Finalizing output image...",
         );
 
-        let out_path = PathBuf::from(&config.output_path);
+        let out_path = PathBuf::from(config.output_path.trim());
         let skip_recompress_wim = !needs_install_rw_mount;
         let final_output_display = if config.target == "iso" {
             let sources_dir = iso_root.join("sources");
@@ -1446,7 +1500,8 @@ pub(crate) async fn run_build_pipeline(
             let autounattend_ref = config
                 .autounattend_path
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
 
             let merged_autounattend_bytes = if config.post_setup.has_enabled_first_logon()
@@ -1742,6 +1797,68 @@ mod tests {
                 .unwrap_err()
                 .contains("cannot be disabled")
         );
+        cfg.services.changes.clear();
+
+        // Appx license_path inside session_current rejected
+        let app_pkg = dir.join("app.msix");
+        let session_lic = dir.join("session_current").join("lic.xml");
+        std::fs::write(&app_pkg, b"msix").unwrap();
+        std::fs::write(&session_lic, b"<License/>").unwrap();
+        cfg.apps
+            .add_packages
+            .push(isocraft_core::apps::AddAppxRequest {
+                package_path: app_pkg.to_string_lossy().to_string(),
+                dependency_paths: vec!["".to_string(), "   ".to_string()],
+                license_path: Some(session_lic.to_string_lossy().to_string()),
+                skip_license: false,
+                region_all: true,
+                stub_option: isocraft_core::apps::StubOption::None,
+            });
+        assert!(
+            preflight_validate_build_config(&cfg, &dir)
+                .unwrap_err()
+                .contains("session_current")
+        );
+        cfg.apps.add_packages.clear();
+
+        // Update & Driver is_directory mismatch rejected
+        let upd_file = dir.join("kb.msu");
+        std::fs::write(&upd_file, b"msu").unwrap();
+        cfg.updates
+            .items
+            .push(isocraft_core::updates::UpdateQueueItem {
+                path: upd_file.to_string_lossy().to_string(),
+                is_directory: true,
+            });
+        assert!(
+            preflight_validate_build_config(&cfg, &dir)
+                .unwrap_err()
+                .contains("mismatch")
+        );
+        cfg.updates.items.clear();
+
+        let drv_file = dir.join("nvme.inf");
+        std::fs::write(&drv_file, b"inf").unwrap();
+        cfg.drivers
+            .items
+            .push(isocraft_core::drivers::DriverQueueItem {
+                path: drv_file.to_string_lossy().to_string(),
+                is_directory: true,
+                recurse: false,
+                force_unsigned: false,
+                inject_to_install_wim: true,
+                inject_to_boot_wim: false,
+            });
+        assert!(
+            preflight_validate_build_config(&cfg, &dir)
+                .unwrap_err()
+                .contains("mismatch")
+        );
+        cfg.drivers.items.clear();
+
+        // Invalid feature name rejected in preflight
+        cfg.features.disable = vec!["-BadFlag".to_string()];
+        assert!(preflight_validate_build_config(&cfg, &dir).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

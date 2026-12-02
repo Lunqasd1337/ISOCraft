@@ -953,6 +953,12 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
 }
 
 pub fn preview_reg_file(path: &Path) -> Result<RegFilePreview, String> {
+    if crate::fs_utils::is_unc_or_device_path(path) {
+        return Err(format!(
+            "UNC network or device paths are not allowed for '{}'.",
+            path.display()
+        ));
+    }
     let bytes = read_file_bounded(path, MAX_REG_FILE_BYTES, true)?;
     let content = decode_reg_file_bytes(&bytes);
     let parsed = parse_reg_content(&content);
@@ -1550,5 +1556,11 @@ Windows Registry Editor Version 5.00
                 .preview_string(),
             "\"A\""
         );
+    }
+
+    #[test]
+    fn preview_reg_file_rejects_unc_path() {
+        let err = preview_reg_file(Path::new(r"\\server\share\tweaks.reg")).unwrap_err();
+        assert!(err.contains("UNC"));
     }
 }

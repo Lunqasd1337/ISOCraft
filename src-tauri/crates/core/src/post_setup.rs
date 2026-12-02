@@ -316,6 +316,56 @@ pub fn scan_post_setup_file(path: &Path) -> Result<PostSetupFileScanResult, Stri
     })
 }
 
+pub fn validate_post_setup_item_metadata(item: &PostSetupItem) -> Result<(), String> {
+    validate_args_safe(&item.args)?;
+    match item.kind {
+        PostSetupItemKind::Winget => {
+            if item.phase != PostSetupPhase::FirstLogon {
+                return Err(
+                    "Winget packages can only run during the First Logon (User) phase.".to_string(),
+                );
+            }
+            let id = item.winget_id.as_deref().unwrap_or("");
+            validate_winget_id(id)?;
+        }
+        PostSetupItemKind::Installer | PostSetupItemKind::Script => {
+            let raw = item.source_path.as_deref().map(str::trim).unwrap_or("");
+            if raw.is_empty() {
+                if item.enabled {
+                    return Err("Post-Setup local file path must not be empty.".to_string());
+                }
+                return Ok(());
+            }
+            let p = Path::new(raw);
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            let expected_kind = match ext.as_str() {
+                "msi" | "exe" => PostSetupItemKind::Installer,
+                "ps1" | "cmd" | "bat" => PostSetupItemKind::Script,
+                _ => {
+                    return Err(format!(
+                        "Unsupported Post-Setup file '{}'. Expected .exe, .msi, .ps1, .cmd, or .bat.",
+                        p.display()
+                    ));
+                }
+            };
+            if expected_kind != item.kind {
+                return Err(format!(
+                    "Post-Setup file '{}' extension does not match item type.",
+                    p.display()
+                ));
+            }
+            if item.phase == PostSetupPhase::BeforeLogon || matches!(ext.as_str(), "cmd" | "bat") {
+                format_cmd_args(&item.args)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_post_setup_plan(
     plan: &PostSetupBuildPlan,
     session_dir: Option<&Path>,
@@ -324,50 +374,33 @@ pub fn validate_post_setup_plan(
         if !item.enabled {
             continue;
         }
-        validate_args_safe(&item.args)?;
-        match item.kind {
-            PostSetupItemKind::Winget => {
-                if item.phase != PostSetupPhase::FirstLogon {
-                    return Err(
-                        "Winget packages can only run during the First Logon (User) phase."
-                            .to_string(),
-                    );
-                }
-                let id = item.winget_id.as_deref().unwrap_or("");
-                validate_winget_id(id)?;
+        validate_post_setup_item_metadata(item)?;
+        if matches!(
+            item.kind,
+            PostSetupItemKind::Installer | PostSetupItemKind::Script
+        ) {
+            let raw = item.source_path.as_deref().map(str::trim).unwrap_or("");
+            let p = Path::new(raw);
+            if is_unc_or_device_path(p) {
+                return Err(format!(
+                    "Network/UNC or Windows device paths are not allowed for Post-Setup file: '{}'",
+                    p.display()
+                ));
             }
-            PostSetupItemKind::Installer | PostSetupItemKind::Script => {
-                let raw = item.source_path.as_deref().map(str::trim).unwrap_or("");
-                if raw.is_empty() {
-                    return Err("Post-Setup local file path must not be empty.".to_string());
-                }
-                let p = Path::new(raw);
-                if is_unc_or_device_path(p) {
-                    return Err(format!(
-                        "Network/UNC or Windows device paths are not allowed for Post-Setup file: '{}'",
-                        p.display()
-                    ));
-                }
-                if let Some(sess) = session_dir
-                    && is_path_overlapping_dir(p, sess)
-                {
-                    return Err(format!(
-                        "Post-Setup file cannot reside inside temporary workspace session_current: '{}'",
-                        p.display()
-                    ));
-                }
-                let scanned = scan_post_setup_file(p)?;
-                if scanned.kind != item.kind {
-                    return Err(format!(
-                        "Post-Setup file '{}' extension does not match item type.",
-                        p.display()
-                    ));
-                }
-                if item.phase == PostSetupPhase::BeforeLogon
-                    || matches!(scanned.extension.as_str(), "cmd" | "bat")
-                {
-                    format_cmd_args(&item.args)?;
-                }
+            if let Some(sess) = session_dir
+                && is_path_overlapping_dir(p, sess)
+            {
+                return Err(format!(
+                    "Post-Setup file cannot reside inside temporary workspace session_current: '{}'",
+                    p.display()
+                ));
+            }
+            let scanned = scan_post_setup_file(p)?;
+            if scanned.kind != item.kind {
+                return Err(format!(
+                    "Post-Setup file '{}' extension does not match item type.",
+                    p.display()
+                ));
             }
         }
     }

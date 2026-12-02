@@ -1,10 +1,12 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::fs_utils::{
     DEFAULT_COPY_BUFFER_SIZE, copy_file_cancellable_with_buf, is_symlink_or_reparse,
-    is_windows_reserved_name,
+    is_unc_or_device_path, is_windows_reserved_name, prepare_file_for_overwrite,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,20 +55,6 @@ pub struct FileInjectionReport {
     pub copied_files: usize,
     pub skipped_files: usize,
     pub created_dirs: usize,
-}
-
-#[allow(clippy::permissions_set_readonly_false)]
-fn clear_readonly_on_file(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if is_symlink_or_reparse(&meta) {
-            return;
-        }
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(path, perms);
-        }
-    }
 }
 
 /// Normalizes a relative Windows destination directory path inside `mount_install` or `iso_root`.
@@ -160,17 +148,22 @@ pub fn check_protected_relative_path(target: &FileTarget, rel_path: &Path) -> Re
                     rel_path.display()
                 ));
             }
-            if norm == "users\\default\\ntuser.dat"
-                || norm.starts_with("users\\default\\ntuser.dat\\")
-            {
-                return Err(format!(
-                    "Protected Default user hive cannot be modified via file copy: '{}'. Use the Registry screen instead.",
-                    rel_path.display()
-                ));
+            if let Some(after) = norm.strip_prefix("users\\default\\") {
+                let first_seg = after.split('\\').next().unwrap_or("");
+                if first_seg == "ntuser.dat"
+                    || first_seg.starts_with("ntuser.dat.log")
+                    || first_seg.ends_with(".blf")
+                    || first_seg.ends_with(".regtrans-ms")
+                {
+                    return Err(format!(
+                        "Protected Default user hive cannot be modified via file copy: '{}'. Use the Registry screen instead.",
+                        rel_path.display()
+                    ));
+                }
             }
         }
         FileTarget::IsoRoot => {
-            const PROTECTED_ISO_FILES: [&str; 8] = [
+            const PROTECTED_ISO_FILES: [&str; 11] = [
                 "sources\\install.wim",
                 "sources\\install.esd",
                 "sources\\boot.wim",
@@ -179,127 +172,187 @@ pub fn check_protected_relative_path(target: &FileTarget, rel_path: &Path) -> Re
                 "efi\\microsoft\\boot\\efisys_noprompt.bin",
                 "bootmgr",
                 "bootmgr.efi",
+                "efi\\boot\\bootx64.efi",
+                "boot\\bcd",
+                "efi\\microsoft\\boot\\bcd",
             ];
-            if PROTECTED_ISO_FILES.contains(&norm.as_str()) {
+            if PROTECTED_ISO_FILES
+                .iter()
+                .any(|&p| norm == p || norm.starts_with(&format!("{p}\\")))
+            {
                 return Err(format!(
                     "Protected ISO boot/image file cannot be overwritten: '{}'.",
                     rel_path.display()
                 ));
             }
-            if let Some(file_part) = norm.strip_prefix("sources\\")
-                && !file_part.contains('\\')
-                && file_part.starts_with("install")
-                && file_part.ends_with(".swm")
-            {
-                return Err(format!(
-                    "Protected ISO split image file cannot be overwritten: '{}'.",
-                    rel_path.display()
-                ));
+            if let Some(file_part) = norm.strip_prefix("sources\\") {
+                let first_seg = file_part.split('\\').next().unwrap_or("");
+                if first_seg.starts_with("install") && first_seg.ends_with(".swm") {
+                    return Err(format!(
+                        "Protected ISO split image file cannot be overwritten: '{}'.",
+                        rel_path.display()
+                    ));
+                }
             }
         }
     }
 
     Ok(())
+}
+
+struct VerifiedTargetDirCache {
+    target_root: PathBuf,
+    canon_root: Option<PathBuf>,
+    verified_dirs: HashSet<String>,
+}
+
+impl VerifiedTargetDirCache {
+    fn new(target_root: &Path) -> Result<Self, String> {
+        let root_meta = fs::symlink_metadata(target_root).map_err(|e| {
+            format!(
+                "Failed reading target root metadata '{}': {e}",
+                target_root.display()
+            )
+        })?;
+        if is_symlink_or_reparse(&root_meta) {
+            return Err(format!(
+                "Target root '{}' must not be a symbolic link or reparse point.",
+                target_root.display()
+            ));
+        }
+        if !root_meta.is_dir() {
+            return Err(format!(
+                "Target root '{}' is not a directory.",
+                target_root.display()
+            ));
+        }
+        let canon_root = fs::canonicalize(target_root).ok();
+        let mut verified_dirs = HashSet::new();
+        verified_dirs.insert(String::new());
+        Ok(Self {
+            target_root: target_root.to_path_buf(),
+            canon_root,
+            verified_dirs,
+        })
+    }
+
+    fn verify_rel_path(&mut self, rel_path: &Path) -> Result<(), String> {
+        let mut cur = self.target_root.clone();
+        let mut key = String::new();
+        for comp in rel_path.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if !key.is_empty() {
+                        key.push('\\');
+                    }
+                    key.push_str(
+                        &seg.to_string_lossy()
+                            .trim_end_matches([' ', '.'])
+                            .to_ascii_lowercase(),
+                    );
+                    if self.verified_dirs.contains(&key) {
+                        continue;
+                    }
+                    match fs::symlink_metadata(&cur) {
+                        Ok(meta) => {
+                            if is_symlink_or_reparse(&meta) {
+                                return Err(format!(
+                                    "Destination path traverses a symbolic link or NTFS junction inside target image: '{}'.",
+                                    rel_path.display()
+                                ));
+                            }
+                            if let (Some(cr), Ok(cc)) = (&self.canon_root, fs::canonicalize(&cur))
+                                && !cc.starts_with(cr)
+                            {
+                                return Err(format!(
+                                    "Destination path escapes target root '{}': '{}'.",
+                                    self.target_root.display(),
+                                    rel_path.display()
+                                ));
+                            }
+                            if meta.is_dir() {
+                                self.verified_dirs.insert(key.clone());
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::NotFound => break,
+                        Err(e) => {
+                            return Err(format!(
+                                "Failed inspecting destination path '{}': {e}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!(
+                        "Invalid non-relative component in destination path '{}'.",
+                        rel_path.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_verified_dir(&mut self, rel_dir: &Path) {
+        let mut cur = PathBuf::new();
+        for comp in rel_dir.components() {
+            if let Component::Normal(seg) = comp {
+                cur.push(seg);
+                if let Ok(key) = rel_path_to_lower_backslash(&cur) {
+                    self.verified_dirs.insert(key);
+                }
+            }
+        }
+    }
 }
 
 /// Verifies that no existing path segment along `target_root / rel_path` is a symlink or NTFS reparse point
 /// (preventing escape out of `mount_install` via Windows compatibility junctions such as `Users\All Users`).
 pub fn check_target_no_reparse_escape(target_root: &Path, rel_path: &Path) -> Result<(), String> {
-    let root_meta = fs::symlink_metadata(target_root).map_err(|e| {
-        format!(
-            "Failed reading target root metadata '{}': {e}",
-            target_root.display()
-        )
-    })?;
-    if is_symlink_or_reparse(&root_meta) {
-        return Err(format!(
-            "Target root '{}' must not be a symbolic link or reparse point.",
-            target_root.display()
-        ));
-    }
-
-    let canon_root = fs::canonicalize(target_root).ok();
-    let mut cur = target_root.to_path_buf();
-    for comp in rel_path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                cur.push(seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if is_symlink_or_reparse(&meta) {
-                            return Err(format!(
-                                "Destination path traverses a symbolic link or NTFS junction inside target image: '{}'.",
-                                rel_path.display()
-                            ));
-                        }
-                        if let (Some(cr), Ok(cc)) = (&canon_root, fs::canonicalize(&cur))
-                            && !cc.starts_with(cr)
-                        {
-                            return Err(format!(
-                                "Destination path escapes target root '{}': '{}'.",
-                                target_root.display(),
-                                rel_path.display()
-                            ));
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                    Err(e) => {
-                        return Err(format!(
-                            "Failed inspecting destination path '{}': {e}",
-                            cur.display()
-                        ));
-                    }
-                }
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "Invalid non-relative component in destination path '{}'.",
-                    rel_path.display()
-                ));
-            }
-        }
-    }
-    Ok(())
+    VerifiedTargetDirCache::new(target_root)?.verify_rel_path(rel_path)
 }
 
-/// Validates a queued file/folder injection item prior to mounting images.
-/// Returns the normalized relative destination path (`<destination_path>\<source_name>`).
-pub fn validate_file_injection_item(item: &FileInjectionItem) -> Result<PathBuf, String> {
-    let src = Path::new(&item.source_path);
-    if item.source_path.trim().is_empty() {
+fn validate_file_injection_header(item: &FileInjectionItem) -> Result<(PathBuf, PathBuf), String> {
+    let trimmed_src = item.source_path.trim();
+    if trimmed_src.is_empty() {
         return Err("Custom file or folder path must not be empty.".to_string());
     }
-    let src_meta = fs::symlink_metadata(src).map_err(|_| {
-        format!(
-            "Custom file or folder does not exist: '{}'",
-            item.source_path
-        )
-    })?;
+    let src = PathBuf::from(trimmed_src);
+    if is_unc_or_device_path(&src) {
+        return Err(format!(
+            "UNC network or device paths are not allowed for '{}'.",
+            src.display()
+        ));
+    }
+    let src_meta = fs::symlink_metadata(&src)
+        .map_err(|_| format!("Custom file or folder does not exist: '{}'", trimmed_src))?;
     if is_symlink_or_reparse(&src_meta) {
         return Err(format!(
             "Symbolic links and junctions are not supported as custom sources: '{}'",
-            item.source_path
+            trimmed_src
         ));
     }
 
     if item.is_directory && !src_meta.is_dir() {
         return Err(format!(
             "Expected a directory for custom file rule, got file: '{}'",
-            item.source_path
+            trimmed_src
         ));
     }
     if !item.is_directory && !src_meta.is_file() {
         return Err(format!(
             "Expected a file for custom file rule, got directory: '{}'",
-            item.source_path
+            trimmed_src
         ));
     }
 
     let entry_name = src.file_name().ok_or_else(|| {
         format!(
             "Source path has no valid file or folder name: '{}'",
-            item.source_path
+            trimmed_src
         )
     })?;
     if is_windows_reserved_name(&entry_name.to_string_lossy()) {
@@ -317,44 +370,74 @@ pub fn validate_file_injection_item(item: &FileInjectionItem) -> Result<PathBuf,
     };
 
     check_protected_relative_path(&item.target, &full_rel)?;
+    Ok((src, full_rel))
+}
 
-    if item.is_directory {
-        let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), full_rel.clone())];
-        while let Some((cur_src, cur_rel)) = stack.pop() {
-            let entries = fs::read_dir(&cur_src).map_err(|e| {
+fn collect_directory_entries<C>(
+    src_root: &Path,
+    rel_base: &Path,
+    target: &FileTarget,
+    is_cancelled: &C,
+) -> Result<Vec<(PathBuf, PathBuf, bool)>, String>
+where
+    C: Fn() -> bool,
+{
+    let mut collected = Vec::new();
+    let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src_root.to_path_buf(), rel_base.to_path_buf())];
+    while let Some((cur_src, cur_rel)) = stack.pop() {
+        if is_cancelled() {
+            return Err("Operation cancelled by user.".to_string());
+        }
+        let entries = fs::read_dir(&cur_src).map_err(|e| {
+            format!(
+                "Failed reading custom directory '{}': {e}",
+                cur_src.display()
+            )
+        })?;
+        for entry in entries {
+            if is_cancelled() {
+                return Err("Operation cancelled by user.".to_string());
+            }
+            let entry = entry.map_err(|e| {
                 format!(
-                    "Failed reading custom directory '{}': {e}",
+                    "Failed iterating custom directory '{}': {e}",
                     cur_src.display()
                 )
             })?;
-            for entry in entries {
-                let entry = entry.map_err(|e| {
-                    format!(
-                        "Failed iterating custom directory '{}': {e}",
-                        cur_src.display()
-                    )
-                })?;
-                let child_path = entry.path();
-                let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
-                    continue;
-                };
-                if is_symlink_or_reparse(&child_meta) {
-                    continue;
-                }
-                let child_name = entry.file_name();
-                if is_windows_reserved_name(&child_name.to_string_lossy()) {
-                    return Err(format!(
-                        "Source entry name '{}' is a reserved Windows device name.",
-                        child_name.to_string_lossy()
-                    ));
-                }
-                let child_rel = cur_rel.join(child_name);
-                check_protected_relative_path(&item.target, &child_rel)?;
-                if child_meta.is_dir() {
-                    stack.push((child_path, child_rel));
-                }
+            let child_path = entry.path();
+            let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
+                continue;
+            };
+            if is_symlink_or_reparse(&child_meta) {
+                continue;
+            }
+            let child_name = entry.file_name();
+            if is_windows_reserved_name(&child_name.to_string_lossy()) {
+                return Err(format!(
+                    "Source entry name '{}' is a reserved Windows device name.",
+                    child_name.to_string_lossy()
+                ));
+            }
+            let child_rel = cur_rel.join(child_name);
+            check_protected_relative_path(target, &child_rel)?;
+            if child_meta.is_dir() {
+                collected.push((child_path.clone(), child_rel.clone(), true));
+                stack.push((child_path, child_rel));
+            } else if child_meta.is_file() {
+                collected.push((child_path, child_rel, false));
             }
         }
+    }
+    Ok(collected)
+}
+
+/// Validates a queued file/folder injection item prior to mounting images.
+/// Returns the normalized relative destination path (`<destination_path>\<source_name>`).
+pub fn validate_file_injection_item(item: &FileInjectionItem) -> Result<PathBuf, String> {
+    let (src, full_rel) = validate_file_injection_header(item)?;
+
+    if item.is_directory {
+        let _ = collect_directory_entries(&src, &full_rel, &item.target, &|| false)?;
     }
 
     Ok(full_rel)
@@ -362,12 +445,20 @@ pub fn validate_file_injection_item(item: &FileInjectionItem) -> Result<PathBuf,
 
 /// Scans a user-chosen file or folder to inspect file count and total size.
 pub fn scan_custom_file_path(path: &Path) -> Result<FileScanResult, String> {
-    if !path.exists() {
-        return Err(format!("Path does not exist: {}", path.display()));
+    if is_unc_or_device_path(path) {
+        return Err(format!(
+            "UNC network or device paths are not allowed for '{}'.",
+            path.display()
+        ));
     }
 
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("Failed inspecting '{}': {e}", path.display()))?;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(format!("Path does not exist: {}", path.display()));
+        }
+        Err(e) => return Err(format!("Failed inspecting '{}': {e}", path.display())),
+    };
 
     if is_symlink_or_reparse(&meta) {
         return Err(format!(
@@ -435,20 +526,22 @@ where
 {
     let mut report = FileInjectionReport::default();
     let mut copy_buf: Option<Vec<u8>> = None;
+    let mut dir_cache = VerifiedTargetDirCache::new(target_root)?;
 
     for item in items.iter().filter(|i| i.target == target_kind) {
         if is_cancelled() {
             return Err("Operation cancelled by user.".to_string());
         }
 
-        let rel_base = validate_file_injection_item(item)?;
-        check_target_no_reparse_escape(target_root, &rel_base)?;
-        let src = Path::new(&item.source_path);
+        let (src, rel_base) = validate_file_injection_header(item)?;
+        dir_cache.verify_rel_path(&rel_base)?;
 
         if !item.is_directory {
             let dest_file = target_root.join(&rel_base);
             if let Some(parent) = dest_file.parent()
-                && !parent.exists()
+                && fs::symlink_metadata(parent)
+                    .err()
+                    .is_some_and(|e| e.kind() == ErrorKind::NotFound)
             {
                 fs::create_dir_all(parent).map_err(|e| {
                     format!(
@@ -456,6 +549,9 @@ where
                         parent.display()
                     )
                 })?;
+                if let Some(rel_parent) = rel_base.parent() {
+                    dir_cache.mark_verified_dir(rel_parent);
+                }
                 report.created_dirs += 1;
             }
 
@@ -481,12 +577,11 @@ where
                     ));
                     continue;
                 }
-                clear_readonly_on_file(&dest_file);
+                prepare_file_for_overwrite(&dest_file)?;
             }
 
             let buf = copy_buf.get_or_insert_with(|| vec![0u8; DEFAULT_COPY_BUFFER_SIZE]);
-            copy_file_cancellable_with_buf(src, &dest_file, buf, &is_cancelled)?;
-            clear_readonly_on_file(&dest_file);
+            copy_file_cancellable_with_buf(&src, &dest_file, buf, &is_cancelled)?;
             report.copied_files += 1;
             on_log(&format!(
                 "Copied file '{}' -> '{}'",
@@ -494,6 +589,8 @@ where
                 rel_base.display()
             ));
         } else {
+            let planned = collect_directory_entries(&src, &rel_base, &target_kind, &is_cancelled)?;
+
             let dest_root = target_root.join(&rel_base);
             if let Ok(dest_meta) = fs::symlink_metadata(&dest_root) {
                 if is_symlink_or_reparse(&dest_meta) {
@@ -517,105 +614,66 @@ where
                 })?;
                 report.created_dirs += 1;
             }
+            dir_cache.mark_verified_dir(&rel_base);
 
             let mut dir_copied = 0usize;
             let mut dir_skipped = 0usize;
-            let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src.to_path_buf(), rel_base.clone())];
 
-            while let Some((cur_src, cur_rel)) = stack.pop() {
-                let entries = fs::read_dir(&cur_src).map_err(|e| {
-                    format!("Failed reading source folder '{}': {e}", cur_src.display())
-                })?;
+            for (child_src, child_rel, child_is_dir) in planned {
+                if is_cancelled() {
+                    return Err("Operation cancelled by user.".to_string());
+                }
 
-                for entry in entries {
-                    if is_cancelled() {
-                        return Err("Operation cancelled by user.".to_string());
-                    }
-
-                    let entry = entry.map_err(|e| {
-                        format!(
-                            "Failed iterating source folder '{}': {e}",
-                            cur_src.display()
-                        )
-                    })?;
-                    let child_src = entry.path();
-                    let Ok(child_meta) = fs::symlink_metadata(&child_src) else {
-                        continue;
-                    };
-                    if is_symlink_or_reparse(&child_meta) {
-                        continue;
-                    }
-
-                    let child_name = entry.file_name();
-                    if is_windows_reserved_name(&child_name.to_string_lossy()) {
-                        return Err(format!(
-                            "Source entry name '{}' is a reserved Windows device name.",
-                            child_name.to_string_lossy()
-                        ));
-                    }
-
-                    let child_rel = cur_rel.join(child_name);
-                    check_protected_relative_path(&target_kind, &child_rel)?;
-                    check_target_no_reparse_escape(target_root, &child_rel)?;
-
-                    let child_dest = target_root.join(&child_rel);
-                    if child_meta.is_dir() {
-                        if let Ok(existing_meta) = fs::symlink_metadata(&child_dest) {
-                            if is_symlink_or_reparse(&existing_meta) {
-                                return Err(format!(
-                                    "Refusing to traverse symlink or reparse point at '{}'.",
-                                    child_dest.display()
-                                ));
-                            }
-                            if !existing_meta.is_dir() {
-                                return Err(format!(
-                                    "Destination path '{}' already exists as a file and cannot be replaced by a directory.",
-                                    child_dest.display()
-                                ));
-                            }
-                        } else {
-                            fs::create_dir_all(&child_dest).map_err(|e| {
-                                format!(
-                                    "Failed creating destination directory '{}': {e}",
-                                    child_dest.display()
-                                )
-                            })?;
-                            report.created_dirs += 1;
+                let child_dest = target_root.join(&child_rel);
+                if child_is_dir {
+                    if let Ok(existing_meta) = fs::symlink_metadata(&child_dest) {
+                        if is_symlink_or_reparse(&existing_meta) {
+                            return Err(format!(
+                                "Refusing to traverse symlink or reparse point at '{}'.",
+                                child_dest.display()
+                            ));
                         }
-                        stack.push((child_src, child_rel));
-                    } else if child_meta.is_file() {
-                        if let Ok(existing_meta) = fs::symlink_metadata(&child_dest) {
-                            if is_symlink_or_reparse(&existing_meta) {
-                                return Err(format!(
-                                    "Refusing to overwrite symlink or reparse point at '{}'.",
-                                    child_dest.display()
-                                ));
-                            }
-                            if existing_meta.is_dir() {
-                                return Err(format!(
-                                    "Destination path '{}' already exists as a directory and cannot be overwritten by a file.",
-                                    child_dest.display()
-                                ));
-                            }
-                            if item.conflict_policy == ConflictPolicy::Skip {
-                                dir_skipped += 1;
-                                report.skipped_files += 1;
-                                continue;
-                            }
-                            clear_readonly_on_file(&child_dest);
+                        if !existing_meta.is_dir() {
+                            return Err(format!(
+                                "Destination path '{}' already exists as a file and cannot be replaced by a directory.",
+                                child_dest.display()
+                            ));
                         }
-                        let buf =
-                            copy_buf.get_or_insert_with(|| vec![0u8; DEFAULT_COPY_BUFFER_SIZE]);
-                        copy_file_cancellable_with_buf(
-                            &child_src,
-                            &child_dest,
-                            buf,
-                            &is_cancelled,
-                        )?;
-                        clear_readonly_on_file(&child_dest);
-                        dir_copied += 1;
-                        report.copied_files += 1;
+                    } else {
+                        fs::create_dir_all(&child_dest).map_err(|e| {
+                            format!(
+                                "Failed creating destination directory '{}': {e}",
+                                child_dest.display()
+                            )
+                        })?;
+                        report.created_dirs += 1;
                     }
+                    dir_cache.mark_verified_dir(&child_rel);
+                } else {
+                    if let Ok(existing_meta) = fs::symlink_metadata(&child_dest) {
+                        if is_symlink_or_reparse(&existing_meta) {
+                            return Err(format!(
+                                "Refusing to overwrite symlink or reparse point at '{}'.",
+                                child_dest.display()
+                            ));
+                        }
+                        if existing_meta.is_dir() {
+                            return Err(format!(
+                                "Destination path '{}' already exists as a directory and cannot be overwritten by a file.",
+                                child_dest.display()
+                            ));
+                        }
+                        if item.conflict_policy == ConflictPolicy::Skip {
+                            dir_skipped += 1;
+                            report.skipped_files += 1;
+                            continue;
+                        }
+                        prepare_file_for_overwrite(&child_dest)?;
+                    }
+                    let buf = copy_buf.get_or_insert_with(|| vec![0u8; DEFAULT_COPY_BUFFER_SIZE]);
+                    copy_file_cancellable_with_buf(&child_src, &child_dest, buf, &is_cancelled)?;
+                    dir_copied += 1;
+                    report.copied_files += 1;
                 }
             }
 
@@ -935,5 +993,102 @@ mod tests {
         assert!(validate_file_injection_item(&reserved_item).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn blocks_extended_protected_paths_and_rejects_unc_and_broken_symlinks() {
+        assert!(
+            check_protected_relative_path(
+                &FileTarget::InstallWim,
+                Path::new(r"Users\Default\NTUSER.DAT.LOG1")
+            )
+            .is_err()
+        );
+        assert!(
+            check_protected_relative_path(
+                &FileTarget::InstallWim,
+                Path::new(r"Users\Default\ntuser.dat{123}.TM.blf")
+            )
+            .is_err()
+        );
+        assert!(
+            check_protected_relative_path(
+                &FileTarget::InstallWim,
+                Path::new(r"Users\Default\ntuser.dat{123}.regtrans-ms")
+            )
+            .is_err()
+        );
+        assert!(
+            check_protected_relative_path(&FileTarget::IsoRoot, Path::new(r"efi\boot\bootx64.efi"))
+                .is_err()
+        );
+        assert!(
+            check_protected_relative_path(&FileTarget::IsoRoot, Path::new(r"boot\BCD")).is_err()
+        );
+        assert!(
+            check_protected_relative_path(
+                &FileTarget::IsoRoot,
+                Path::new(r"efi\microsoft\boot\BCD")
+            )
+            .is_err()
+        );
+
+        assert!(scan_custom_file_path(Path::new(r"\\server\share\file.txt")).is_err());
+
+        #[cfg(windows)]
+        {
+            let base = make_temp_dir("isocraft_files_hidden_sys");
+            let src = base.join("new.txt");
+            fs::write(&src, b"updated").unwrap();
+
+            let mount = base.join("mount");
+            fs::create_dir_all(mount.join("Tools")).unwrap();
+            let target = mount.join(r"Tools\new.txt");
+            fs::write(&target, b"old").unwrap();
+
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+                FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
+            };
+            use windows::core::PCWSTR;
+            let wide: Vec<u16> = target
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                SetFileAttributesW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(
+                        FILE_ATTRIBUTE_HIDDEN.0
+                            | FILE_ATTRIBUTE_SYSTEM.0
+                            | FILE_ATTRIBUTE_READONLY.0,
+                    ),
+                )
+                .unwrap();
+            }
+
+            let item = FileInjectionItem {
+                source_path: src.to_string_lossy().to_string(),
+                is_directory: false,
+                target: FileTarget::InstallWim,
+                destination_path: "Tools".to_string(),
+                conflict_policy: ConflictPolicy::Overwrite,
+            };
+            let rep =
+                apply_file_injections(&mount, FileTarget::InstallWim, &[item], || false, |_| {})
+                    .unwrap();
+            assert_eq!(rep.copied_files, 1);
+            assert_eq!(fs::read(&target).unwrap(), b"updated");
+
+            let broken_link = base.join("broken.txt");
+            if std::os::windows::fs::symlink_file(base.join("missing.txt"), &broken_link).is_ok() {
+                let err = scan_custom_file_path(&broken_link).unwrap_err();
+                assert!(err.contains("Symbolic links"));
+            }
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

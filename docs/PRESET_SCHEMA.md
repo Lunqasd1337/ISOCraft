@@ -8,11 +8,11 @@
 
 - **Версия схемы:** поддерживается строго `schemaVersion: "1.0"`. Несовместимая версия отклоняется с ошибкой при импорте.
 - **Кодировка и размер:** UTF-8; при чтении автоматически удаляется UTF-8 BOM (`\u{feff}`). Максимальный размер файла пресета — **16 МиБ**. При импорте сам файл пресета не может быть символической ссылкой или NTFS reparse-точкой (`read_file_bounded` с `reject_symlink: true`).
-- **Безопасность путей:** любые сетевые UNC-пути и пути устройств Windows (`\\server\share\...`, `\\.\...`) запрещены (`reject_unc_paths_in_preset`) и отклоняют импорт. При экспорте приложение отказывается перезаписывать символическую ссылку или reparse-точку.
+- **Безопасность и валидация при импорте:** любые сетевые UNC-пути и пути устройств Windows (`\\server\share\...`, `\\.\...`) запрещены (`reject_unc_paths_in_preset`) как в теле пресета, так и в пути самого файла пресета, и отклоняют импорт/экспорт. При экспорте запись выполняется атомарно (`write_file_atomic`) с запретом перезаписи символических ссылок и reparse-точек. При импорте дополнительно валидируются значения `output.target` (`"iso" | "image"`), имена `features`, `services`, `drivers.removePublishedNames`, правила назначения `files` (без требования наличия исходника на диске) и метаданные задач `postSetup`.
 - **Совместимость:**
   - Неизвестные/устаревшие поля (например, `output.splitSizeMb`) безопасно игнорируются при десериализации.
   - Удалённый формат `output.installFormat: "swm"` отклоняется с ошибкой разбора.
-  - При экспорте и импорте `output.target` приводится к нижнему регистру (при пустом значении подставляется `"iso"`). В UI любое значение, отличное от `"iso"`, либо импорт ISO-пресета поверх открытого `.wim` или `.esd` приводит `output.target` к `"image"` и сбрасывает флаг `injectToBootWim` у драйверов.
+  - При экспорте и импорте `output.target` приводится к нижнему регистру (при пустом значении подставляется `"iso"`; любые значения, отличные от `"iso"` и `"image"`, отклоняются при импорте). В UI импорт ISO-пресета поверх открытого `.wim` или `.esd` приводит `output.target` к `"image"` и сбрасывает флаг `injectToBootWim` у драйверов.
 
 ---
 
@@ -71,7 +71,7 @@
 
 | Поле | Тип | По умолчанию | Описание |
 | :--- | :--- | :--- | :--- |
-| `enable` | `PresetFeatureEnable[]` | `[]` | Включаемые компоненты: `{ "name": string, "enableAll": boolean (true), "customSxsPath": string \| null }`. |
+| `enable` | `PresetFeatureEnable[]` | `[]` | Включаемые компоненты: `{ "name": string, "enableAll": boolean (true), "limitAccess": boolean (true), "customSxsPath": string \| null }`. |
 | `disable` | `string[]` | `[]` | Системные имена отключаемых Optional Features. |
 | `capabilitiesAdd` | `PresetCapabilityAdd[]` | `[]` | Добавляемые Capabilities: `{ "name": string, "limitAccess": boolean (true), "customSxsPath": string \| null }`. |
 | `capabilitiesRemove` | `string[]` | `[]` | Имена удаляемых Capabilities. |

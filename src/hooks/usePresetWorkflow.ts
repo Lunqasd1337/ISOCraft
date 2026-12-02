@@ -249,6 +249,7 @@ export function usePresetWorkflow({
           return {
             name,
             enableAll: ov?.enableAll ?? featuresQueue.enableAll,
+            limitAccess: ov?.limitAccess ?? featuresQueue.limitAccess,
             customSxsPath: ov?.customSxsPath ?? featuresQueue.customSxsPath,
           };
         }),
@@ -397,12 +398,13 @@ export function usePresetWorkflow({
         null;
       const featureOverrides: Record<
         string,
-        { enableAll: boolean; customSxsPath: string | null }
+        { enableAll: boolean; limitAccess?: boolean; customSxsPath: string | null }
       > = Object.create(null);
       for (const f of p.features.enable) {
         if (!UNSAFE_KEYS.has(f.name)) {
           featureOverrides[f.name] = {
             enableAll: f.enableAll,
+            limitAccess: f.limitAccess ?? true,
             customSxsPath: f.customSxsPath ?? resolvedSxs,
           };
         }
@@ -590,7 +592,10 @@ export function usePresetWorkflow({
         addCapabilities: p.features.capabilitiesAdd.map((c) => c.name),
         removeCapabilities: p.features.capabilitiesRemove,
         enableAll: p.features.enable[0]?.enableAll ?? true,
-        limitAccess: p.features.capabilitiesAdd[0]?.limitAccess ?? true,
+        limitAccess:
+          p.features.capabilitiesAdd[0]?.limitAccess ??
+          p.features.enable[0]?.limitAccess ??
+          true,
         customSxsPath: resolvedSxs,
         featureOverrides,
         capabilityOverrides,
@@ -824,8 +829,10 @@ export function usePresetWorkflow({
         }
         case "featuresSxs": {
           setFeaturesQueue((prev) => {
-            const nextFeat: Record<string, { enableAll: boolean; customSxsPath: string | null }> =
-              Object.assign(Object.create(null), prev.featureOverrides ?? {});
+            const nextFeat: Record<
+              string,
+              { enableAll: boolean; limitAccess?: boolean; customSxsPath: string | null }
+            > = Object.assign(Object.create(null), prev.featureOverrides ?? {});
             for (const [k, v] of Object.entries(nextFeat)) {
               if (!UNSAFE_KEYS.has(k) && v.customSxsPath?.toLowerCase() === oldLower) {
                 nextFeat[k] = { ...v, customSxsPath: picked };

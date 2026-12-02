@@ -1,5 +1,6 @@
-use crate::fs_utils::is_symlink_or_reparse;
-use crate::process::{ProcessGuard, run_tracked_command};
+use crate::dism::run_dism_step;
+use crate::fs_utils::{is_symlink_or_reparse, is_unc_or_device_path};
+use crate::process::ProcessGuard;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -113,26 +114,27 @@ pub fn classify_appx_arch(path: &Path) -> &'static str {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    // Bundles usually carry multi-arch or neutral payloads unless explicitly tagged
+    // Prefer x64/amd64 and multi-arch bundles over arm64 so hybrid/bundle packages are not dropped;
+    // do not treat "win32" (Desktop Bridge) as x86.
     let tokens: Vec<&str> = name
         .split(['_', '.', '-', ' '])
         .filter(|t| !t.is_empty())
         .collect();
 
-    if tokens.contains(&"arm64") || tokens.contains(&"aarch64") {
-        return "arm64";
-    }
     if tokens.contains(&"x64") || tokens.contains(&"amd64") {
         return "x64";
     }
-    if tokens.contains(&"x86") || tokens.contains(&"win32") {
+    if tokens.contains(&"neutral") || ext.ends_with("bundle") {
+        return "neutral";
+    }
+    if tokens.contains(&"arm64") || tokens.contains(&"aarch64") {
+        return "arm64";
+    }
+    if tokens.contains(&"x86") {
         return "x86";
     }
     if tokens.contains(&"arm") {
         return "arm";
-    }
-    if tokens.contains(&"neutral") || ext.ends_with("bundle") {
-        return "neutral";
     }
     "unknown"
 }
@@ -142,7 +144,14 @@ pub fn scan_appx_dependencies(paths: &[String]) -> DependencyScanResult {
     let mut skipped_incompatible = Vec::new();
 
     for raw in paths {
-        let p = PathBuf::from(raw);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if is_unc_or_device_path(&p) {
+            continue;
+        }
         let Ok(top_meta) = fs::symlink_metadata(&p) else {
             continue;
         };
@@ -174,8 +183,19 @@ pub fn scan_appx_dependencies(paths: &[String]) -> DependencyScanResult {
         }
     }
 
-    compatible.sort();
-    compatible.dedup();
+    compatible.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    compatible.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
+    skipped_incompatible.sort_by(|a, b| {
+        a.path
+            .to_lowercase()
+            .cmp(&b.path.to_lowercase())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    skipped_incompatible.dedup_by(|a, b| a.path.to_lowercase() == b.path.to_lowercase());
     DependencyScanResult {
         compatible,
         skipped_incompatible,
@@ -200,6 +220,12 @@ pub fn validate_appx_request_paths(req: &AddAppxRequest) -> Result<(), String> {
         return Err("Appx package path cannot be empty.".to_string());
     }
     let pkg_path = Path::new(pkg_raw);
+    if is_unc_or_device_path(pkg_path) {
+        return Err(format!(
+            "UNC network or device paths are not allowed for '{}'.",
+            pkg_path.display()
+        ));
+    }
     let pkg_meta = fs::symlink_metadata(pkg_path)
         .map_err(|_| format!("Appx package file does not exist: '{}'", pkg_path.display()))?;
     if is_symlink_or_reparse(&pkg_meta) || !pkg_meta.is_file() || !is_appx_package_file(pkg_path) {
@@ -215,6 +241,12 @@ pub fn validate_appx_request_paths(req: &AddAppxRequest) -> Result<(), String> {
             continue;
         }
         let dep_path = Path::new(dep_trimmed);
+        if is_unc_or_device_path(dep_path) {
+            return Err(format!(
+                "UNC network or device paths are not allowed for '{}'.",
+                dep_path.display()
+            ));
+        }
         let dep_meta = fs::symlink_metadata(dep_path).map_err(|_| {
             format!(
                 "Appx dependency file does not exist: '{}'",
@@ -240,6 +272,12 @@ pub fn validate_appx_request_paths(req: &AddAppxRequest) -> Result<(), String> {
             .filter(|s| !s.is_empty())
     {
         let lic_path = Path::new(lic);
+        if is_unc_or_device_path(lic_path) {
+            return Err(format!(
+                "UNC network or device paths are not allowed for '{}'.",
+                lic_path.display()
+            ));
+        }
         let lic_meta = fs::symlink_metadata(lic_path)
             .map_err(|_| format!("Appx license file does not exist: '{}'", lic_path.display()))?;
         let is_xml = lic_path
@@ -279,35 +317,46 @@ pub fn build_remove_appx_args(
     log_path: &Path,
     package_name: &str,
 ) -> Vec<String> {
+    let pkg = package_name.trim();
     vec![
         "/English".to_string(),
         format!("/LogPath:{}", log_path.display()),
         format!("/Image:{}", mount_dir.display()),
         "/Remove-ProvisionedAppxPackage".to_string(),
-        format!("/PackageName:{package_name}"),
+        format!("/PackageName:{pkg}"),
     ]
 }
 
 pub fn build_add_appx_args(mount_dir: &Path, log_path: &Path, req: &AddAppxRequest) -> Vec<String> {
+    let pkg_path = req.package_path.trim();
     let mut args = vec![
         "/English".to_string(),
         format!("/LogPath:{}", log_path.display()),
         format!("/Image:{}", mount_dir.display()),
         "/Add-ProvisionedAppxPackage".to_string(),
-        format!("/PackagePath:{}", req.package_path),
+        format!("/PackagePath:{pkg_path}"),
     ];
 
     for dep in &req.dependency_paths {
-        let p = Path::new(dep);
+        let dep_trimmed = dep.trim();
+        if dep_trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(dep_trimmed);
         let arch = classify_appx_arch(p);
         if !matches!(arch, "x86" | "arm" | "arm64") {
-            args.push(format!("/DependencyPackagePath:{dep}"));
+            args.push(format!("/DependencyPackagePath:{dep_trimmed}"));
         }
     }
 
     if req.skip_license {
         args.push("/SkipLicense".to_string());
-    } else if let Some(lic) = req.license_path.as_deref().filter(|s| !s.trim().is_empty()) {
+    } else if let Some(lic) = req
+        .license_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         args.push(format!("/LicensePath:{lic}"));
     } else {
         args.push("/SkipLicense".to_string());
@@ -337,24 +386,17 @@ pub async fn remove_provisioned_appx<F>(
 where
     F: FnMut(&str) + Send,
 {
-    let args = build_remove_appx_args(mount_dir, log_path, package_name);
-    on_log(&format!("Removing Provisioned Appx: {package_name}"));
-    let out = run_tracked_command(&dism_path.to_string_lossy(), &args, None, guard, |l| {
-        if !l.trim().is_empty() {
-            on_log(l);
-        }
-    })
-    .await?;
-
-    if out.exit_code != 0 {
-        return Err(format!(
-            "Failed removing Appx '{package_name}' (exit {}): {} {}",
-            out.exit_code,
-            out.stdout.trim(),
-            out.stderr.trim()
-        ));
-    }
-    Ok(())
+    let pkg = package_name.trim();
+    let args = build_remove_appx_args(mount_dir, log_path, pkg);
+    on_log(&format!("Removing Provisioned Appx: {pkg}"));
+    run_dism_step(
+        dism_path,
+        &args,
+        &format!("Failed removing Appx '{pkg}'"),
+        guard,
+        on_log,
+    )
+    .await
 }
 
 pub async fn add_provisioned_appx<F>(
@@ -368,25 +410,17 @@ pub async fn add_provisioned_appx<F>(
 where
     F: FnMut(&str) + Send,
 {
+    let pkg_path = req.package_path.trim();
     let args = build_add_appx_args(mount_dir, log_path, req);
-    on_log(&format!("Adding Provisioned Appx: {}", req.package_path));
-    let out = run_tracked_command(&dism_path.to_string_lossy(), &args, None, guard, |l| {
-        if !l.trim().is_empty() {
-            on_log(l);
-        }
-    })
-    .await?;
-
-    if out.exit_code != 0 {
-        return Err(format!(
-            "Failed adding Appx '{}' (exit {}): {} {}",
-            req.package_path,
-            out.exit_code,
-            out.stdout.trim(),
-            out.stderr.trim()
-        ));
-    }
-    Ok(())
+    on_log(&format!("Adding Provisioned Appx: {pkg_path}"));
+    run_dism_step(
+        dism_path,
+        &args,
+        &format!("Failed adding Appx '{pkg_path}'"),
+        guard,
+        on_log,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -554,6 +588,96 @@ mod tests {
         assert!(res.compatible[0].ends_with("VCLibs_Win32_x64.appx"));
         assert_eq!(res.skipped_incompatible.len(), 1);
         assert_eq!(res.skipped_incompatible[0].detected_arch, "x86");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prioritizes_x64_and_bundle_over_arm64_and_does_not_treat_win32_as_x86() {
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\App_x64_arm64.msixbundle")),
+            "x64"
+        );
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\Foo_arm64.msixbundle")),
+            "neutral"
+        );
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\DesktopBridge_Win32.msix")),
+            "unknown"
+        );
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\VCLibs_arm64.appx")),
+            "arm64"
+        );
+    }
+
+    #[test]
+    fn skips_whitespace_dependencies_dedups_case_insensitively_and_rejects_unc() {
+        let req = AddAppxRequest {
+            package_path: r"  C:\Apps\MyApp.msixbundle  ".to_string(),
+            dependency_paths: vec![
+                "".to_string(),
+                "   ".to_string(),
+                r"  C:\Apps\VCLibs.x64.appx  ".to_string(),
+            ],
+            license_path: Some(r"  C:\Apps\lic.xml  ".to_string()),
+            skip_license: false,
+            region_all: false,
+            stub_option: StubOption::None,
+        };
+        let args = build_add_appx_args(
+            Path::new(r"C:\work\mount"),
+            Path::new(r"C:\work\dism.log"),
+            &req,
+        );
+        assert!(args.contains(&r"/PackagePath:C:\Apps\MyApp.msixbundle".to_string()));
+        assert!(args.contains(&r"/DependencyPackagePath:C:\Apps\VCLibs.x64.appx".to_string()));
+        assert!(args.contains(&r"/LicensePath:C:\Apps\lic.xml".to_string()));
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.starts_with("/DependencyPackagePath:"))
+                .count(),
+            1
+        );
+
+        let dir = std::env::temp_dir().join(format!("w11_appx_ci_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pkg = dir.join("App.msix");
+        let dep_x64 = dir.join("Dep_x64.appx");
+        let dep_x86 = dir.join("Dep_x86.appx");
+        fs::write(&pkg, b"pkg").unwrap();
+        fs::write(&dep_x64, b"x64").unwrap();
+        fs::write(&dep_x86, b"x86").unwrap();
+
+        let upper_x64 = dep_x64.to_string_lossy().to_uppercase();
+        let lower_x64 = dep_x64.to_string_lossy().to_lowercase();
+        let upper_x86 = dep_x86.to_string_lossy().to_uppercase();
+        let lower_x86 = dep_x86.to_string_lossy().to_lowercase();
+        let scan = scan_appx_dependencies(&[
+            "   ".to_string(),
+            upper_x64,
+            lower_x64,
+            upper_x86,
+            lower_x86,
+        ]);
+        assert_eq!(scan.compatible.len(), 1);
+        assert_eq!(scan.skipped_incompatible.len(), 1);
+
+        let unc_lic_req = AddAppxRequest {
+            package_path: pkg.to_string_lossy().to_string(),
+            dependency_paths: vec![],
+            license_path: Some(r"\\server\share\lic.xml".to_string()),
+            skip_license: false,
+            region_all: true,
+            stub_option: StubOption::None,
+        };
+        assert!(
+            validate_appx_request_paths(&unc_lic_req)
+                .unwrap_err()
+                .contains("UNC")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

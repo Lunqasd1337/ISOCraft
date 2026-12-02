@@ -737,6 +737,7 @@ export function App() {
                 return {
                   name,
                   enableAll: ov?.enableAll ?? featuresQueue.enableAll,
+                  limitAccess: ov?.limitAccess ?? featuresQueue.limitAccess,
                   customSxsPath: ov?.customSxsPath ?? featuresQueue.customSxsPath,
                 };
               }),

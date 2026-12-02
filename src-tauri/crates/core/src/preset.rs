@@ -1,16 +1,26 @@
 use crate::apps::StubOption;
-use crate::files::FilesBuildPlan;
-use crate::fs_utils::{is_symlink_or_reparse, is_unc_or_device_path, read_file_bounded};
-use crate::post_setup::{PostSetupBuildPlan, PostSetupItemKind};
-use crate::registry::RegistryBuildPlan;
-use crate::services::{ServicesBuildPlan, validate_services_plan};
-use crate::updates::UpdatesBuildPlan;
+use crate::drivers::is_valid_published_inf_name;
+use crate::features::{validate_capability_name, validate_feature_name};
+use crate::files::{
+    ConflictPolicy, FileTarget, check_protected_relative_path, normalize_destination_dir,
+};
+use crate::fs_utils::{
+    is_symlink_or_reparse, is_unc_or_device_path, is_windows_reserved_name, read_file_bounded,
+    write_file_atomic,
+};
+use crate::post_setup::{
+    FirstLogonMode, PostSetupItem, PostSetupItemKind, PostSetupPhase, WingetScope, WingetSource,
+    validate_post_setup_item_metadata,
+};
+use crate::services::{
+    ServiceStartChange, ServiceStartType, ServicesBuildPlan, validate_services_plan,
+};
 use crate::wim::InstallOutputFormat;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const PRESET_SCHEMA_VERSION: &str = "1.0";
 
@@ -95,6 +105,8 @@ pub struct PresetFeatureEnable {
     pub name: String,
     #[serde(default = "default_true")]
     pub enable_all: bool,
+    #[serde(default = "default_true")]
+    pub limit_access: bool,
     pub custom_sxs_path: Option<String>,
 }
 
@@ -115,6 +127,127 @@ pub struct PresetFeatures {
     pub capabilities_add: Vec<PresetCapabilityAdd>,
     pub capabilities_remove: Vec<String>,
     pub default_sxs_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetServiceChange {
+    pub name: String,
+    pub start_type: ServiceStartType,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresetServices {
+    pub changes: Vec<PresetServiceChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetUpdateItem {
+    pub path: String,
+    pub is_directory: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresetUpdates {
+    pub items: Vec<PresetUpdateItem>,
+    pub run_component_cleanup: bool,
+    pub cleanup_reset_base: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetRegFile {
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresetRegistry {
+    pub reg_files: Vec<PresetRegFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetFileItem {
+    pub source_path: String,
+    pub is_directory: bool,
+    pub target: FileTarget,
+    pub destination_path: String,
+    #[serde(default)]
+    pub conflict_policy: ConflictPolicy,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresetFiles {
+    pub items: Vec<PresetFileItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetPostSetupItem {
+    #[serde(default)]
+    pub id: String,
+    pub kind: PostSetupItemKind,
+    pub phase: PostSetupPhase,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    #[serde(default)]
+    pub args: String,
+    #[serde(default)]
+    pub winget_id: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub winget_source: WingetSource,
+    #[serde(default)]
+    pub winget_scope: WingetScope,
+}
+
+impl From<&PresetPostSetupItem> for PostSetupItem {
+    fn from(item: &PresetPostSetupItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            kind: item.kind,
+            phase: item.phase,
+            enabled: item.enabled,
+            source_path: item.source_path.clone(),
+            args: item.args.clone(),
+            winget_id: item.winget_id.clone(),
+            display_name: item.display_name.clone(),
+            winget_source: item.winget_source,
+            winget_scope: item.winget_scope,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresetPostSetup {
+    pub items: Vec<PresetPostSetupItem>,
+    pub first_logon_mode: FirstLogonMode,
+    #[serde(default = "default_true")]
+    pub cleanup_temp_files: bool,
+    #[serde(default = "default_true")]
+    pub wait_for_network: bool,
+}
+
+impl Default for PresetPostSetup {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            first_logon_mode: FirstLogonMode::RunOnce,
+            cleanup_temp_files: true,
+            wait_for_network: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -172,12 +305,12 @@ pub struct StudioPreset {
     pub meta: PresetMeta,
     pub apps: PresetApps,
     pub features: PresetFeatures,
-    pub services: ServicesBuildPlan,
-    pub updates: UpdatesBuildPlan,
+    pub services: PresetServices,
+    pub updates: PresetUpdates,
     pub drivers: PresetDrivers,
-    pub registry: RegistryBuildPlan,
-    pub files: FilesBuildPlan,
-    pub post_setup: PostSetupBuildPlan,
+    pub registry: PresetRegistry,
+    pub files: PresetFiles,
+    pub post_setup: PresetPostSetup,
     pub output: PresetOutput,
 }
 
@@ -222,183 +355,151 @@ fn path_exists_matching(raw_path: &str, expect_dir: bool) -> bool {
     if is_unc_or_device_path(p) {
         return false;
     }
-    if expect_dir { p.is_dir() } else { p.is_file() }
-}
-
-pub fn reject_unc_paths_in_preset(preset: &StudioPreset) -> Result<(), String> {
-    let check = |raw: &str| -> Result<(), String> {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && is_unc_or_device_path(Path::new(trimmed)) {
-            return Err(format!(
-                "UNC network or device path is not allowed in preset: '{trimmed}'"
-            ));
-        }
-        Ok(())
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return false;
     };
-
-    for pkg in &preset.apps.add_packages {
-        check(&pkg.package_path)?;
-        for dep in &pkg.dependency_paths {
-            check(dep)?;
-        }
-        if let Some(lic) = pkg.license_path.as_deref() {
-            check(lic)?;
-        }
+    if is_symlink_or_reparse(&meta) {
+        return false;
     }
-    if let Some(sxs) = preset.features.default_sxs_path.as_deref() {
-        check(sxs)?;
+    if expect_dir {
+        meta.is_dir()
+    } else {
+        meta.is_file()
     }
-    for feat in &preset.features.enable {
-        if let Some(sxs) = feat.custom_sxs_path.as_deref() {
-            check(sxs)?;
-        }
-    }
-    for cap in &preset.features.capabilities_add {
-        if let Some(sxs) = cap.custom_sxs_path.as_deref() {
-            check(sxs)?;
-        }
-    }
-    for upd in &preset.updates.items {
-        check(&upd.path)?;
-    }
-    for drv in &preset.drivers.items {
-        check(&drv.path)?;
-    }
-    for reg in &preset.registry.reg_files {
-        check(&reg.path)?;
-    }
-    for file_item in &preset.files.items {
-        check(&file_item.source_path)?;
-    }
-    for ps_item in &preset.post_setup.items {
-        if let Some(src) = ps_item.source_path.as_deref() {
-            check(src)?;
-        }
-    }
-    if let Some(xml) = preset.output.autounattend_path.as_deref() {
-        check(xml)?;
-    }
-
-    Ok(())
 }
 
-pub fn find_missing_preset_paths(preset: &StudioPreset) -> Vec<MissingPresetPath> {
-    let mut missing = Vec::new();
-    let mut next_id = 0usize;
+struct PresetPathRef<'a> {
+    kind: MissingPathKind,
+    expected_directory: bool,
+    path: &'a str,
+    parent_path: Option<&'a str>,
+    check_missing: bool,
+}
 
-    let mut push_missing =
-        |kind: MissingPathKind, expected_directory: bool, path: &str, parent_path: Option<&str>| {
-            missing.push(MissingPresetPath {
-                id: format!("missing-{next_id}"),
-                kind,
-                expected_directory,
-                path: path.to_string(),
-                parent_path: parent_path.map(str::to_string),
-            });
-            next_id += 1;
-        };
-
+fn for_each_preset_path<E, F>(preset: &StudioPreset, mut visit: F) -> Result<(), E>
+where
+    F: FnMut(PresetPathRef<'_>) -> Result<(), E>,
+{
     for pkg in &preset.apps.add_packages {
-        if !path_exists_matching(&pkg.package_path, false) {
-            push_missing(MissingPathKind::AppxPackage, false, &pkg.package_path, None);
-        }
+        visit(PresetPathRef {
+            kind: MissingPathKind::AppxPackage,
+            expected_directory: false,
+            path: &pkg.package_path,
+            parent_path: None,
+            check_missing: true,
+        })?;
         for dep in &pkg.dependency_paths {
-            if !path_exists_matching(dep, false) {
-                push_missing(
-                    MissingPathKind::AppxDependency,
-                    false,
-                    dep,
-                    Some(&pkg.package_path),
-                );
-            }
+            visit(PresetPathRef {
+                kind: MissingPathKind::AppxDependency,
+                expected_directory: false,
+                path: dep,
+                parent_path: Some(&pkg.package_path),
+                check_missing: true,
+            })?;
         }
         if let Some(lic) = pkg
             .license_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && !path_exists_matching(lic, false)
         {
-            push_missing(
-                MissingPathKind::AppxLicense,
-                false,
-                lic,
-                Some(&pkg.package_path),
-            );
+            visit(PresetPathRef {
+                kind: MissingPathKind::AppxLicense,
+                expected_directory: false,
+                path: lic,
+                parent_path: Some(&pkg.package_path),
+                check_missing: true,
+            })?;
         }
     }
 
-    let mut checked_sxs: HashSet<String> = HashSet::new();
-    let mut check_sxs = |raw: Option<&str>| {
-        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-            return;
-        };
-        let key = trimmed.to_ascii_lowercase();
-        if !checked_sxs.insert(key) {
-            return;
+    for sxs in std::iter::once(preset.features.default_sxs_path.as_deref())
+        .chain(
+            preset
+                .features
+                .enable
+                .iter()
+                .map(|f| f.custom_sxs_path.as_deref()),
+        )
+        .chain(
+            preset
+                .features
+                .capabilities_add
+                .iter()
+                .map(|c| c.custom_sxs_path.as_deref()),
+        )
+    {
+        if let Some(trimmed) = sxs.map(str::trim).filter(|s| !s.is_empty()) {
+            visit(PresetPathRef {
+                kind: MissingPathKind::FeaturesSxs,
+                expected_directory: true,
+                path: trimmed,
+                parent_path: None,
+                check_missing: true,
+            })?;
         }
-        if !path_exists_matching(trimmed, true) {
-            push_missing(MissingPathKind::FeaturesSxs, true, trimmed, None);
-        }
-    };
-
-    check_sxs(preset.features.default_sxs_path.as_deref());
-    for feat in &preset.features.enable {
-        check_sxs(feat.custom_sxs_path.as_deref());
-    }
-    for cap in &preset.features.capabilities_add {
-        check_sxs(cap.custom_sxs_path.as_deref());
     }
 
     for upd in &preset.updates.items {
-        if !path_exists_matching(&upd.path, upd.is_directory) {
-            push_missing(
-                MissingPathKind::UpdateItem,
-                upd.is_directory,
-                &upd.path,
-                None,
-            );
-        }
+        visit(PresetPathRef {
+            kind: MissingPathKind::UpdateItem,
+            expected_directory: upd.is_directory,
+            path: &upd.path,
+            parent_path: None,
+            check_missing: true,
+        })?;
     }
 
     for drv in &preset.drivers.items {
         let expect_dir = drv
             .is_directory
             .unwrap_or_else(|| !drv.path.trim().to_ascii_lowercase().ends_with(".inf"));
-        if !path_exists_matching(&drv.path, expect_dir) {
-            push_missing(MissingPathKind::DriverItem, expect_dir, &drv.path, None);
-        }
+        visit(PresetPathRef {
+            kind: MissingPathKind::DriverItem,
+            expected_directory: expect_dir,
+            path: &drv.path,
+            parent_path: None,
+            check_missing: true,
+        })?;
     }
 
     for reg in &preset.registry.reg_files {
-        if !path_exists_matching(&reg.path, false) {
-            push_missing(MissingPathKind::RegFile, false, &reg.path, None);
-        }
+        visit(PresetPathRef {
+            kind: MissingPathKind::RegFile,
+            expected_directory: false,
+            path: &reg.path,
+            parent_path: None,
+            check_missing: true,
+        })?;
     }
 
     for file_item in &preset.files.items {
-        if !path_exists_matching(&file_item.source_path, file_item.is_directory) {
-            push_missing(
-                MissingPathKind::CustomFile,
-                file_item.is_directory,
-                &file_item.source_path,
-                None,
-            );
-        }
+        visit(PresetPathRef {
+            kind: MissingPathKind::CustomFile,
+            expected_directory: file_item.is_directory,
+            path: &file_item.source_path,
+            parent_path: None,
+            check_missing: true,
+        })?;
     }
 
     for ps_item in &preset.post_setup.items {
-        if matches!(
-            ps_item.kind,
-            PostSetupItemKind::Installer | PostSetupItemKind::Script
-        ) && let Some(src) = ps_item
+        if let Some(src) = ps_item
             .source_path
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && !path_exists_matching(src, false)
         {
-            push_missing(MissingPathKind::PostSetupFile, false, src, None);
+            visit(PresetPathRef {
+                kind: MissingPathKind::PostSetupFile,
+                expected_directory: false,
+                path: src,
+                parent_path: None,
+                check_missing: matches!(
+                    ps_item.kind,
+                    PostSetupItemKind::Installer | PostSetupItemKind::Script
+                ),
+            })?;
         }
     }
 
@@ -408,20 +509,147 @@ pub fn find_missing_preset_paths(preset: &StudioPreset) -> Vec<MissingPresetPath
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && !path_exists_matching(xml, false)
     {
-        push_missing(MissingPathKind::AutounattendXml, false, xml, None);
+        visit(PresetPathRef {
+            kind: MissingPathKind::AutounattendXml,
+            expected_directory: false,
+            path: xml,
+            parent_path: None,
+            check_missing: true,
+        })?;
     }
+
+    Ok(())
+}
+
+pub fn reject_unc_paths_in_preset(preset: &StudioPreset) -> Result<(), String> {
+    for_each_preset_path(preset, |entry| {
+        let trimmed = entry.path.trim();
+        if !trimmed.is_empty() && is_unc_or_device_path(Path::new(trimmed)) {
+            return Err(format!(
+                "UNC network or device path is not allowed in preset: '{trimmed}'"
+            ));
+        }
+        Ok(())
+    })
+}
+
+pub fn find_missing_preset_paths(preset: &StudioPreset) -> Vec<MissingPresetPath> {
+    let mut missing = Vec::new();
+    let mut checked_sxs: HashSet<String> = HashSet::new();
+    let mut next_id = 0usize;
+
+    let _ = for_each_preset_path(preset, |entry| -> Result<(), std::convert::Infallible> {
+        if !entry.check_missing {
+            return Ok(());
+        }
+        if entry.kind == MissingPathKind::FeaturesSxs {
+            let key = entry.path.trim().to_lowercase();
+            if !checked_sxs.insert(key) {
+                return Ok(());
+            }
+        }
+        if !path_exists_matching(entry.path, entry.expected_directory) {
+            missing.push(MissingPresetPath {
+                id: format!("missing-{next_id}"),
+                kind: entry.kind,
+                expected_directory: entry.expected_directory,
+                path: entry.path.to_string(),
+                parent_path: entry.parent_path.map(str::to_string),
+            });
+            next_id += 1;
+        }
+        Ok(())
+    });
 
     missing
 }
 
-pub fn export_preset_to_file(dest_path: &Path, mut preset: StudioPreset) -> Result<String, String> {
-    if let Ok(meta) = fs::symlink_metadata(dest_path)
-        && is_symlink_or_reparse(&meta)
-    {
+fn validate_output_target(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    let resolved = if norm.is_empty() {
+        default_target()
+    } else {
+        norm
+    };
+    if !matches!(resolved.as_str(), "iso" | "image") {
         return Err(format!(
-            "Refusing to overwrite symlink or reparse point at '{}'.",
+            "Unsupported preset output target '{resolved}'; expected 'iso' or 'image'."
+        ));
+    }
+    Ok(resolved)
+}
+
+fn validate_preset_sections(preset: &StudioPreset) -> Result<(), String> {
+    let services_plan = ServicesBuildPlan {
+        changes: preset
+            .services
+            .changes
+            .iter()
+            .map(|c| ServiceStartChange {
+                name: c.name.clone(),
+                start_type: c.start_type,
+            })
+            .collect(),
+    };
+    validate_services_plan(&services_plan)?;
+
+    for feat in &preset.features.enable {
+        validate_feature_name(&feat.name)?;
+    }
+    for feat_name in &preset.features.disable {
+        validate_feature_name(feat_name)?;
+    }
+    for cap in &preset.features.capabilities_add {
+        validate_capability_name(&cap.name)?;
+    }
+    for cap_name in &preset.features.capabilities_remove {
+        validate_capability_name(cap_name)?;
+    }
+
+    for pub_name in &preset.drivers.remove_published_names {
+        if !is_valid_published_inf_name(pub_name) {
+            return Err(format!(
+                "Invalid OEM driver published name '{pub_name}'. Expected format like oem12.inf."
+            ));
+        }
+    }
+
+    for file_item in &preset.files.items {
+        let trimmed_src = file_item.source_path.trim();
+        if trimmed_src.is_empty() {
+            return Err("Custom file or folder path must not be empty.".to_string());
+        }
+        let dest_dir = normalize_destination_dir(&file_item.destination_path)?;
+        check_protected_relative_path(&file_item.target, &dest_dir)?;
+        if let Some(entry_name) = Path::new(trimmed_src).file_name() {
+            let name_lossy = entry_name.to_string_lossy();
+            if is_windows_reserved_name(&name_lossy) {
+                return Err(format!(
+                    "Source entry name '{name_lossy}' is a reserved Windows device name."
+                ));
+            }
+            let full_rel = if dest_dir.as_os_str().is_empty() {
+                PathBuf::from(entry_name)
+            } else {
+                dest_dir.join(entry_name)
+            };
+            check_protected_relative_path(&file_item.target, &full_rel)?;
+        }
+    }
+
+    for ps_item in &preset.post_setup.items {
+        let item = PostSetupItem::from(ps_item);
+        validate_post_setup_item_metadata(&item)?;
+    }
+
+    Ok(())
+}
+
+pub fn export_preset_to_file(dest_path: &Path, mut preset: StudioPreset) -> Result<String, String> {
+    if is_unc_or_device_path(dest_path) {
+        return Err(format!(
+            "UNC network or device paths are not allowed for '{}'.",
             dest_path.display()
         ));
     }
@@ -433,27 +661,24 @@ pub fn export_preset_to_file(dest_path: &Path, mut preset: StudioPreset) -> Resu
     if preset.meta.target_arch.trim().is_empty() {
         preset.meta.target_arch = default_target_arch();
     }
-    let norm_target = preset.output.target.trim().to_ascii_lowercase();
-    preset.output.target = if norm_target.is_empty() {
-        default_target()
-    } else {
-        norm_target
-    };
-
-    if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating preset folder '{}': {e}", parent.display()))?;
-    }
+    preset.output.target = validate_output_target(&preset.output.target)?;
+    reject_unc_paths_in_preset(&preset)?;
 
     let json = serde_json::to_string_pretty(&preset)
         .map_err(|e| format!("Failed serializing JSON preset: {e}"))?;
-    fs::write(dest_path, json)
+    write_file_atomic(dest_path, json.as_bytes())
         .map_err(|e| format!("Failed writing preset '{}': {e}", dest_path.display()))?;
 
     Ok(dest_path.to_string_lossy().to_string())
 }
 
 pub fn import_preset_from_file(src_path: &Path) -> Result<PresetImportResult, String> {
+    if is_unc_or_device_path(src_path) {
+        return Err(format!(
+            "UNC network or device paths are not allowed for '{}'.",
+            src_path.display()
+        ));
+    }
     let bytes = read_file_bounded(src_path, 16 * 1024 * 1024, true)?;
     let raw = String::from_utf8(bytes)
         .map_err(|e| format!("Preset '{}' is not valid UTF-8: {e}", src_path.display()))?;
@@ -469,15 +694,9 @@ pub fn import_preset_from_file(src_path: &Path) -> Result<PresetImportResult, St
         ));
     }
 
-    let norm_target = preset.output.target.trim().to_ascii_lowercase();
-    preset.output.target = if norm_target.is_empty() {
-        default_target()
-    } else {
-        norm_target
-    };
-
+    preset.output.target = validate_output_target(&preset.output.target)?;
     reject_unc_paths_in_preset(&preset)?;
-    validate_services_plan(&preset.services)?;
+    validate_preset_sections(&preset)?;
 
     let missing_paths = find_missing_preset_paths(&preset);
     Ok(PresetImportResult {
@@ -489,9 +708,6 @@ pub fn import_preset_from_file(src_path: &Path) -> Result<PresetImportResult, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::{ConflictPolicy, FileInjectionItem, FileTarget};
-    use crate::registry::RegQueueEntry;
-    use crate::updates::UpdateQueueItem;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -562,6 +778,7 @@ mod tests {
                 enable: vec![PresetFeatureEnable {
                     name: "NetFx3".to_string(),
                     enable_all: true,
+                    limit_access: true,
                     custom_sxs_path: Some(sxs_dir.to_string_lossy().to_string()),
                 }],
                 disable: vec!["WorkFolders-Client".to_string()],
@@ -573,14 +790,14 @@ mod tests {
                 capabilities_remove: vec!["Hello.Face.20134~~~~0.0.1.0".to_string()],
                 default_sxs_path: Some(sxs_dir.to_string_lossy().to_string()),
             },
-            services: ServicesBuildPlan {
-                changes: vec![crate::services::ServiceStartChange {
+            services: PresetServices {
+                changes: vec![PresetServiceChange {
                     name: "DiagTrack".to_string(),
-                    start_type: crate::services::ServiceStartType::Disabled,
+                    start_type: ServiceStartType::Disabled,
                 }],
             },
-            updates: UpdatesBuildPlan {
-                items: vec![UpdateQueueItem {
+            updates: PresetUpdates {
+                items: vec![PresetUpdateItem {
                     path: upd_file.to_string_lossy().to_string(),
                     is_directory: false,
                 }],
@@ -598,14 +815,14 @@ mod tests {
                 }],
                 remove_published_names: vec!["oem5.inf".to_string()],
             },
-            registry: RegistryBuildPlan {
-                reg_files: vec![RegQueueEntry {
+            registry: PresetRegistry {
+                reg_files: vec![PresetRegFile {
                     path: reg_file.to_string_lossy().to_string(),
                     enabled: true,
                 }],
             },
-            files: FilesBuildPlan {
-                items: vec![FileInjectionItem {
+            files: PresetFiles {
+                items: vec![PresetFileItem {
                     source_path: custom_file.to_string_lossy().to_string(),
                     is_directory: false,
                     target: FileTarget::InstallWim,
@@ -613,18 +830,18 @@ mod tests {
                     conflict_policy: ConflictPolicy::Overwrite,
                 }],
             },
-            post_setup: PostSetupBuildPlan {
-                items: vec![crate::post_setup::PostSetupItem {
+            post_setup: PresetPostSetup {
+                items: vec![PresetPostSetupItem {
                     id: "winget-1".to_string(),
                     kind: PostSetupItemKind::Winget,
-                    phase: crate::post_setup::PostSetupPhase::FirstLogon,
+                    phase: PostSetupPhase::FirstLogon,
                     enabled: true,
                     source_path: None,
                     args: String::new(),
                     winget_id: Some("7zip.7zip".to_string()),
                     display_name: Some("7-Zip".to_string()),
-                    winget_source: crate::post_setup::WingetSource::Winget,
-                    winget_scope: crate::post_setup::WingetScope::Default,
+                    winget_source: WingetSource::Winget,
+                    winget_scope: WingetScope::Default,
                 }],
                 ..Default::default()
             },
@@ -780,18 +997,20 @@ mod tests {
                     PresetFeatureEnable {
                         name: "NetFx3".to_string(),
                         enable_all: true,
+                        limit_access: true,
                         custom_sxs_path: Some(missing_sxs), // duplicate should be reported once
                     },
                     PresetFeatureEnable {
                         name: "TelnetClient".to_string(),
                         enable_all: true,
+                        limit_access: true,
                         custom_sxs_path: Some(existing_sxs.to_string_lossy().to_string()),
                     },
                 ],
                 ..Default::default()
             },
-            updates: UpdatesBuildPlan {
-                items: vec![UpdateQueueItem {
+            updates: PresetUpdates {
+                items: vec![PresetUpdateItem {
                     path: base.join("missing_upd_dir").to_string_lossy().to_string(),
                     is_directory: true,
                 }],
@@ -805,20 +1024,20 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            registry: RegistryBuildPlan {
+            registry: PresetRegistry {
                 reg_files: vec![
-                    RegQueueEntry {
+                    PresetRegFile {
                         path: existing_reg.to_string_lossy().to_string(),
                         enabled: true,
                     },
-                    RegQueueEntry {
+                    PresetRegFile {
                         path: base.join("missing.reg").to_string_lossy().to_string(),
                         enabled: true,
                     },
                 ],
             },
-            files: FilesBuildPlan {
-                items: vec![FileInjectionItem {
+            files: PresetFiles {
+                items: vec![PresetFileItem {
                     source_path: base
                         .join("missing_script.cmd")
                         .to_string_lossy()
@@ -829,18 +1048,18 @@ mod tests {
                     conflict_policy: ConflictPolicy::Overwrite,
                 }],
             },
-            post_setup: PostSetupBuildPlan {
-                items: vec![crate::post_setup::PostSetupItem {
+            post_setup: PresetPostSetup {
+                items: vec![PresetPostSetupItem {
                     id: "ps-1".to_string(),
                     kind: PostSetupItemKind::Installer,
-                    phase: crate::post_setup::PostSetupPhase::BeforeLogon,
+                    phase: PostSetupPhase::BeforeLogon,
                     enabled: true,
                     source_path: Some(base.join("missing_setup.exe").to_string_lossy().to_string()),
                     args: "/S".to_string(),
                     winget_id: None,
                     display_name: None,
-                    winget_source: crate::post_setup::WingetSource::Winget,
-                    winget_scope: crate::post_setup::WingetScope::Default,
+                    winget_source: WingetSource::Winget,
+                    winget_scope: WingetScope::Default,
                 }],
                 ..Default::default()
             },
@@ -910,6 +1129,95 @@ mod tests {
 
         let err = import_preset_from_file(&preset_file).unwrap_err();
         assert!(err.contains("cannot be disabled"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_preset_sections_and_unc_on_import_and_export() {
+        let base = make_temp_dir("isocraft_preset_validation");
+
+        // UNС source/dest path rejected on import and export
+        assert!(import_preset_from_file(Path::new(r"\\server\share\p.json")).is_err());
+        assert!(
+            export_preset_to_file(Path::new(r"\\server\share\p.json"), StudioPreset::default())
+                .is_err()
+        );
+
+        // Invalid output.target rejected
+        let bad_target = base.join("bad_target.json");
+        fs::write(
+            &bad_target,
+            r#"{ "schemaVersion": "1.0", "output": { "target": "vhd" } }"#,
+        )
+        .unwrap();
+        assert!(import_preset_from_file(&bad_target).is_err());
+
+        // Invalid files destination path (traversal / protected) rejected even when source missing
+        let bad_files = base.join("bad_files.json");
+        fs::write(
+            &bad_files,
+            r#"{ "schemaVersion": "1.0", "files": { "items": [{ "sourcePath": "D:\\Missing\\evil.cmd", "isDirectory": false, "target": "installWim", "destinationPath": "..\\Windows" }] } }"#,
+        )
+        .unwrap();
+        assert!(import_preset_from_file(&bad_files).is_err());
+
+        let protected_files = base.join("prot_files.json");
+        fs::write(
+            &protected_files,
+            r#"{ "schemaVersion": "1.0", "files": { "items": [{ "sourcePath": "D:\\Missing\\NTUSER.DAT", "isDirectory": false, "target": "installWim", "destinationPath": "Users\\Default" }] } }"#,
+        )
+        .unwrap();
+        assert!(import_preset_from_file(&protected_files).is_err());
+
+        // Valid missing custom file path is accepted on import and reported in missing_paths
+        let missing_ok = base.join("missing_ok.json");
+        fs::write(
+            &missing_ok,
+            r#"{ "schemaVersion": "1.0", "files": { "items": [{ "sourcePath": "D:\\Missing\\tool.exe", "isDirectory": false, "target": "installWim", "destinationPath": "Tools" }] } }"#,
+        )
+        .unwrap();
+        let res = import_preset_from_file(&missing_ok).unwrap();
+        assert_eq!(res.missing_paths.len(), 1);
+        assert_eq!(res.missing_paths[0].kind, MissingPathKind::CustomFile);
+
+        // Invalid postSetup (winget in beforeLogon) rejected
+        let bad_post = base.join("bad_post.json");
+        fs::write(
+            &bad_post,
+            r#"{ "schemaVersion": "1.0", "postSetup": { "items": [{ "kind": "winget", "phase": "beforeLogon", "wingetId": "7zip.7zip" }] } }"#,
+        )
+        .unwrap();
+        assert!(import_preset_from_file(&bad_post).is_err());
+
+        // Invalid driver removePublishedNames rejected
+        let bad_drv = base.join("bad_drv.json");
+        fs::write(
+            &bad_drv,
+            r#"{ "schemaVersion": "1.0", "drivers": { "removePublishedNames": ["bad_name.inf"] } }"#,
+        )
+        .unwrap();
+        assert!(import_preset_from_file(&bad_drv).is_err());
+
+        // Invalid feature name rejected
+        let bad_feat = base.join("bad_feat.json");
+        fs::write(
+            &bad_feat,
+            r#"{ "schemaVersion": "1.0", "features": { "disable": ["-BadFlag"] } }"#,
+        )
+        .unwrap();
+        assert!(import_preset_from_file(&bad_feat).is_err());
+
+        // Symlink in path_exists_matching is treated as non-existent/missing
+        #[cfg(windows)]
+        {
+            let real_reg = base.join("real.reg");
+            let link_reg = base.join("link.reg");
+            fs::write(&real_reg, b"Windows Registry Editor Version 5.00\r\n").unwrap();
+            if std::os::windows::fs::symlink_file(&real_reg, &link_reg).is_ok() {
+                assert!(!path_exists_matching(&link_reg.to_string_lossy(), false));
+            }
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

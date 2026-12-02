@@ -1,10 +1,11 @@
-use crate::fs_utils::is_symlink_or_reparse;
-use crate::process::{ProcessGuard, run_tracked_command};
+use crate::dism::run_dism_command;
+use crate::fs_utils::{is_symlink_or_reparse, is_unc_or_device_path};
+use crate::process::ProcessGuard;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub use crate::update_catalog::*;
+pub(crate) const MAX_DISM_CMDLINE_CHARS: usize = 30_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +45,12 @@ pub(crate) fn is_update_file(path: &Path) -> Option<&'static str> {
 }
 
 pub fn inspect_update_path(path: &Path) -> Result<UpdateScanInfo, String> {
+    if is_unc_or_device_path(path) {
+        return Err(format!(
+            "UNC network or device paths are not allowed for '{}'.",
+            path.display()
+        ));
+    }
     let top_meta = fs::symlink_metadata(path)
         .map_err(|_| format!("Update path does not exist: {}", path.display()))?;
     if is_symlink_or_reparse(&top_meta) {
@@ -174,6 +181,73 @@ pub fn is_dism_pending_error(exit_code: i32, stdout: &str, stderr: &str) -> bool
     combined.contains("0x800f0806")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UpdateExecutionBatch {
+    Folder(PathBuf),
+    Files(Vec<PathBuf>),
+}
+
+fn estimated_arg_utf16_len(arg: &str) -> usize {
+    arg.encode_utf16().count().saturating_add(3)
+}
+
+pub(crate) fn plan_update_batches(
+    dism_path: &Path,
+    mount_dir: &Path,
+    log_path: &Path,
+    items: &[UpdateQueueItem],
+    max_cmdline_chars: usize,
+) -> Vec<UpdateExecutionBatch> {
+    let base_len = dism_path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .count()
+        .saturating_add(3)
+        + estimated_arg_utf16_len("/English")
+        + estimated_arg_utf16_len(&format!("/LogPath:{}", log_path.display()))
+        + estimated_arg_utf16_len(&format!("/Image:{}", mount_dir.display()))
+        + estimated_arg_utf16_len("/Add-Package");
+
+    let mut batches = Vec::new();
+    let mut current_files: Vec<PathBuf> = Vec::new();
+    let mut current_len = base_len;
+
+    for item in items {
+        let trimmed = item.path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        if item.is_directory {
+            if !current_files.is_empty() {
+                batches.push(UpdateExecutionBatch::Files(std::mem::take(
+                    &mut current_files,
+                )));
+                current_len = base_len;
+            }
+            batches.push(UpdateExecutionBatch::Folder(p));
+        } else {
+            let arg_len = estimated_arg_utf16_len(&format!("/PackagePath:{trimmed}"));
+            if !current_files.is_empty() && current_len.saturating_add(arg_len) > max_cmdline_chars
+            {
+                batches.push(UpdateExecutionBatch::Files(std::mem::take(
+                    &mut current_files,
+                )));
+                current_len = base_len;
+            }
+            current_files.push(p);
+            current_len = current_len.saturating_add(arg_len);
+        }
+    }
+
+    if !current_files.is_empty() {
+        batches.push(UpdateExecutionBatch::Files(current_files));
+    }
+
+    batches
+}
+
 pub async fn apply_updates<F>(
     dism_path: &Path,
     mount_dir: &Path,
@@ -185,67 +259,68 @@ pub async fn apply_updates<F>(
 where
     F: FnMut(&str) + Send,
 {
-    let dirs: Vec<&UpdateQueueItem> = items.iter().filter(|i| i.is_directory).collect();
-    let files: Vec<&UpdateQueueItem> = items.iter().filter(|i| !i.is_directory).collect();
+    let batches = plan_update_batches(
+        dism_path,
+        mount_dir,
+        log_path,
+        items,
+        MAX_DISM_CMDLINE_CHARS,
+    );
 
-    for dir_item in dirs {
-        let dir_path = Path::new(&dir_item.path);
-        let args = build_add_packages_args(mount_dir, log_path, &[dir_path]);
-        on_log(&format!(
-            "Integrating update folder (DISM resolves Checkpoint CU chain): {}",
-            dir_path.display()
-        ));
-
-        let out = run_tracked_command(&dism_path.to_string_lossy(), &args, None, guard, |l| {
-            if !l.trim().is_empty() {
-                on_log(l);
-            }
-        })
-        .await?;
-
-        if out.exit_code != 0 {
-            let hint = explain_dism_update_error(out.exit_code, &out.stdout, &out.stderr);
-            let mut msg = format!(
-                "Failed integrating update folder '{}' (exit {}): {} {}",
-                dir_path.display(),
-                out.exit_code,
-                out.stdout.trim(),
-                out.stderr.trim()
-            );
-            if let Some(h) = hint {
-                msg.push_str(&format!("\nHint: {h}"));
-            }
-            return Err(msg);
+    for batch in batches {
+        if guard.is_some_and(|g| g.is_cancel_requested()) {
+            return Err("Operation cancelled by user.".to_string());
         }
-    }
 
-    if !files.is_empty() {
-        let file_paths: Vec<&Path> = files.iter().map(|f| Path::new(&f.path)).collect();
-        let args = build_add_packages_args(mount_dir, log_path, &file_paths);
-        on_log(&format!(
-            "Integrating {} update package(s) in batched DISM call...",
-            file_paths.len()
-        ));
+        match batch {
+            UpdateExecutionBatch::Folder(dir_path) => {
+                let args = build_add_packages_args(mount_dir, log_path, &[dir_path.as_path()]);
+                on_log(&format!(
+                    "Integrating update folder (DISM resolves Checkpoint CU chain): {}",
+                    dir_path.display()
+                ));
 
-        let out = run_tracked_command(&dism_path.to_string_lossy(), &args, None, guard, |l| {
-            if !l.trim().is_empty() {
-                on_log(l);
+                let out = run_dism_command(dism_path, &args, guard, |l| on_log(l)).await?;
+
+                if out.exit_code != 0 {
+                    let hint = explain_dism_update_error(out.exit_code, &out.stdout, &out.stderr);
+                    let mut msg = format!(
+                        "Failed integrating update folder '{}' (exit {}): {} {}",
+                        dir_path.display(),
+                        out.exit_code,
+                        out.stdout.trim(),
+                        out.stderr.trim()
+                    );
+                    if let Some(h) = hint {
+                        msg.push_str(&format!("\nHint: {h}"));
+                    }
+                    return Err(msg);
+                }
             }
-        })
-        .await?;
+            UpdateExecutionBatch::Files(file_paths) => {
+                let path_refs: Vec<&Path> = file_paths.iter().map(PathBuf::as_path).collect();
+                let args = build_add_packages_args(mount_dir, log_path, &path_refs);
+                on_log(&format!(
+                    "Integrating {} update package(s) in batched DISM call...",
+                    path_refs.len()
+                ));
 
-        if out.exit_code != 0 {
-            let hint = explain_dism_update_error(out.exit_code, &out.stdout, &out.stderr);
-            let mut msg = format!(
-                "Failed integrating update packages (exit {}): {} {}",
-                out.exit_code,
-                out.stdout.trim(),
-                out.stderr.trim()
-            );
-            if let Some(h) = hint {
-                msg.push_str(&format!("\nHint: {h}"));
+                let out = run_dism_command(dism_path, &args, guard, |l| on_log(l)).await?;
+
+                if out.exit_code != 0 {
+                    let hint = explain_dism_update_error(out.exit_code, &out.stdout, &out.stderr);
+                    let mut msg = format!(
+                        "Failed integrating update packages (exit {}): {} {}",
+                        out.exit_code,
+                        out.stdout.trim(),
+                        out.stderr.trim()
+                    );
+                    if let Some(h) = hint {
+                        msg.push_str(&format!("\nHint: {h}"));
+                    }
+                    return Err(msg);
+                }
             }
-            return Err(msg);
         }
     }
 
@@ -286,12 +361,7 @@ where
         "Running DISM /StartComponentCleanup (reset_base={reset_base})..."
     ));
 
-    let out = run_tracked_command(&dism_path.to_string_lossy(), &args, None, guard, |l| {
-        if !l.trim().is_empty() {
-            on_log(l);
-        }
-    })
-    .await?;
+    let out = run_dism_command(dism_path, &args, guard, |l| on_log(l)).await?;
 
     if out.exit_code != 0 {
         if is_dism_pending_error(out.exit_code, &out.stdout, &out.stderr) {
@@ -406,5 +476,92 @@ mod tests {
         assert!(
             args.contains(&r"/PackagePath:D:\Обновления 24H2\Cumulative\kb_cu.msu".to_string())
         );
+    }
+
+    #[test]
+    fn preserves_queue_order_and_splits_file_batches_under_cmdline_limit() {
+        let dism = Path::new(r"C:\Windows\System32\dism.exe");
+        let mount = Path::new(r"C:\work\mount");
+        let log = Path::new(r"C:\work\dism.log");
+
+        let items = vec![
+            UpdateQueueItem {
+                path: r"  C:\upd\ssu.cab  ".to_string(),
+                is_directory: false,
+            },
+            UpdateQueueItem {
+                path: r"C:\upd\ckpt_dir".to_string(),
+                is_directory: true,
+            },
+            UpdateQueueItem {
+                path: r"C:\upd\cu1.msu".to_string(),
+                is_directory: false,
+            },
+            UpdateQueueItem {
+                path: r"C:\upd\cu2.msu".to_string(),
+                is_directory: false,
+            },
+            UpdateQueueItem {
+                path: r"C:\upd\dotnet.msu".to_string(),
+                is_directory: false,
+            },
+            UpdateQueueItem {
+                path: r"C:\upd\final_dir".to_string(),
+                is_directory: true,
+            },
+        ];
+
+        let batches = plan_update_batches(dism, mount, log, &items, MAX_DISM_CMDLINE_CHARS);
+        assert_eq!(
+            batches,
+            vec![
+                UpdateExecutionBatch::Files(vec![PathBuf::from(r"C:\upd\ssu.cab")]),
+                UpdateExecutionBatch::Folder(PathBuf::from(r"C:\upd\ckpt_dir")),
+                UpdateExecutionBatch::Files(vec![
+                    PathBuf::from(r"C:\upd\cu1.msu"),
+                    PathBuf::from(r"C:\upd\cu2.msu"),
+                    PathBuf::from(r"C:\upd\dotnet.msu"),
+                ]),
+                UpdateExecutionBatch::Folder(PathBuf::from(r"C:\upd\final_dir")),
+            ]
+        );
+
+        let many_files: Vec<UpdateQueueItem> = (0..300)
+            .map(|i| UpdateQueueItem {
+                path: format!(
+                    r"C:\VeryLongUpdatesDirectoryName\Windows11_24H2\CumulativeUpdate_Package_{i:04}_amd64_KB5044284.msu"
+                ),
+                is_directory: false,
+            })
+            .collect();
+        let split = plan_update_batches(dism, mount, log, &many_files, MAX_DISM_CMDLINE_CHARS);
+        assert!(split.len() >= 2);
+        let flattened: Vec<PathBuf> = split
+            .iter()
+            .flat_map(|b| match b {
+                UpdateExecutionBatch::Files(v) => v.clone(),
+                UpdateExecutionBatch::Folder(p) => vec![p.clone()],
+            })
+            .collect();
+        assert_eq!(flattened.len(), 300);
+        for b in &split {
+            if let UpdateExecutionBatch::Files(paths) = b {
+                let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+                let args = build_add_packages_args(mount, log, &refs);
+                let total_chars: usize = dism.to_string_lossy().encode_utf16().count()
+                    + 3
+                    + args
+                        .iter()
+                        .map(|a| a.encode_utf16().count() + 3)
+                        .sum::<usize>();
+                assert!(total_chars <= MAX_DISM_CMDLINE_CHARS);
+            }
+        }
+    }
+
+    #[test]
+    fn inspect_update_path_rejects_unc_path() {
+        let err = inspect_update_path(Path::new(r"\\server\share\kb.msu")).unwrap_err();
+        assert!(err.contains("UNC"));
     }
 }
