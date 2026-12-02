@@ -358,7 +358,13 @@ pub(crate) async fn search_update_catalog(
         format!("Searching Microsoft Update Catalog for '{query}' (win11_x64={filter})..."),
     );
 
-    let res = core_search_microsoft_catalog(&curl_path, &query, filter, None).await;
+    let res = core_search_microsoft_catalog(
+        &curl_path,
+        &query,
+        filter,
+        Some(&state.background_process_guard),
+    )
+    .await;
     match &res {
         Ok(entries) => log_and_emit(
             &state,
@@ -686,6 +692,7 @@ pub(crate) async fn search_winget_packages(
         force_refresh.unwrap_or(false),
         limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
         &state.winget_index_lock,
+        Some(&state.background_process_guard),
         |msg| log_and_emit(&state, &app, "info", msg),
     )
     .await;
@@ -1010,9 +1017,15 @@ pub(crate) async fn clear_workspace_storage(
         .map(|s| PathBuf::from(&s.workspace_dir))
         .map_err(|_| "Settings lock poisoned".to_string())?;
     let target_trimmed = target.trim().to_string();
+    let cache_write_guard = if target_trimmed == "cache" {
+        Some(Arc::clone(&state.winget_index_lock).write_owned().await)
+    } else {
+        None
+    };
     let ws_clone = workspace_dir.clone();
     let (freed, stats) =
         tokio::task::spawn_blocking(move || -> Result<(u64, WorkspaceStorageStats), String> {
+            let _hold = cache_write_guard;
             let freed = core_clear_workspace_storage(&ws_clone, &target_trimmed)?;
             let stats = compute_workspace_storage_stats(&ws_clone);
             Ok((freed, stats))
@@ -1133,6 +1146,7 @@ pub(crate) async fn force_cancel_and_close(
         "Force closing requested: terminating active child processes and cleaning workspace...",
     );
     state.process_guard.kill_all_tracked_trees();
+    state.background_process_guard.kill_all_tracked_trees();
     let waited = tokio::time::timeout(
         Duration::from_secs(10),
         state.process_guard.wait_until_idle(),

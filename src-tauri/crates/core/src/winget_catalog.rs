@@ -1,22 +1,29 @@
 use crate::env::strip_windows_verbatim_prefix;
-use crate::fs_utils::{is_symlink_or_reparse, read_file_bounded};
+use crate::fs_utils::{
+    is_path_strictly_within_dir, is_symlink_or_reparse, is_windows_reserved_name,
+    replace_file_atomic, write_file_atomic,
+};
+#[cfg(test)]
+use crate::http::is_allowed_microsoft_host;
+use crate::http::{
+    HttpsError, PostBody, TempPathGuard, https_download_to_file, https_fetch_bounded,
+};
 use crate::post_setup::{WingetSource, validate_winget_id};
-use crate::process::run_tracked_command;
-use crate::update_catalog::is_allowed_microsoft_host;
+use crate::process::{ProcessGuard, run_tracked_command};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const WINGET_SOURCE2_URL: &str = "https://cdn.winget.microsoft.com/cache/source2.msix";
 pub const MSSTORE_SEARCH_URL: &str = "https://storeedgefd.dsx.mp.microsoft.com/v9.0/manifestSearch";
 pub const WINGET_INDEX_TTL_SECS: u64 = 24 * 60 * 60;
-const MAX_WINGET_MSIX_BYTES: &str = "104857600"; // 100 MiB
-const MAX_MSSTORE_JSON_BYTES: &str = "10485760"; // 10 MiB
+const MAX_WINGET_MSIX_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
+const MAX_MSSTORE_JSON_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 pub const DEFAULT_SEARCH_LIMIT: usize = 40;
 pub const MAX_SEARCH_LIMIT: usize = 100;
@@ -50,39 +57,6 @@ pub struct WingetSearchResponse {
 struct WingetIndexMeta {
     updated_at: String,
     size_bytes: u64,
-}
-
-struct TempPathGuard {
-    files: Vec<PathBuf>,
-    dirs: Vec<PathBuf>,
-}
-
-impl TempPathGuard {
-    fn new() -> Self {
-        Self {
-            files: Vec::new(),
-            dirs: Vec::new(),
-        }
-    }
-
-    fn track_file(&mut self, path: PathBuf) {
-        self.files.push(path);
-    }
-
-    fn track_dir(&mut self, path: PathBuf) {
-        self.dirs.push(path);
-    }
-}
-
-impl Drop for TempPathGuard {
-    fn drop(&mut self) {
-        for f in &self.files {
-            let _ = fs::remove_file(f);
-        }
-        for d in &self.dirs {
-            let _ = fs::remove_dir_all(d);
-        }
-    }
 }
 
 fn next_nonce() -> u64 {
@@ -205,7 +179,26 @@ mod winsqlite {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+    }
+
+    struct ModuleGuard(*mut c_void);
+
+    impl ModuleGuard {
+        fn disarm(mut self) {
+            self.0 = std::ptr::null_mut();
+        }
+    }
+
+    impl Drop for ModuleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
     }
 
     type FnOpenV2 =
@@ -257,7 +250,8 @@ mod winsqlite {
     unsafe impl Send for WinsqliteApi {}
     unsafe impl Sync for WinsqliteApi {}
 
-    static SQLITE_API: OnceLock<Result<WinsqliteApi, String>> = OnceLock::new();
+    static SQLITE_API: OnceLock<WinsqliteApi> = OnceLock::new();
+    static SQLITE_API_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     unsafe fn get_proc(module: *mut c_void, name: &core::ffi::CStr) -> Result<*mut c_void, String> {
         let ptr = unsafe { GetProcAddress(module, name.as_ptr()) };
@@ -270,78 +264,127 @@ mod winsqlite {
         Ok(ptr)
     }
 
-    fn load_api(dll_path: &Path) -> Result<&'static WinsqliteApi, String> {
-        let res = SQLITE_API.get_or_init(|| {
-            let clean = strip_windows_verbatim_prefix(dll_path);
-            let wide: Vec<u16> = clean
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if module.is_null() {
-                return Err(format!(
-                    "Failed loading winsqlite3.dll from '{}'.",
-                    clean.display()
-                ));
-            }
+    fn try_load_api(dll_path: &Path) -> Result<WinsqliteApi, String> {
+        let clean = strip_windows_verbatim_prefix(dll_path);
+        let wide: Vec<u16> = clean
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if module.is_null() {
+            return Err(format!(
+                "Failed loading winsqlite3.dll from '{}'.",
+                clean.display()
+            ));
+        }
+        let guard = ModuleGuard(module);
 
-            unsafe {
-                Ok(WinsqliteApi {
-                    open_v2: std::mem::transmute::<*mut c_void, FnOpenV2>(get_proc(
-                        module,
-                        c"sqlite3_open_v2",
-                    )?),
-                    close_v2: std::mem::transmute::<*mut c_void, FnCloseV2>(get_proc(
-                        module,
-                        c"sqlite3_close_v2",
-                    )?),
-                    prepare_v2: std::mem::transmute::<*mut c_void, FnPrepareV2>(get_proc(
-                        module,
-                        c"sqlite3_prepare_v2",
-                    )?),
-                    bind_text: std::mem::transmute::<*mut c_void, FnBindText>(get_proc(
-                        module,
-                        c"sqlite3_bind_text",
-                    )?),
-                    bind_int64: std::mem::transmute::<*mut c_void, FnBindInt64>(get_proc(
-                        module,
-                        c"sqlite3_bind_int64",
-                    )?),
-                    step: std::mem::transmute::<*mut c_void, FnStep>(get_proc(
-                        module,
-                        c"sqlite3_step",
-                    )?),
-                    column_text: std::mem::transmute::<*mut c_void, FnColumnText>(get_proc(
-                        module,
-                        c"sqlite3_column_text",
-                    )?),
-                    column_bytes: std::mem::transmute::<*mut c_void, FnColumnBytes>(get_proc(
-                        module,
-                        c"sqlite3_column_bytes",
-                    )?),
-                    finalize: std::mem::transmute::<*mut c_void, FnFinalize>(get_proc(
-                        module,
-                        c"sqlite3_finalize",
-                    )?),
-                    errmsg: std::mem::transmute::<*mut c_void, FnErrmsg>(get_proc(
-                        module,
-                        c"sqlite3_errmsg",
-                    )?),
-                    #[cfg(test)]
-                    exec: std::mem::transmute::<*mut c_void, FnExec>(get_proc(
-                        module,
-                        c"sqlite3_exec",
-                    )?),
-                    #[cfg(test)]
-                    free: std::mem::transmute::<*mut c_void, FnFree>(get_proc(
-                        module,
-                        c"sqlite3_free",
-                    )?),
-                })
+        let api = unsafe {
+            WinsqliteApi {
+                open_v2: std::mem::transmute::<*mut c_void, FnOpenV2>(get_proc(
+                    module,
+                    c"sqlite3_open_v2",
+                )?),
+                close_v2: std::mem::transmute::<*mut c_void, FnCloseV2>(get_proc(
+                    module,
+                    c"sqlite3_close_v2",
+                )?),
+                prepare_v2: std::mem::transmute::<*mut c_void, FnPrepareV2>(get_proc(
+                    module,
+                    c"sqlite3_prepare_v2",
+                )?),
+                bind_text: std::mem::transmute::<*mut c_void, FnBindText>(get_proc(
+                    module,
+                    c"sqlite3_bind_text",
+                )?),
+                bind_int64: std::mem::transmute::<*mut c_void, FnBindInt64>(get_proc(
+                    module,
+                    c"sqlite3_bind_int64",
+                )?),
+                step: std::mem::transmute::<*mut c_void, FnStep>(get_proc(
+                    module,
+                    c"sqlite3_step",
+                )?),
+                column_text: std::mem::transmute::<*mut c_void, FnColumnText>(get_proc(
+                    module,
+                    c"sqlite3_column_text",
+                )?),
+                column_bytes: std::mem::transmute::<*mut c_void, FnColumnBytes>(get_proc(
+                    module,
+                    c"sqlite3_column_bytes",
+                )?),
+                finalize: std::mem::transmute::<*mut c_void, FnFinalize>(get_proc(
+                    module,
+                    c"sqlite3_finalize",
+                )?),
+                errmsg: std::mem::transmute::<*mut c_void, FnErrmsg>(get_proc(
+                    module,
+                    c"sqlite3_errmsg",
+                )?),
+                #[cfg(test)]
+                exec: std::mem::transmute::<*mut c_void, FnExec>(get_proc(
+                    module,
+                    c"sqlite3_exec",
+                )?),
+                #[cfg(test)]
+                free: std::mem::transmute::<*mut c_void, FnFree>(get_proc(
+                    module,
+                    c"sqlite3_free",
+                )?),
             }
-        });
-        res.as_ref().map_err(|e| e.clone())
+        };
+
+        guard.disarm();
+        Ok(api)
+    }
+
+    fn load_api_into<'a>(
+        cell: &'a OnceLock<WinsqliteApi>,
+        init_lock: &std::sync::Mutex<()>,
+        dll_path: &Path,
+    ) -> Result<&'a WinsqliteApi, String> {
+        if let Some(api) = cell.get() {
+            return Ok(api);
+        }
+        let _init_guard = init_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(api) = cell.get() {
+            return Ok(api);
+        }
+        let api = try_load_api(dll_path)?;
+        let _ = cell.set(api);
+        cell.get()
+            .ok_or_else(|| "Failed initializing winsqlite3 API.".to_string())
+    }
+
+    fn load_api(dll_path: &Path) -> Result<&'static WinsqliteApi, String> {
+        load_api_into(&SQLITE_API, &SQLITE_API_INIT, dll_path)
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_isolated_load_api_sequence(
+        missing_dll: &Path,
+        invalid_dll: Option<&Path>,
+        valid_dll: &Path,
+    ) {
+        let cell: OnceLock<WinsqliteApi> = OnceLock::new();
+        let init_lock = std::sync::Mutex::new(());
+
+        assert!(load_api_into(&cell, &init_lock, missing_dll).is_err());
+        assert!(cell.get().is_none());
+
+        if let Some(bad) = invalid_dll {
+            let err = match load_api_into(&cell, &init_lock, bad) {
+                Ok(_) => panic!("non-sqlite DLL must not satisfy sqlite3 symbols"),
+                Err(e) => e,
+            };
+            assert!(err.contains("Missing symbol"));
+            assert!(cell.get().is_none());
+        }
+
+        assert!(load_api_into(&cell, &init_lock, valid_dll).is_ok());
+        assert!(cell.get().is_some());
+        assert!(load_api_into(&cell, &init_lock, missing_dll).is_ok());
     }
 
     pub struct SqliteDb {
@@ -889,36 +932,24 @@ fn is_cache_fresh(db_path: &Path) -> bool {
     }
 }
 
-fn validate_safe_archive_entry(entry: &str) -> Option<&str> {
-    let trimmed = entry.trim();
-    if trimmed.is_empty() || trimmed.starts_with(['/', '\\']) || trimmed.contains(':') {
-        return None;
+fn ensure_safe_cache_dir(workspace_dir: &Path) -> Result<PathBuf, String> {
+    if let Ok(ws_meta) = fs::symlink_metadata(workspace_dir) {
+        if is_symlink_or_reparse(&ws_meta) {
+            return Err(format!(
+                "Unsafe workspace directory '{}': symbolic links and reparse points are not allowed.",
+                workspace_dir.display()
+            ));
+        }
+        if !ws_meta.is_dir() {
+            return Err(format!(
+                "Workspace path '{}' exists and is not a directory.",
+                workspace_dir.display()
+            ));
+        }
     }
-    let normalized = trimmed.replace('\\', "/");
-    if normalized.split('/').any(|seg| seg == "..") {
-        return None;
-    }
-    if normalized.eq_ignore_ascii_case("index.db")
-        || normalized.to_ascii_lowercase().ends_with("/index.db")
-    {
-        Some(trimmed)
-    } else {
-        None
-    }
-}
 
-async fn download_and_extract_winget_index<F>(
-    curl_path: &Path,
-    tar_path: &Path,
-    cache_dir: &Path,
-    db_path: &Path,
-    meta_path: &Path,
-    on_log: &mut F,
-) -> Result<(PathBuf, Option<String>), String>
-where
-    F: FnMut(String),
-{
-    if let Ok(cache_meta) = fs::symlink_metadata(cache_dir) {
+    let cache_dir = workspace_dir.join("cache");
+    if let Ok(cache_meta) = fs::symlink_metadata(&cache_dir) {
         if is_symlink_or_reparse(&cache_meta) {
             return Err(format!(
                 "Unsafe cache directory '{}': symbolic links and reparse points are not allowed.",
@@ -932,10 +963,122 @@ where
             ));
         }
     } else {
-        fs::create_dir_all(cache_dir)
+        fs::create_dir_all(&cache_dir)
             .map_err(|e| format!("Failed creating cache directory: {e}"))?;
+        let created_meta = fs::symlink_metadata(&cache_dir)
+            .map_err(|e| format!("Failed inspecting cache directory: {e}"))?;
+        if is_symlink_or_reparse(&created_meta) || !created_meta.is_dir() {
+            return Err(format!(
+                "Unsafe cache directory '{}': symbolic links and reparse points are not allowed.",
+                cache_dir.display()
+            ));
+        }
     }
 
+    Ok(cache_dir)
+}
+
+fn validate_safe_archive_entry(entry: &str) -> Option<&str> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with(['/', '\\'])
+        || trimmed.contains(':')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').collect();
+    if segments.is_empty() {
+        return None;
+    }
+    for seg in &segments {
+        if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
+            || seg.trim() != *seg
+            || seg.ends_with('.')
+            || is_windows_reserved_name(seg)
+        {
+            return None;
+        }
+    }
+    if normalized.eq_ignore_ascii_case("index.db")
+        || normalized.to_ascii_lowercase().ends_with("/index.db")
+    {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn validate_extracted_sqlite_no_reparse(
+    extract_root: &Path,
+    extracted_path: &Path,
+) -> Result<(), String> {
+    let root_meta = fs::symlink_metadata(extract_root)
+        .map_err(|e| format!("Failed inspecting extraction folder: {e}"))?;
+    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return Err("Extraction folder is not a regular non-symlink directory.".to_string());
+    }
+
+    let rel = extracted_path.strip_prefix(extract_root).map_err(|_| {
+        "Extracted Winget index.db escaped temporary extraction directory.".to_string()
+    })?;
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return Err("Extracted Winget index.db path is empty.".to_string());
+    }
+
+    let mut cur = extract_root.to_path_buf();
+    for (idx, comp) in comps.iter().enumerate() {
+        let Component::Normal(seg) = comp else {
+            return Err("Unsafe path component in extracted Winget index.db.".to_string());
+        };
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|_| "Extracted Winget index.db is missing or unreadable.".to_string())?;
+        if is_symlink_or_reparse(&meta) {
+            return Err(format!(
+                "Unsafe extracted path '{}': symbolic links and reparse points are not allowed.",
+                cur.display()
+            ));
+        }
+        let is_last = idx + 1 == comps.len();
+        if is_last {
+            if !meta.is_file() {
+                return Err("Extracted Winget index.db is not a regular file.".to_string());
+            }
+        } else if !meta.is_dir() {
+            return Err(format!(
+                "Extracted intermediate path '{}' is not a directory.",
+                cur.display()
+            ));
+        }
+    }
+
+    if !is_path_strictly_within_dir(extracted_path, extract_root) {
+        return Err("Extracted Winget index.db failed canonical containment check.".to_string());
+    }
+    if !is_valid_sqlite_file(extracted_path) {
+        return Err("Extracted Winget index.db is missing or invalid SQLite file.".to_string());
+    }
+    Ok(())
+}
+
+async fn download_and_extract_winget_index<F>(
+    curl_path: &Path,
+    tar_path: &Path,
+    cache_dir: &Path,
+    db_path: &Path,
+    meta_path: &Path,
+    guard: Option<&ProcessGuard>,
+    on_log: &mut F,
+) -> Result<(PathBuf, Option<String>), String>
+where
+    F: FnMut(String),
+{
     if let Ok(db_meta) = fs::symlink_metadata(db_path)
         && is_symlink_or_reparse(&db_meta)
     {
@@ -955,54 +1098,55 @@ where
 
     let pid = std::process::id();
     let nonce = next_nonce();
-    let tmp_msix = cache_dir.join(format!("winget_source2_{pid}_{nonce}.msix.tmp"));
+    // Suffix must end with .msix so Windows WinVerifyTrust routes to AppxSip.dll.
+    let tmp_msix = cache_dir.join(format!("winget_source2_{pid}_{nonce}.tmp.msix"));
+    let tmp_hdr = cache_dir.join(format!("winget_source2_{pid}_{nonce}.hdr"));
     let tmp_extract_dir = cache_dir.join(format!("winget_extract_{pid}_{nonce}"));
-    fs::create_dir_all(&tmp_extract_dir)
+    fs::create_dir(&tmp_extract_dir)
         .map_err(|e| format!("Failed creating temporary extraction folder: {e}"))?;
 
     let mut cleanup = TempPathGuard::new();
     cleanup.track_file(tmp_msix.clone());
+    cleanup.track_file(tmp_hdr.clone());
     cleanup.track_dir(tmp_extract_dir.clone());
 
     on_log("Downloading Winget package index (source2.msix)...".to_string());
 
-    let curl_args = vec![
-        "-sS".to_string(),
-        "-L".to_string(),
-        "--max-redirs".to_string(),
-        "5".to_string(),
-        "--max-filesize".to_string(),
-        MAX_WINGET_MSIX_BYTES.to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--fail".to_string(),
-        "--connect-timeout".to_string(),
-        "15".to_string(),
-        "--max-time".to_string(),
-        "90".to_string(),
-        "-w".to_string(),
-        "%{url_effective}".to_string(),
-        "-o".to_string(),
-        tmp_msix.to_string_lossy().to_string(),
-        WINGET_SOURCE2_URL.to_string(),
-    ];
+    https_download_to_file(
+        curl_path,
+        WINGET_SOURCE2_URL,
+        &tmp_msix,
+        &tmp_hdr,
+        MAX_WINGET_MSIX_BYTES,
+        None,
+        15,
+        Some(90),
+        None,
+        guard,
+        |_, _| {},
+    )
+    .await
+    .map_err(|e| match e {
+        HttpsError::CurlExit { exit_code, stderr } => {
+            format!("Failed downloading Winget index (exit {exit_code}): {stderr}")
+        }
+        other => other.into_message_with("Failed downloading Winget index"),
+    })?;
 
-    let curl_out =
-        run_tracked_command(&curl_path.to_string_lossy(), &curl_args, None, None, |_| {}).await?;
-    if curl_out.exit_code != 0 {
-        return Err(format!(
-            "Failed downloading Winget index (exit {}): {}",
-            curl_out.exit_code,
-            curl_out.stderr.trim()
-        ));
-    }
-    let eff_url = curl_out.stdout.trim();
-    if !is_allowed_microsoft_host(eff_url) {
-        return Err(format!(
-            "Blocked download redirect to untrusted host: '{eff_url}'."
-        ));
+    #[cfg(windows)]
+    {
+        let msix_verify = tmp_msix.clone();
+        let sig_ok = tokio::task::spawn_blocking(move || {
+            crate::authenticode::verify_microsoft_authenticode(&msix_verify)
+        })
+        .await
+        .unwrap_or(false);
+        if !sig_ok {
+            return Err(
+                "Downloaded Winget index 'source2.msix' failed Microsoft Authenticode signature verification."
+                    .to_string(),
+            );
+        }
     }
 
     let tar_str = tar_path.to_string_lossy().to_string();
@@ -1014,14 +1158,15 @@ where
         tmp_msix_str.clone(),
         "-C".to_string(),
         tmp_extract_str.clone(),
+        "--".to_string(),
         "Public/index.db".to_string(),
     ];
-    let _ = run_tracked_command(&tar_str, &direct_args, None, None, |_| {}).await?;
+    let _ = run_tracked_command(&tar_str, &direct_args, None, guard, |_| {}).await?;
 
     let mut extracted_db = tmp_extract_dir.join("Public").join("index.db");
-    if !extracted_db.is_file() {
+    if validate_extracted_sqlite_no_reparse(&tmp_extract_dir, &extracted_db).is_err() {
         let list_args = vec!["-tf".to_string(), tmp_msix_str.clone()];
-        let list_out = run_tracked_command(&tar_str, &list_args, None, None, |_| {}).await?;
+        let list_out = run_tracked_command(&tar_str, &list_args, None, guard, |_| {}).await?;
         if list_out.exit_code != 0 {
             return Err(format!(
                 "Failed inspecting Winget index archive (exit {}): {}",
@@ -1042,9 +1187,10 @@ where
             tmp_msix_str,
             "-C".to_string(),
             tmp_extract_str,
+            "--".to_string(),
             matched_entry.clone(),
         ];
-        let ext_out = run_tracked_command(&tar_str, &extract_args, None, None, |_| {}).await?;
+        let ext_out = run_tracked_command(&tar_str, &extract_args, None, guard, |_| {}).await?;
         if ext_out.exit_code != 0 {
             return Err(format!(
                 "Failed extracting index.db from Winget archive (exit {}): {}",
@@ -1060,28 +1206,18 @@ where
             }
         }
         extracted_db = candidate;
+        validate_extracted_sqlite_no_reparse(&tmp_extract_dir, &extracted_db)?;
     }
 
-    if !is_valid_sqlite_file(&extracted_db) {
-        return Err("Extracted Winget index.db is missing or invalid SQLite file.".to_string());
-    }
-
-    let db_size = fs::metadata(&extracted_db).map(|m| m.len()).unwrap_or(0);
-    if let Ok(existing_meta) = fs::symlink_metadata(db_path) {
-        if is_symlink_or_reparse(&existing_meta) {
-            return Err(format!(
-                "Refusing to overwrite symlink or reparse point at '{}'.",
-                db_path.display()
-            ));
-        }
-        let _ = fs::remove_file(db_path);
-    }
-
-    if fs::rename(&extracted_db, db_path).is_err() {
-        fs::copy(&extracted_db, db_path)
-            .map_err(|e| format!("Failed saving Winget index database: {e}"))?;
-        let _ = fs::remove_file(&extracted_db);
-    }
+    let db_size = fs::symlink_metadata(&extracted_db)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let src_move = extracted_db.clone();
+    let dst_move = db_path.to_path_buf();
+    tokio::task::spawn_blocking(move || replace_file_atomic(&src_move, &dst_move))
+        .await
+        .map_err(|e| format!("Failed saving Winget index database: {e}"))?
+        .map_err(|e| format!("Failed saving Winget index database: {e}"))?;
 
     let updated_at = chrono::Utc::now().to_rfc3339();
     let meta = WingetIndexMeta {
@@ -1089,7 +1225,10 @@ where
         size_bytes: db_size,
     };
     if let Ok(json_text) = serde_json::to_string_pretty(&meta) {
-        let _ = fs::write(meta_path, json_text);
+        let meta_dst = meta_path.to_path_buf();
+        let _ =
+            tokio::task::spawn_blocking(move || write_file_atomic(&meta_dst, json_text.as_bytes()))
+                .await;
     }
 
     on_log(format!(
@@ -1105,12 +1244,13 @@ async fn ensure_winget_index_db<F>(
     tar_path: &Path,
     workspace_dir: &Path,
     force_refresh: bool,
+    guard: Option<&ProcessGuard>,
     on_log: &mut F,
 ) -> Result<(PathBuf, Option<String>, bool), String>
 where
     F: FnMut(String),
 {
-    let cache_dir = workspace_dir.join("cache");
+    let cache_dir = ensure_safe_cache_dir(workspace_dir)?;
     let db_path = cache_dir.join(WINGET_INDEX_DB_FILE);
     let meta_path = cache_dir.join(WINGET_INDEX_META_FILE);
 
@@ -1129,13 +1269,16 @@ where
     }
 
     match download_and_extract_winget_index(
-        curl_path, tar_path, &cache_dir, &db_path, &meta_path, on_log,
+        curl_path, tar_path, &cache_dir, &db_path, &meta_path, guard, on_log,
     )
     .await
     {
         Ok((path, updated_at)) => Ok((path, updated_at, false)),
         Err(err) => {
-            if !force_refresh && is_valid_sqlite_file(&db_path) {
+            if !force_refresh
+                && err != "Operation cancelled by user."
+                && is_valid_sqlite_file(&db_path)
+            {
                 on_log(format!(
                     "Winget index refresh failed ({err}); falling back to cached index."
                 ));
@@ -1235,8 +1378,10 @@ pub fn parse_msstore_search_json(
 
 pub async fn search_msstore_packages(
     curl_path: &Path,
+    workspace_dir: &Path,
     query: &str,
     limit: usize,
+    guard: Option<&ProcessGuard>,
 ) -> Result<WingetSearchResponse, String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
@@ -1259,71 +1404,54 @@ pub async fn search_msstore_packages(
     let body_bytes = serde_json::to_vec(&body)
         .map_err(|e| format!("Failed serializing Microsoft Store query: {e}"))?;
 
+    let cache_dir = ensure_safe_cache_dir(workspace_dir)?;
     let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let nonce = next_nonce();
-    let tmp_json = std::env::temp_dir().join(format!("isocraft_msstore_query_{pid}_{nonce}.json"));
-    let tmp_resp_json =
-        std::env::temp_dir().join(format!("isocraft_msstore_resp_{pid}_{nonce}.json"));
+    let req_dir = cache_dir.join(format!("msstore_req_{pid}_{nanos}_{nonce}"));
+    fs::create_dir(&req_dir)
+        .map_err(|e| format!("Failed creating Microsoft Store query folder: {e}"))?;
+
     let mut cleanup = TempPathGuard::new();
-    cleanup.track_file(tmp_json.clone());
-    cleanup.track_file(tmp_resp_json.clone());
-    fs::write(&tmp_json, &body_bytes)
-        .map_err(|e| format!("Failed writing Microsoft Store query payload: {e}"))?;
+    cleanup.track_dir(req_dir.clone());
 
-    let args = vec![
-        "-sS".to_string(),
-        "-L".to_string(),
-        "--max-redirs".to_string(),
-        "5".to_string(),
-        "--max-filesize".to_string(),
-        MAX_MSSTORE_JSON_BYTES.to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--fail".to_string(),
-        "--connect-timeout".to_string(),
-        "15".to_string(),
-        "--max-time".to_string(),
-        "25".to_string(),
-        "-H".to_string(),
-        "Content-Type: application/json".to_string(),
-        "-H".to_string(),
-        "Accept: application/json".to_string(),
-        "-X".to_string(),
-        "POST".to_string(),
-        "--data-binary".to_string(),
-        format!("@{}", tmp_json.to_string_lossy()),
-        "-o".to_string(),
-        tmp_resp_json.to_string_lossy().to_string(),
-        "-w".to_string(),
-        "%{url_effective}".to_string(),
-        MSSTORE_SEARCH_URL.to_string(),
-    ];
-
-    let out = run_tracked_command(&curl_path.to_string_lossy(), &args, None, None, |_| {}).await?;
-    if out.exit_code != 0 {
-        return Err(format!(
-            "Microsoft Store search failed (exit {}): {}",
-            out.exit_code,
-            out.stderr.trim()
-        ));
+    let tmp_json = req_dir.join("query.json");
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_json)
+            .map_err(|e| format!("Failed creating Microsoft Store query payload: {e}"))?;
+        f.write_all(&body_bytes)
+            .map_err(|e| format!("Failed writing Microsoft Store query payload: {e}"))?;
     }
 
-    let eff_url = out.stdout.trim();
-    if !is_allowed_microsoft_host(eff_url) {
-        return Err(format!(
-            "Blocked download redirect to untrusted host: '{eff_url}'."
-        ));
-    }
+    let resp = https_fetch_bounded(
+        curl_path,
+        MSSTORE_SEARCH_URL,
+        Some(PostBody::BinaryFile(tmp_json)),
+        &[
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ],
+        None,
+        15,
+        25,
+        MAX_MSSTORE_JSON_BYTES,
+        guard,
+    )
+    .await
+    .map_err(|e| match e {
+        HttpsError::CurlExit { exit_code, stderr } => {
+            format!("Microsoft Store search failed (exit {exit_code}): {stderr}")
+        }
+        other => other.into_message_with("Microsoft Store search failed"),
+    })?;
 
-    let resp_body = if tmp_resp_json.is_file() {
-        let bytes = read_file_bounded(&tmp_resp_json, 10 * 1024 * 1024, true)?;
-        String::from_utf8_lossy(&bytes).into_owned()
-    } else {
-        String::new()
-    };
-
+    let resp_body = String::from_utf8_lossy(&resp.body);
     let items = parse_msstore_search_json(&resp_body, capped_limit)?;
     Ok(WingetSearchResponse {
         items,
@@ -1344,6 +1472,7 @@ pub async fn search_winget_catalog<F>(
     force_refresh: bool,
     limit: usize,
     index_lock: &Arc<tokio::sync::RwLock<()>>,
+    guard: Option<&ProcessGuard>,
     mut on_log: F,
 ) -> Result<WingetSearchResponse, String>
 where
@@ -1352,7 +1481,10 @@ where
     let capped_limit = limit.clamp(1, MAX_SEARCH_LIMIT);
 
     match source {
-        WingetSource::Msstore => search_msstore_packages(curl_path, query, capped_limit).await,
+        WingetSource::Msstore => {
+            let _read_guard = index_lock.read().await;
+            search_msstore_packages(curl_path, workspace_dir, query, capped_limit, guard).await
+        }
         WingetSource::Winget => {
             let trimmed = query.trim().to_string();
             if trimmed.is_empty() && !force_refresh {
@@ -1397,6 +1529,7 @@ where
                     tar_path,
                     workspace_dir,
                     force_refresh,
+                    guard,
                     &mut on_log,
                 )
                 .await?
@@ -1512,9 +1645,78 @@ mod tests {
         );
         assert_eq!(validate_safe_archive_entry("index.db"), Some("index.db"));
         assert_eq!(validate_safe_archive_entry("../Public/index.db"), None);
+        assert_eq!(validate_safe_archive_entry("./Public/index.db"), None);
         assert_eq!(validate_safe_archive_entry("/Public/index.db"), None);
+        assert_eq!(validate_safe_archive_entry("-evil/index.db"), None);
+        assert_eq!(validate_safe_archive_entry("CON/index.db"), None);
+        assert_eq!(validate_safe_archive_entry("Public//index.db"), None);
+        assert_eq!(validate_safe_archive_entry("Public./index.db"), None);
         assert_eq!(validate_safe_archive_entry(r"C:\Public\index.db"), None);
         assert_eq!(validate_safe_archive_entry("Public/other.txt"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winsqlite_load_api_does_not_cache_errors_and_frees_invalid_module() {
+        let version_dll = crate::fs_utils::system_windows_dir()
+            .join("System32")
+            .join("version.dll");
+        let winsqlite_tool = crate::env::find_winsqlite3();
+        let dll_path = PathBuf::from(
+            winsqlite_tool
+                .path
+                .expect("System winsqlite3.dll must exist on Windows"),
+        );
+
+        winsqlite::probe_isolated_load_api_sequence(
+            Path::new(r"C:\NonExistent\missing_sqlite.dll"),
+            version_dll.is_file().then_some(version_dll.as_path()),
+            &dll_path,
+        );
+    }
+
+    #[test]
+    fn validates_extracted_sqlite_intermediate_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "isocraft_winget_extract_check_{}_{}",
+            std::process::id(),
+            next_nonce()
+        ));
+        let extract_root = dir.join("extract");
+        let public_dir = extract_root.join("Public");
+        fs::create_dir_all(&public_dir).unwrap();
+
+        let valid_db = public_dir.join("index.db");
+        fs::write(&valid_db, SQLITE_MAGIC).unwrap();
+        assert!(validate_extracted_sqlite_no_reparse(&extract_root, &valid_db).is_ok());
+
+        #[cfg(windows)]
+        {
+            let outside_dir = dir.join("outside");
+            fs::create_dir_all(&outside_dir).unwrap();
+            fs::write(outside_dir.join("index.db"), SQLITE_MAGIC).unwrap();
+            let junction_dir = extract_root.join("Escape");
+            let mklink_ok = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction_dir.to_string_lossy(),
+                    &outside_dir.to_string_lossy(),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if mklink_ok {
+                let via_junction = junction_dir.join("index.db");
+                assert!(
+                    validate_extracted_sqlite_no_reparse(&extract_root, &via_junction).is_err()
+                );
+                let _ = fs::remove_dir(&junction_dir);
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]

@@ -434,6 +434,129 @@ pub fn is_unc_or_device_path(path: &Path) -> bool {
     false
 }
 
+/// Atomically replaces `dst` with regular file `src` (`MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` and sharing-violation retries on Windows),
+/// rejecting UNC/device paths and symbolic links / reparse points on `src`, `dst`, and `dst.parent()`.
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    if is_unc_or_device_path(src) {
+        return Err(format!(
+            "Refusing atomic replace from UNC or device path '{}'.",
+            src.display()
+        ));
+    }
+    if is_unc_or_device_path(dst) {
+        return Err(format!(
+            "Refusing atomic replace to UNC or device path '{}'.",
+            dst.display()
+        ));
+    }
+
+    let src_meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("Failed inspecting source file '{}': {e}", src.display()))?;
+    if is_symlink_or_reparse(&src_meta) {
+        return Err(format!(
+            "Refusing atomic replace from symlink or reparse point '{}'.",
+            src.display()
+        ));
+    }
+    if !src_meta.is_file() {
+        return Err(format!(
+            "Atomic replace source '{}' is not a regular file.",
+            src.display()
+        ));
+    }
+
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Ok(pmeta) = fs::symlink_metadata(parent) {
+        if is_symlink_or_reparse(&pmeta) {
+            return Err(format!(
+                "Refusing to write inside symlink or reparse directory '{}'.",
+                parent.display()
+            ));
+        }
+        if !pmeta.is_dir() {
+            return Err(format!(
+                "Destination parent '{}' is not a directory.",
+                parent.display()
+            ));
+        }
+    }
+
+    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        if is_symlink_or_reparse(&dst_meta) {
+            return Err(format!(
+                "Refusing to overwrite symlink or reparse point at '{}'.",
+                dst.display()
+            ));
+        }
+        if !dst_meta.is_file() {
+            return Err(format!(
+                "Refusing to overwrite non-file destination '{}'.",
+                dst.display()
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        use windows::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        use windows::core::PCWSTR;
+
+        let src_w: Vec<u16> = src
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = dst
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        const RETRY_DELAYS_MS: [u64; 4] = [10, 20, 40, 80];
+        let mut attempt = 0usize;
+        loop {
+            let res = unsafe {
+                MoveFileExW(
+                    PCWSTR(src_w.as_ptr()),
+                    PCWSTR(dst_w.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            match res {
+                Ok(()) => break,
+                Err(e) => {
+                    let code = e.code();
+                    let retryable = code == ERROR_SHARING_VIOLATION.to_hresult()
+                        || code == ERROR_ACCESS_DENIED.to_hresult();
+                    if retryable && attempt < RETRY_DELAYS_MS.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            RETRY_DELAYS_MS[attempt],
+                        ));
+                        attempt += 1;
+                        continue;
+                    }
+                    return Err(format!("Failed replacing '{}': {e}", dst.display()));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst).map_err(|e| format!("Failed replacing '{}': {e}", dst.display()))?;
+    }
+
+    Ok(())
+}
+
 /// Atomically writes `data` to `path` via a sibling temporary file, fsync, and atomic replace,
 /// rejecting symbolic links / reparse points on both the destination and its parent directory.
 pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
@@ -504,62 +627,9 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
         }
     }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
-        use windows::Win32::Storage::FileSystem::{
-            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-        };
-        use windows::core::PCWSTR;
-
-        let src_w: Vec<u16> = tmp_path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let dst_w: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-
-        const RETRY_DELAYS_MS: [u64; 4] = [10, 20, 40, 80];
-        let mut attempt = 0usize;
-        loop {
-            let res = unsafe {
-                MoveFileExW(
-                    PCWSTR(src_w.as_ptr()),
-                    PCWSTR(dst_w.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            };
-            match res {
-                Ok(()) => break,
-                Err(e) => {
-                    let code = e.code();
-                    let retryable = code == ERROR_SHARING_VIOLATION.to_hresult()
-                        || code == ERROR_ACCESS_DENIED.to_hresult();
-                    if retryable && attempt < RETRY_DELAYS_MS.len() {
-                        std::thread::sleep(std::time::Duration::from_millis(
-                            RETRY_DELAYS_MS[attempt],
-                        ));
-                        attempt += 1;
-                        continue;
-                    }
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(format!("Failed replacing '{}': {e}", path.display()));
-                }
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Failed replacing '{}': {e}", path.display()));
-        }
+    if let Err(e) = replace_file_atomic(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
 
     Ok(())
@@ -1078,6 +1148,49 @@ mod tests {
             assert_eq!(attrs & mask, 0);
             fs::write(&target, b"new").unwrap();
             assert_eq!(fs::read(&target).unwrap(), b"new");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_file_atomic_overwrites_existing_and_rejects_reparse() {
+        let dir = make_temp_dir("replace_atomic");
+        let src = dir.join("stage.part");
+        let dst = dir.join("final.msu");
+
+        fs::write(&src, b"new-payload").unwrap();
+        fs::write(&dst, b"old-payload").unwrap();
+        replace_file_atomic(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"new-payload");
+
+        let sub_dir = dir.join("subdir");
+        fs::create_dir(&sub_dir).unwrap();
+        fs::write(&src, b"x").unwrap();
+        assert!(replace_file_atomic(&src, &sub_dir).is_err());
+
+        #[cfg(windows)]
+        {
+            let target_dir = dir.join("junction_target");
+            let dst_junction = dir.join("dst_junction");
+            fs::create_dir_all(&target_dir).unwrap();
+            let mklink_ok = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &dst_junction.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if mklink_ok {
+                let err = replace_file_atomic(&src, &dst_junction).unwrap_err();
+                assert!(err.contains("symlink or reparse point"));
+                let _ = fs::remove_dir(&dst_junction);
+            }
         }
 
         let _ = fs::remove_dir_all(&dir);

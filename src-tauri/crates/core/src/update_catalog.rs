@@ -1,11 +1,18 @@
-use crate::fs_utils::{is_symlink_or_reparse, is_windows_reserved_name};
-use crate::process::{ProcessGuard, run_tracked_command};
+use crate::fs_utils::{is_symlink_or_reparse, is_windows_reserved_name, replace_file_atomic};
+use crate::http::{
+    HttpsError, PostBody, TempPathGuard, https_download_to_file, https_fetch_bounded,
+};
+use crate::process::ProcessGuard;
 use crate::updates::{UpdateScanInfo, inspect_update_path, is_update_file};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub use crate::http::{extract_redirect_location, is_allowed_microsoft_host, resolve_redirect_url};
+
+static DOWNLOAD_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,45 +206,71 @@ fn strip_html_tags_and_collapse(html: &str) -> String {
 }
 
 fn extract_attr_value<'a>(tag_attrs: &'a str, attr_name: &str) -> Option<&'a str> {
-    let lower = tag_attrs.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut from = 0usize;
-    while let Some(pos) = lower[from..].find(attr_name) {
-        let start = from + pos;
-        let prev_ok = start == 0 || bytes[start - 1].is_ascii_whitespace();
-        let mut cursor = start + attr_name.len();
-        if prev_ok {
+    let bytes = tag_attrs.as_bytes();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        while cursor < bytes.len() && (bytes[cursor].is_ascii_whitespace() || bytes[cursor] == b'/')
+        {
+            cursor += 1;
+        }
+        if cursor >= bytes.len() || bytes[cursor] == b'>' {
+            break;
+        }
+
+        let name_start = cursor;
+        while cursor < bytes.len()
+            && !bytes[cursor].is_ascii_whitespace()
+            && !matches!(bytes[cursor], b'=' | b'>' | b'/')
+        {
+            cursor += 1;
+        }
+        let name = &tag_attrs[name_start..cursor];
+        if name.is_empty() {
+            cursor += 1;
+            continue;
+        }
+
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+
+        if cursor < bytes.len() && bytes[cursor] == b'=' {
+            cursor += 1;
             while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
                 cursor += 1;
             }
-            if cursor < bytes.len() && bytes[cursor] == b'=' {
-                cursor += 1;
-                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
-                    cursor += 1;
-                }
-                if cursor < bytes.len() {
-                    let quote = bytes[cursor];
-                    if quote == b'"' || quote == b'\'' {
-                        let val_start = cursor + 1;
-                        if let Some(rel_end) = tag_attrs[val_start..].find(quote as char) {
-                            return Some(&tag_attrs[val_start..val_start + rel_end]);
-                        }
+            let value = if cursor < bytes.len() {
+                let quote = bytes[cursor];
+                if quote == b'"' || quote == b'\'' {
+                    let val_start = cursor + 1;
+                    if let Some(rel_end) = tag_attrs[val_start..].find(quote as char) {
+                        cursor = val_start + rel_end + 1;
+                        &tag_attrs[val_start..val_start + rel_end]
                     } else {
-                        let val_start = cursor;
-                        let mut val_end = val_start;
-                        while val_end < bytes.len()
-                            && !bytes[val_end].is_ascii_whitespace()
-                            && bytes[val_end] != b'>'
-                        {
-                            val_end += 1;
-                        }
-                        return Some(&tag_attrs[val_start..val_end]);
+                        cursor = bytes.len();
+                        &tag_attrs[val_start..]
                     }
+                } else {
+                    let val_start = cursor;
+                    while cursor < bytes.len()
+                        && !bytes[cursor].is_ascii_whitespace()
+                        && bytes[cursor] != b'>'
+                    {
+                        cursor += 1;
+                    }
+                    &tag_attrs[val_start..cursor]
                 }
+            } else {
+                ""
+            };
+
+            if name.eq_ignore_ascii_case(attr_name) {
+                return Some(value);
             }
         }
-        from = start + attr_name.len();
     }
+
     None
 }
 
@@ -290,26 +323,62 @@ fn extract_span_by_id_suffix<'a>(cell_html: &'a str, suffix_lower: &str) -> Opti
 }
 
 fn parse_human_size_bytes(size_text: &str) -> u64 {
-    let normalized = size_text.replace(',', "").to_ascii_uppercase();
-    let mut parts = normalized.split_whitespace();
-    let Some(num_str) = parts.next() else {
+    let trimmed = size_text.trim();
+    let num_end = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || matches!(b, b'.' | b','))
+        .count();
+    let num_raw = &trimmed[..num_end];
+    if num_raw.is_empty() || !num_raw.bytes().any(|b| b.is_ascii_digit()) {
         return 0;
+    }
+
+    let normalized_num = if num_raw.contains('.') && num_raw.contains(',') {
+        num_raw.replace(',', "")
+    } else if num_raw.contains(',') {
+        let parts: Vec<&str> = num_raw.split(',').collect();
+        if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() && parts[1].len() != 3 {
+            format!("{}.{}", parts[0], parts[1])
+        } else {
+            num_raw.replace(',', "")
+        }
+    } else {
+        num_raw.to_string()
     };
-    let Ok(val) = num_str.parse::<f64>() else {
+
+    let Ok(val) = normalized_num.parse::<f64>() else {
         return 0;
     };
     if !val.is_finite() || val <= 0.0 {
         return 0;
     }
-    let unit = parts.next().unwrap_or("B");
-    let mult = match unit {
+
+    let unit_raw = trimmed[num_end..].trim();
+    let unit = if unit_raw.is_empty() {
+        "B".to_string()
+    } else {
+        unit_raw
+            .split_whitespace()
+            .next()
+            .unwrap_or("B")
+            .to_ascii_uppercase()
+    };
+
+    let mult = match unit.as_str() {
+        "TB" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
         "MB" | "MIB" => 1024.0 * 1024.0,
         "KB" | "KIB" => 1024.0,
-        "B" => 1.0,
+        "B" | "BYTE" | "BYTES" => 1.0,
         _ => return 0,
     };
-    (val * mult) as u64
+
+    let total = (val * mult).round();
+    const U64_UPPER_BOUND: f64 = 18_446_744_073_709_551_616.0;
+    if !total.is_finite() || total <= 0.0 || total >= U64_UPPER_BOUND {
+        return 0;
+    }
+    total as u64
 }
 
 fn extract_td_cells<'a>(row_html: &'a str, guid_lower: &str) -> [Option<&'a str>; 7] {
@@ -463,83 +532,6 @@ pub fn parse_catalog_search_html(html: &str, only_win11_x64: bool) -> Vec<Catalo
     entries
 }
 
-pub fn is_allowed_microsoft_host(url: &str) -> bool {
-    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return false;
-    }
-    let lower = url.to_ascii_lowercase();
-    let Some(after_scheme) = lower.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
-        return false;
-    }
-    let host = if let Some((h, port_str)) = authority.split_once(':') {
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        let Ok(port) = port_str.parse::<u16>() else {
-            return false;
-        };
-        if port != 443 {
-            return false;
-        }
-        h
-    } else {
-        authority
-    };
-    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
-        return false;
-    }
-    host == "microsoft.com"
-        || host.ends_with(".microsoft.com")
-        || host == "windowsupdate.com"
-        || host.ends_with(".windowsupdate.com")
-}
-
-pub fn extract_redirect_location(headers: &str) -> Option<String> {
-    let mut last_location: Option<String> = None;
-    for line in headers.lines() {
-        let trimmed = line.trim();
-        if trimmed
-            .get(..9)
-            .is_some_and(|p| p.eq_ignore_ascii_case("location:"))
-        {
-            let val = trimmed[9..].trim();
-            if !val.is_empty() {
-                last_location = Some(val.to_string());
-            }
-        }
-    }
-    last_location
-}
-
-pub fn resolve_redirect_url(current_url: &str, location: &str) -> Option<String> {
-    let loc = location.trim();
-    if loc.is_empty() || loc.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return None;
-    }
-    if loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://") {
-        return Some(loc.to_string());
-    }
-    if loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://") {
-        return Some(format!("https://{}", &loc[7..]));
-    }
-    let after_scheme = current_url.strip_prefix("https://")?;
-    let authority = after_scheme.split(['/', '?', '#']).next()?;
-    if let Some(rest) = loc.strip_prefix("//") {
-        return Some(format!("https://{rest}"));
-    }
-    if loc.starts_with('/') {
-        return Some(format!("https://{authority}{loc}"));
-    }
-    let path_end = current_url.find(['?', '#']).unwrap_or(current_url.len());
-    let base_no_query = &current_url[..path_end];
-    let dir_end = base_no_query.rfind('/').unwrap_or(base_no_query.len());
-    Some(format!("{}/{loc}", &base_no_query[..dir_end]))
-}
-
 fn percent_decode_utf8(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -680,34 +672,26 @@ fn encode_url_component(input: &str) -> String {
     out
 }
 
-fn parse_content_length_from_bytes(bytes: &[u8]) -> Option<u64> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut found: Option<u64> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed
-            .get(..15)
-            .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"))
-            && let Ok(len) = trimmed[15..].trim().parse::<u64>()
-            && len > 0
-        {
-            found = Some(len);
+const CATALOG_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+const MAX_CATALOG_HTML_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
+const MAX_UPDATE_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB
+
+fn deduplicate_download_filename(base: &str, used_lower: &mut HashSet<String>) -> String {
+    if used_lower.insert(base.to_ascii_lowercase()) {
+        return base.to_string();
+    }
+    let (stem, ext) = match base.rfind('.') {
+        Some(idx) => (&base[..idx], &base[idx..]),
+        None => (base, ""),
+    };
+    for counter in 2usize.. {
+        let candidate = format!("{stem}_{counter}{ext}");
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
         }
     }
-    found
+    unreachable!()
 }
-
-fn split_body_and_effective_url(stdout: &str) -> (&str, Option<&str>) {
-    let trimmed = stdout.trim_end_matches(['\r', '\n']);
-    match trimmed.rfind('\n') {
-        Some(idx) => (&trimmed[..idx], Some(trimmed[idx + 1..].trim())),
-        None => (trimmed, None),
-    }
-}
-
-const CATALOG_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
-const MAX_CATALOG_HTML_BYTES: &str = "10485760"; // 10 MiB
-const MAX_UPDATE_FILE_BYTES: &str = "4294967296"; // 4 GiB
 
 /// Queries Microsoft Update Catalog `Search.aspx` using `curl.exe`.
 pub async fn search_microsoft_catalog(
@@ -725,46 +709,27 @@ pub async fn search_microsoft_catalog(
         "https://www.catalog.update.microsoft.com/Search.aspx?q={}",
         encode_url_component(trimmed)
     );
-    let args = vec![
-        "-sS".to_string(),
-        "-L".to_string(),
-        "--max-redirs".to_string(),
-        "5".to_string(),
-        "--max-filesize".to_string(),
-        MAX_CATALOG_HTML_BYTES.to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--fail".to_string(),
-        "--max-time".to_string(),
-        "30".to_string(),
-        "-A".to_string(),
-        CATALOG_USER_AGENT.to_string(),
-        "-w".to_string(),
-        "\n%{url_effective}".to_string(),
-        url,
-    ];
+    let resp = https_fetch_bounded(
+        curl_path,
+        &url,
+        None,
+        &[],
+        Some(CATALOG_USER_AGENT),
+        15,
+        30,
+        MAX_CATALOG_HTML_BYTES,
+        guard,
+    )
+    .await
+    .map_err(|e| match e {
+        HttpsError::CurlExit { exit_code, stderr } => {
+            format!("Microsoft Update Catalog search failed (exit {exit_code}): {stderr}")
+        }
+        other => other.into_message_with("Microsoft Update Catalog search failed"),
+    })?;
 
-    let out = run_tracked_command(&curl_path.to_string_lossy(), &args, None, guard, |_| {}).await?;
-    if out.exit_code != 0 {
-        return Err(format!(
-            "Microsoft Update Catalog search failed (exit {}): {}",
-            out.exit_code,
-            out.stderr.trim()
-        ));
-    }
-
-    let (body, eff_opt) = split_body_and_effective_url(&out.stdout);
-    if let Some(eff) = eff_opt
-        && !is_allowed_microsoft_host(eff)
-    {
-        return Err(format!(
-            "Blocked download redirect to untrusted host: '{eff}'."
-        ));
-    }
-
-    Ok(parse_catalog_search_html(body, only_win11_x64))
+    let body = String::from_utf8_lossy(&resp.body);
+    Ok(parse_catalog_search_html(&body, only_win11_x64))
 }
 
 /// Resolves direct `.msu`/`.cab` download URLs for a catalog update GUID via `DownloadDialog.aspx`.
@@ -777,112 +742,37 @@ pub async fn resolve_catalog_download_urls(
     let form_body = format!(
         "updateIDs=[{{\"size\":0,\"languages\":\"\",\"uidInfo\":\"{guid}\",\"updateID\":\"{guid}\"}}]"
     );
-    let args = vec![
-        "-sS".to_string(),
-        "-L".to_string(),
-        "--max-redirs".to_string(),
-        "5".to_string(),
-        "--max-filesize".to_string(),
-        MAX_CATALOG_HTML_BYTES.to_string(),
-        "--proto".to_string(),
-        "=https".to_string(),
-        "--proto-redir".to_string(),
-        "=https".to_string(),
-        "--fail".to_string(),
-        "--max-time".to_string(),
-        "30".to_string(),
-        "-A".to_string(),
-        CATALOG_USER_AGENT.to_string(),
-        "-w".to_string(),
-        "\n%{url_effective}".to_string(),
-        "-X".to_string(),
-        "POST".to_string(),
-        "--data-urlencode".to_string(),
-        form_body,
-        "https://www.catalog.update.microsoft.com/DownloadDialog.aspx".to_string(),
-    ];
+    let resp = https_fetch_bounded(
+        curl_path,
+        "https://www.catalog.update.microsoft.com/DownloadDialog.aspx",
+        Some(PostBody::UrlEncoded(form_body)),
+        &[],
+        Some(CATALOG_USER_AGENT),
+        15,
+        30,
+        MAX_CATALOG_HTML_BYTES,
+        guard,
+    )
+    .await
+    .map_err(|e| match e {
+        HttpsError::CurlExit { exit_code, stderr } => {
+            format!(
+                "Failed resolving catalog download links for {guid} (exit {exit_code}): {stderr}"
+            )
+        }
+        other => other.into_message_with(&format!(
+            "Failed resolving catalog download links for {guid}"
+        )),
+    })?;
 
-    let out = run_tracked_command(&curl_path.to_string_lossy(), &args, None, guard, |_| {}).await?;
-    if out.exit_code != 0 {
-        return Err(format!(
-            "Failed resolving catalog download links for {guid} (exit {}): {}",
-            out.exit_code,
-            out.stderr.trim()
-        ));
-    }
-
-    let (body, eff_opt) = split_body_and_effective_url(&out.stdout);
-    if let Some(eff) = eff_opt
-        && !is_allowed_microsoft_host(eff)
-    {
-        return Err(format!(
-            "Blocked download redirect to untrusted host: '{eff}'."
-        ));
-    }
-
-    let urls = parse_download_dialog_html(body);
+    let body = String::from_utf8_lossy(&resp.body);
+    let urls = parse_download_dialog_html(&body);
     if urls.is_empty() {
         return Err(format!(
             "No downloadable .msu or .cab links were returned by Microsoft Update Catalog for {guid}."
         ));
     }
     Ok(urls)
-}
-
-async fn resolve_safe_download_url(
-    curl_path: &Path,
-    initial_url: &str,
-    guard: Option<&ProcessGuard>,
-) -> Result<String, String> {
-    if !is_allowed_microsoft_host(initial_url) {
-        return Err(format!(
-            "Blocked download redirect to untrusted host: '{initial_url}'."
-        ));
-    }
-    let mut current = initial_url.to_string();
-    for _hop in 0..5 {
-        let args = vec![
-            "-sS".to_string(),
-            "-I".to_string(),
-            "--proto".to_string(),
-            "=https".to_string(),
-            "--connect-timeout".to_string(),
-            "30".to_string(),
-            "--max-time".to_string(),
-            "30".to_string(),
-            "-A".to_string(),
-            CATALOG_USER_AGENT.to_string(),
-            "-w".to_string(),
-            "\n%{http_code}".to_string(),
-            current.clone(),
-        ];
-        let out =
-            run_tracked_command(&curl_path.to_string_lossy(), &args, None, guard, |_| {}).await?;
-        if out.exit_code != 0 {
-            // If HEAD is rejected or fails transiently without redirect, fall back to direct GET without -L
-            return Ok(current);
-        }
-        let (headers, code_opt) = split_body_and_effective_url(&out.stdout);
-        let status = code_opt.and_then(|c| c.parse::<u16>().ok()).unwrap_or(200);
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
-            let loc = extract_redirect_location(headers).ok_or_else(|| {
-                format!("HTTP {status} redirect missing Location header from '{current}'.")
-            })?;
-            let next = resolve_redirect_url(&current, &loc)
-                .ok_or_else(|| format!("Blocked download redirect to untrusted host: '{loc}'."))?;
-            if !is_allowed_microsoft_host(&next) {
-                return Err(format!(
-                    "Blocked download redirect to untrusted host: '{next}'."
-                ));
-            }
-            current = next;
-            continue;
-        }
-        return Ok(current);
-    }
-    Err(format!(
-        "Too many redirects resolving download URL '{initial_url}'."
-    ))
 }
 
 /// Downloads all `.msu`/`.cab` files belonging to a catalog update into `<workspace_dir>\downloads\updates`.
@@ -936,6 +826,7 @@ where
     ));
 
     let mut downloaded_files = Vec::with_capacity(total_files);
+    let mut used_filenames: HashSet<String> = HashSet::new();
 
     for (idx, url) in urls.iter().enumerate() {
         if let Some(g) = guard
@@ -944,11 +835,14 @@ where
             return Err("Operation cancelled by user.".to_string());
         }
 
-        let file_name = sanitize_download_filename(url)?;
+        let base_name = sanitize_download_filename(url)?;
+        let file_name = deduplicate_download_filename(&base_name, &mut used_filenames);
         let file_index = idx + 1;
+        let pid = std::process::id();
+        let nonce = DOWNLOAD_NONCE.fetch_add(1, Ordering::Relaxed);
         let final_path = target_dir.join(&file_name);
-        let part_path = target_dir.join(format!("{file_name}.part"));
-        let hdr_path = target_dir.join(format!("{file_name}.hdr"));
+        let part_path = target_dir.join(format!(".{file_name}.{pid}.{nonce}.part"));
+        let hdr_path = target_dir.join(format!(".{file_name}.{pid}.{nonce}.hdr"));
 
         for candidate in [&final_path, &part_path, &hdr_path] {
             if let Ok(meta) = fs::symlink_metadata(candidate)
@@ -961,121 +855,56 @@ where
             }
         }
 
-        let _ = fs::remove_file(&part_path);
-        let _ = fs::remove_file(&hdr_path);
-
-        let safe_url = resolve_safe_download_url(curl_path, url, guard).await?;
+        let mut temp_guard = TempPathGuard::new();
+        temp_guard.track_file(part_path.clone());
+        temp_guard.track_file(hdr_path.clone());
 
         on_log(&format!(
             "Downloading [{file_index}/{total_files}] {file_name}..."
         ));
 
-        let args = vec![
-            "-sS".to_string(),
-            "--max-filesize".to_string(),
-            MAX_UPDATE_FILE_BYTES.to_string(),
-            "--proto".to_string(),
-            "=https".to_string(),
-            "--fail".to_string(),
-            "--connect-timeout".to_string(),
-            "30".to_string(),
-            "--speed-limit".to_string(),
-            "1024".to_string(),
-            "--speed-time".to_string(),
-            "60".to_string(),
-            "-A".to_string(),
-            CATALOG_USER_AGENT.to_string(),
-            "-w".to_string(),
-            "\n%{url_effective}".to_string(),
-            "-D".to_string(),
-            hdr_path.to_string_lossy().to_string(),
-            "-o".to_string(),
-            part_path.to_string_lossy().to_string(),
-            safe_url.clone(),
-        ];
-
-        let curl_str = curl_path.to_string_lossy().to_string();
-        let mut cmd_fut =
-            std::pin::pin!(run_tracked_command(&curl_str, &args, None, guard, |_| {},));
-        let mut interval = tokio::time::interval(Duration::from_millis(180));
-
-        let cmd_res = loop {
-            tokio::select! {
-                res = &mut cmd_fut => break res,
-                _ = interval.tick() => {
-                    let downloaded = tokio::fs::metadata(&part_path).await.map(|m| m.len()).unwrap_or(0);
-                    let hdr_len = tokio::fs::read(&hdr_path)
-                        .await
-                        .ok()
-                        .and_then(|b| parse_content_length_from_bytes(&b));
-                    let total_bytes = hdr_len.unwrap_or(
-                        if total_files == 1 {
-                            expected_size_bytes
-                        } else {
-                            0
-                        },
-                    );
-                    let percent = if total_bytes > 0 {
-                        ((downloaded as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.9) as f32
-                    } else {
-                        0.0
-                    };
-                    on_progress(CatalogDownloadProgress {
-                        update_id: guid.clone(),
-                        file_name: file_name.clone(),
-                        file_index,
-                        total_files,
-                        downloaded_bytes: downloaded,
-                        total_bytes,
-                        percent,
-                    });
-                }
+        let guid_prog = guid.clone();
+        let file_name_prog = file_name.clone();
+        https_download_to_file(
+            curl_path,
+            url,
+            &part_path,
+            &hdr_path,
+            MAX_UPDATE_FILE_BYTES,
+            Some(CATALOG_USER_AGENT),
+            30,
+            None,
+            Some((1024, 60)),
+            guard,
+            |downloaded, hdr_len| {
+                let total_bytes = hdr_len.unwrap_or(if total_files == 1 {
+                    expected_size_bytes
+                } else {
+                    0
+                });
+                let percent = if total_bytes > 0 {
+                    ((downloaded as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.9) as f32
+                } else {
+                    0.0
+                };
+                on_progress(CatalogDownloadProgress {
+                    update_id: guid_prog.clone(),
+                    file_name: file_name_prog.clone(),
+                    file_index,
+                    total_files,
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                    percent,
+                });
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            HttpsError::CurlExit { exit_code, stderr } => {
+                format!("Failed downloading '{file_name}' (exit {exit_code}): {stderr}")
             }
-        };
-
-        let out = match cmd_res {
-            Ok(o) => o,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                let _ = tokio::fs::remove_file(&hdr_path).await;
-                return Err(e);
-            }
-        };
-
-        if let Some(g) = guard
-            && g.is_cancel_requested()
-        {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let _ = tokio::fs::remove_file(&hdr_path).await;
-            return Err("Operation cancelled by user.".to_string());
-        }
-
-        if out.exit_code != 0 {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let _ = tokio::fs::remove_file(&hdr_path).await;
-            return Err(format!(
-                "Failed downloading '{file_name}' (exit {}): {}",
-                out.exit_code,
-                out.stderr.trim()
-            ));
-        }
-
-        let effective_url = out
-            .stdout
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .map(|l| l.trim())
-            .unwrap_or(safe_url.as_str());
-        if !is_allowed_microsoft_host(effective_url) {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let _ = tokio::fs::remove_file(&hdr_path).await;
-            return Err(format!(
-                "Blocked download redirect to untrusted host: '{effective_url}'."
-            ));
-        }
-
-        let _ = tokio::fs::remove_file(&hdr_path).await;
+            other => other.into_message_with(&format!("Failed downloading '{file_name}'")),
+        })?;
 
         #[cfg(windows)]
         {
@@ -1086,26 +915,29 @@ where
             .await
             .unwrap_or(false);
             if !sig_ok {
-                let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(format!(
                     "Downloaded update '{file_name}' failed Microsoft Authenticode signature verification."
                 ));
             }
         }
 
-        if final_path.exists() {
-            let _ = tokio::fs::remove_file(&final_path).await;
-        }
-        tokio::fs::rename(&part_path, &final_path)
+        let part_move = part_path.clone();
+        let final_move = final_path.clone();
+        tokio::task::spawn_blocking(move || replace_file_atomic(&part_move, &final_move))
             .await
             .map_err(|e| {
-                let p_clone = part_path.clone();
-                let _ = std::fs::remove_file(p_clone);
+                format!(
+                    "Failed saving downloaded update '{}': {e}",
+                    final_path.display()
+                )
+            })?
+            .map_err(|e| {
                 format!(
                     "Failed saving downloaded update '{}': {e}",
                     final_path.display()
                 )
             })?;
+        temp_guard.disarm_file(&part_path);
 
         let scan = inspect_update_path(&final_path)?;
         on_progress(CatalogDownloadProgress {
@@ -1368,6 +1200,44 @@ mod tests {
                 "https://evil.com/\nfoo"
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn extracts_attributes_without_matching_inside_other_quoted_values() {
+        let attrs = r#" data-info="id=fake id='also_fake'" disabled class=row-cls ID = 'real-id' "#;
+        assert_eq!(extract_attr_value(attrs, "id"), Some("real-id"));
+        assert_eq!(extract_attr_value(attrs, "class"), Some("row-cls"));
+        assert_eq!(
+            extract_attr_value(attrs, "data-info"),
+            Some("id=fake id='also_fake'")
+        );
+        assert_eq!(extract_attr_value(attrs, "disabled"), None);
+    }
+
+    #[test]
+    fn parses_human_sizes_including_no_space_commas_and_overflow() {
+        assert_eq!(parse_human_size_bytes("512MB"), 512 * 1024 * 1024);
+        assert_eq!(parse_human_size_bytes("654,2 MB"), 685_978_419);
+        assert_eq!(parse_human_size_bytes("1,024.5 MB"), 1_074_266_112);
+        assert_eq!(parse_human_size_bytes("1,024 KB"), 1024 * 1024);
+        assert_eq!(parse_human_size_bytes("1.5 GB"), 1_610_612_736);
+        assert_eq!(parse_human_size_bytes("100 bytes"), 100);
+        assert_eq!(parse_human_size_bytes("1e300 GB"), 0);
+        assert_eq!(parse_human_size_bytes("99999999999999999999 GB"), 0);
+    }
+
+    #[test]
+    fn deduplicates_download_filenames_case_insensitively() {
+        let mut used = HashSet::new();
+        assert_eq!(deduplicate_download_filename("kb.msu", &mut used), "kb.msu");
+        assert_eq!(
+            deduplicate_download_filename("KB.MSU", &mut used),
+            "KB_2.MSU"
+        );
+        assert_eq!(
+            deduplicate_download_filename("kb.msu", &mut used),
+            "kb_3.msu"
         );
     }
 }
