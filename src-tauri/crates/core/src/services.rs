@@ -1,6 +1,7 @@
+use crate::fs_utils::is_windows_reserved_name;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Component, Path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -363,11 +364,23 @@ pub fn classify_service_base(name: &str) -> ServiceClassificationRule {
 
 /// Recomputes `risk_level`, `category`, `is_locked_critical`, `protection_reason`,
 /// and reverse dependency graph (`required_by`) across all services.
-/// Automatically upgrades non-critical services depended on by a `Critical` service to `High`.
+/// Resolves SCM group dependencies (`+GroupName`) into member services and
+/// automatically upgrades non-critical services depended on by a `Critical` service to `High`.
 pub fn reclassify_services(services: &mut [WindowsServiceInfo]) {
     let mut lower_to_canonical: HashMap<String, String> = HashMap::with_capacity(services.len());
+    let mut group_to_services: HashMap<String, Vec<String>> = HashMap::new();
+    let mut group_lower_to_canonical: HashMap<String, String> = HashMap::new();
     for svc in services.iter() {
-        lower_to_canonical.insert(svc.name.to_ascii_lowercase(), svc.name.clone());
+        let svc_low = svc.name.to_ascii_lowercase();
+        lower_to_canonical.insert(svc_low.clone(), svc.name.clone());
+        let g = svc.group.trim();
+        if !g.is_empty() {
+            let g_low = g.to_ascii_lowercase();
+            group_lower_to_canonical
+                .entry(g_low.clone())
+                .or_insert_with(|| g.to_string());
+            group_to_services.entry(g_low).or_default().push(svc_low);
+        }
     }
 
     let mut rev_map: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -383,44 +396,85 @@ pub fn reclassify_services(services: &mut [WindowsServiceInfo]) {
         let self_low = svc.name.to_ascii_lowercase();
         let mut norm_deps: Vec<String> = Vec::new();
         let mut seen_deps: HashSet<String> = HashSet::new();
+        let mut resolved_deps: Vec<String> = Vec::new();
+        let mut seen_resolved: HashSet<String> = HashSet::new();
+
         for dep in &svc.depends_on {
             let trimmed = dep.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let dep_low = trimmed.to_ascii_lowercase();
-            if dep_low == self_low || !seen_deps.insert(dep_low.clone()) {
-                continue;
-            }
-            let canonical_dep = lower_to_canonical
-                .get(&dep_low)
-                .cloned()
-                .unwrap_or_else(|| trimmed.to_string());
-            norm_deps.push(canonical_dep);
-            if lower_to_canonical.contains_key(&dep_low) {
-                rev_map.entry(dep_low).or_default().insert(svc.name.clone());
+            if let Some(raw_group) = trimmed.strip_prefix('+') {
+                let group_trimmed = raw_group.trim();
+                if group_trimmed.is_empty() {
+                    continue;
+                }
+                let group_low = group_trimmed.to_ascii_lowercase();
+                if !seen_deps.insert(format!("+{group_low}")) {
+                    continue;
+                }
+                let canonical_group = group_lower_to_canonical
+                    .get(&group_low)
+                    .map(String::as_str)
+                    .unwrap_or(group_trimmed);
+                norm_deps.push(format!("+{canonical_group}"));
+                if let Some(members) = group_to_services.get(&group_low) {
+                    for member_low in members {
+                        if member_low == &self_low {
+                            continue;
+                        }
+                        rev_map
+                            .entry(member_low.clone())
+                            .or_default()
+                            .insert(svc.name.clone());
+                        if seen_resolved.insert(member_low.clone()) {
+                            resolved_deps.push(member_low.clone());
+                        }
+                    }
+                }
+            } else {
+                let dep_low = trimmed.to_ascii_lowercase();
+                if dep_low == self_low || !seen_deps.insert(dep_low.clone()) {
+                    continue;
+                }
+                let canonical_dep = lower_to_canonical
+                    .get(&dep_low)
+                    .cloned()
+                    .unwrap_or_else(|| trimmed.to_string());
+                norm_deps.push(canonical_dep);
+                if lower_to_canonical.contains_key(&dep_low) {
+                    rev_map
+                        .entry(dep_low.clone())
+                        .or_default()
+                        .insert(svc.name.clone());
+                    if seen_resolved.insert(dep_low.clone()) {
+                        resolved_deps.push(dep_low);
+                    }
+                }
             }
         }
-        svc.depends_on = norm_deps.clone();
-        deps_map.insert(self_low, norm_deps);
+        svc.depends_on = norm_deps;
+        deps_map.insert(self_low, resolved_deps);
     }
 
-    // BFS from every Critical service down `depends_on` edges
+    // BFS from every Critical service down `depends_on` (including resolved `+GroupName`) edges
+    let mut visited: HashSet<String> = HashSet::new();
     let mut required_by_critical: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     for svc in services.iter() {
         if svc.is_locked_critical {
-            queue.push_back(svc.name.to_ascii_lowercase());
+            let low = svc.name.to_ascii_lowercase();
+            if visited.insert(low.clone()) {
+                queue.push_back(low);
+            }
         }
     }
     while let Some(cur) = queue.pop_front() {
         if let Some(deps) = deps_map.get(&cur) {
-            for dep in deps {
-                let dep_low = dep.to_ascii_lowercase();
-                if lower_to_canonical.contains_key(&dep_low)
-                    && required_by_critical.insert(dep_low.clone())
-                {
-                    queue.push_back(dep_low);
+            for dep_low in deps {
+                if lower_to_canonical.contains_key(dep_low) && visited.insert(dep_low.clone()) {
+                    required_by_critical.insert(dep_low.clone());
+                    queue.push_back(dep_low.clone());
                 }
             }
         }
@@ -460,11 +514,34 @@ pub fn reclassify_services(services: &mut [WindowsServiceInfo]) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IndirectStringKind {
     Plain(String),
-    Resource { file_path: String, resource_id: u32 },
+    Resource {
+        file_path: String,
+        resource_id: u32,
+        fallback: Option<String>,
+    },
+}
+
+fn split_indirect_spec_and_fallback(without_at: &str) -> (&str, Option<&str>) {
+    if let Some(after_open) = without_at.strip_prefix('"')
+        && let Some(rel_end) = after_open.find('"')
+    {
+        let after_quote_idx = 1 + rel_end + 1;
+        if let Some(semi_rel) = without_at[after_quote_idx..].find(';') {
+            let split_idx = after_quote_idx + semi_rel;
+            return (&without_at[..split_idx], Some(&without_at[split_idx + 1..]));
+        }
+        return (without_at, None);
+    }
+
+    match without_at.split_once(';') {
+        Some((spec, fb)) => (spec, Some(fb)),
+        None => (without_at, None),
+    }
 }
 
 /// Parses a Windows registry indirect resource string such as:
 /// - `@%SystemRoot%\system32\spoolsv.exe,-1` -> `Resource`
+/// - `@%SystemRoot%\system32\foo.dll,-100;Fallback` -> `Resource { ..., fallback: Some("Fallback") }`
 /// - `@acpi.inf,%ACPI.SvcDesc%;Microsoft ACPI Driver` -> `Plain("Microsoft ACPI Driver")`
 /// - `Plain text` -> `Plain("Plain text")`
 pub fn parse_indirect_string(raw: &str) -> IndirectStringKind {
@@ -473,15 +550,14 @@ pub fn parse_indirect_string(raw: &str) -> IndirectStringKind {
         return IndirectStringKind::Plain(trimmed.to_string());
     };
 
-    if let Some((_, fallback)) = without_at.split_once(';') {
-        let clean = fallback.trim();
-        if !clean.is_empty() {
-            return IndirectStringKind::Plain(clean.to_string());
-        }
-    }
+    let (spec_part, fallback_opt) = split_indirect_spec_and_fallback(without_at);
+    let fallback = fallback_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
-    if let Some((path_part, id_part)) = without_at.rsplit_once(',') {
-        let id_clean = id_part.split(';').next().unwrap_or("").trim();
+    if let Some((path_part, id_part)) = spec_part.rsplit_once(',') {
+        let id_clean = id_part.trim();
         if let Ok(signed_id) = id_clean.parse::<i64>() {
             let abs_id = signed_id.unsigned_abs();
             if abs_id > 0 && abs_id <= u32::MAX as u64 {
@@ -490,22 +566,96 @@ pub fn parse_indirect_string(raw: &str) -> IndirectStringKind {
                     return IndirectStringKind::Resource {
                         file_path: clean_path,
                         resource_id: abs_id as u32,
+                        fallback,
                     };
                 }
             }
         }
     }
 
+    if let Some(clean_fallback) = fallback {
+        return IndirectStringKind::Plain(clean_fallback);
+    }
+
     IndirectStringKind::Plain(String::new())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn resolve_image_relative_segments(raw_win_path: &str) -> Option<Vec<String>> {
+    let trimmed = raw_win_path.trim().replace('/', "\\");
+    if trimmed.is_empty() || trimmed.starts_with("\\\\") {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let rel = if lower.starts_with("%systemroot%\\") {
+        format!("Windows\\{}", &trimmed["%systemroot%\\".len()..])
+    } else if lower == "%systemroot%" {
+        "Windows".to_string()
+    } else if lower.starts_with("\\systemroot\\") {
+        format!("Windows\\{}", &trimmed["\\systemroot\\".len()..])
+    } else if lower == "\\systemroot" {
+        "Windows".to_string()
+    } else if lower.starts_with("%windir%\\") {
+        format!("Windows\\{}", &trimmed["%windir%\\".len()..])
+    } else if lower == "%windir%" {
+        "Windows".to_string()
+    } else if lower.starts_with("%systemdrive%\\") {
+        trimmed["%systemdrive%\\".len()..].to_string()
+    } else if lower.starts_with("c:\\") {
+        trimmed[3..].to_string()
+    } else if trimmed.starts_with('\\') {
+        trimmed.trim_start_matches('\\').to_string()
+    } else if !trimmed.contains('\\') {
+        format!("Windows\\System32\\{trimmed}")
+    } else if lower.starts_with("system32\\") || lower.starts_with("syswow64\\") {
+        format!("Windows\\{trimmed}")
+    } else {
+        trimmed
+    };
+
+    // Ignore unresolved environment variables, drive letters/ADS, wildcards, and invalid filename chars.
+    if rel.contains('%')
+        || rel.contains(':')
+        || rel
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*') || c.is_control())
+    {
+        return None;
+    }
+
+    let mut stack: Vec<String> = Vec::new();
+    for comp in Path::new(&rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy().to_string();
+                if is_windows_reserved_name(&s) {
+                    return None;
+                }
+                stack.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack)
 }
 
 #[cfg(windows)]
 mod mui_win32 {
-    use super::{IndirectStringKind, parse_indirect_string};
+    use super::{IndirectStringKind, parse_indirect_string, resolve_image_relative_segments};
+    use crate::fs_utils::is_symlink_or_reparse;
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::fs;
-    use std::path::{Component, Path, PathBuf};
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
 
     const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
     const LOAD_LIBRARY_AS_IMAGE_RESOURCE: u32 = 0x0000_0020;
@@ -542,8 +692,11 @@ mod mui_win32 {
         }
     }
 
-    fn to_wide_null(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+    fn path_to_wide_null(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     fn is_lang_tag_dir(name: &str) -> bool {
@@ -557,18 +710,62 @@ mod mui_win32 {
             && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     }
 
-    fn discover_preferred_langs(mount_dir: &Path, preferred_lang: Option<&str>) -> Vec<String> {
+    /// Validates intermediate directories and the target file strictly below `mount_dir`
+    /// so symlinks or NTFS junctions cannot escape the mounted image. `mount_dir` itself
+    /// is not checked here because active DISM WIM mounts can carry `IO_REPARSE_TAG_WIM`.
+    pub(super) fn validate_relative_binary(
+        mount_dir: &Path,
+        rel_segments: &[String],
+    ) -> Option<PathBuf> {
+        let (file_seg, dir_segs) = rel_segments.split_last()?;
+        let mut cur = mount_dir.to_path_buf();
+        for dir_seg in dir_segs {
+            cur.push(dir_seg);
+            let meta = fs::symlink_metadata(&cur).ok()?;
+            if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                return None;
+            }
+        }
+        cur.push(file_seg);
+        let meta = fs::symlink_metadata(&cur).ok()?;
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            return None;
+        }
+        Some(cur)
+    }
+
+    pub(super) fn discover_preferred_langs(
+        mount_dir: &Path,
+        preferred_lang: Option<&str>,
+    ) -> Vec<String> {
+        let win_dir = mount_dir.join("Windows");
+        let Ok(win_meta) = fs::symlink_metadata(&win_dir) else {
+            return Vec::new();
+        };
+        if is_symlink_or_reparse(&win_meta) || !win_meta.is_dir() {
+            return Vec::new();
+        }
+
+        let sys32 = win_dir.join("System32");
+        let Ok(sys32_meta) = fs::symlink_metadata(&sys32) else {
+            return Vec::new();
+        };
+        if is_symlink_or_reparse(&sys32_meta) || !sys32_meta.is_dir() {
+            return Vec::new();
+        }
+
         let mut available: Vec<String> = Vec::new();
-        let sys32 = mount_dir.join("Windows").join("System32");
         if let Ok(entries) = fs::read_dir(&sys32) {
             for entry in entries.flatten() {
-                if let Ok(ft) = entry.file_type()
-                    && ft.is_dir()
-                {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if is_lang_tag_dir(&name) {
-                        available.push(name);
-                    }
+                let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if is_lang_tag_dir(&name) {
+                    available.push(name);
                 }
             }
         }
@@ -604,61 +801,10 @@ mod mui_win32 {
         ordered
     }
 
-    fn resolve_image_relative_path(mount_dir: &Path, raw_win_path: &str) -> Option<PathBuf> {
-        let trimmed = raw_win_path.trim().replace('/', "\\");
-        if trimmed.is_empty() || trimmed.starts_with("\\\\") {
-            return None;
-        }
-
-        let lower = trimmed.to_ascii_lowercase();
-        let rel = if lower.starts_with("%systemroot%\\") {
-            format!("Windows\\{}", &trimmed["%systemroot%\\".len()..])
-        } else if lower == "%systemroot%" {
-            "Windows".to_string()
-        } else if lower.starts_with("%windir%\\") {
-            format!("Windows\\{}", &trimmed["%windir%\\".len()..])
-        } else if lower.starts_with("%systemdrive%\\") {
-            trimmed["%systemdrive%\\".len()..].to_string()
-        } else if lower.starts_with("c:\\") {
-            trimmed[3..].to_string()
-        } else if trimmed.starts_with('\\') {
-            trimmed.trim_start_matches('\\').to_string()
-        } else if !trimmed.contains('\\') {
-            format!("Windows\\System32\\{trimmed}")
-        } else {
-            trimmed
-        };
-
-        // Ignore unresolved environment variables like %ProgramFiles% safely
-        if rel.contains('%') || rel.contains(':') {
-            return None;
-        }
-
-        let mut stack: Vec<String> = Vec::new();
-        for comp in Path::new(&rel).components() {
-            match comp {
-                Component::Normal(seg) => stack.push(seg.to_string_lossy().to_string()),
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    stack.pop()?;
-                }
-                Component::RootDir | Component::Prefix(_) => return None,
-            }
-        }
-        if stack.is_empty() {
-            return None;
-        }
-        let mut out = mount_dir.to_path_buf();
-        for seg in stack {
-            out.push(seg);
-        }
-        Some(out)
-    }
-
     pub struct MuiResolver {
         mount_dir: PathBuf,
         preferred_langs: Vec<String>,
-        modules: HashMap<PathBuf, Option<OwnedHModule>>,
+        modules: HashMap<String, Option<OwnedHModule>>,
     }
 
     impl MuiResolver {
@@ -671,29 +817,41 @@ mod mui_win32 {
             }
         }
 
-        fn load_string_from_file(&mut self, file_path: &Path, resource_id: u32) -> Option<String> {
-            if !self.modules.contains_key(file_path) {
-                let loaded = if file_path.is_file() {
-                    let wide = to_wide_null(&file_path.to_string_lossy());
-                    let handle = unsafe {
-                        LoadLibraryExW(
-                            wide.as_ptr(),
-                            std::ptr::null_mut(),
-                            LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
-                        )
-                    };
-                    if handle.is_null() {
-                        None
+        #[cfg(test)]
+        pub(super) fn cached_module_count(&self) -> usize {
+            self.modules.len()
+        }
+
+        fn load_string_from_relative(
+            mount_dir: &Path,
+            modules: &mut HashMap<String, Option<OwnedHModule>>,
+            rel_segments: &[String],
+            resource_id: u32,
+        ) -> Option<String> {
+            let cache_key = rel_segments.join("\\").to_lowercase();
+            if !modules.contains_key(&cache_key) {
+                let loaded =
+                    if let Some(safe_path) = validate_relative_binary(mount_dir, rel_segments) {
+                        let wide = path_to_wide_null(&safe_path);
+                        let handle = unsafe {
+                            LoadLibraryExW(
+                                wide.as_ptr(),
+                                std::ptr::null_mut(),
+                                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+                            )
+                        };
+                        if handle.is_null() {
+                            None
+                        } else {
+                            Some(OwnedHModule(handle))
+                        }
                     } else {
-                        Some(OwnedHModule(handle))
-                    }
-                } else {
-                    None
-                };
-                self.modules.insert(file_path.to_path_buf(), loaded);
+                        None
+                    };
+                modules.insert(cache_key.clone(), loaded);
             }
 
-            let handle = self.modules.get(file_path)?.as_ref()?.0;
+            let handle = modules.get(&cache_key)?.as_ref()?.0;
             let mut buf = vec![0u16; 2048];
             let len =
                 unsafe { LoadStringW(handle, resource_id, buf.as_mut_ptr(), buf.len() as i32) };
@@ -724,25 +882,38 @@ mod mui_win32 {
                 IndirectStringKind::Resource {
                     file_path,
                     resource_id,
+                    fallback,
                 } => {
-                    let target = resolve_image_relative_path(&self.mount_dir, &file_path)?;
-                    if let (Some(parent), Some(file_name)) =
-                        (target.parent(), target.file_name().and_then(|f| f.to_str()))
-                    {
-                        let mui_name = format!("{file_name}.mui");
-                        let langs = self.preferred_langs.clone();
-                        for lang in langs {
-                            let mui_path = parent.join(&lang).join(&mui_name);
-                            if let Some(text) = self.load_string_from_file(&mui_path, resource_id)
-                                && !text.trim().is_empty()
-                            {
-                                return Some(text.trim().to_string());
+                    if let Some(segments) = resolve_image_relative_segments(&file_path) {
+                        if let Some((file_name, parent_segs)) = segments.split_last() {
+                            let mui_name = format!("{file_name}.mui");
+                            for lang in &self.preferred_langs {
+                                let mut mui_segments = Vec::with_capacity(parent_segs.len() + 2);
+                                mui_segments.extend(parent_segs.iter().cloned());
+                                mui_segments.push(lang.clone());
+                                mui_segments.push(mui_name.clone());
+                                if let Some(text) = Self::load_string_from_relative(
+                                    &self.mount_dir,
+                                    &mut self.modules,
+                                    &mui_segments,
+                                    resource_id,
+                                ) && !text.trim().is_empty()
+                                {
+                                    return Some(text.trim().to_string());
+                                }
                             }
                         }
+                        if let Some(text) = Self::load_string_from_relative(
+                            &self.mount_dir,
+                            &mut self.modules,
+                            &segments,
+                            resource_id,
+                        ) && !text.trim().is_empty()
+                        {
+                            return Some(text.trim().to_string());
+                        }
                     }
-                    self.load_string_from_file(&target, resource_id)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
+                    fallback.filter(|s| !s.is_empty())
                 }
             }
         }
@@ -764,6 +935,7 @@ mod mui_win32 {
         pub fn resolve(&mut self, raw: &str) -> Option<String> {
             match parse_indirect_string(raw) {
                 IndirectStringKind::Plain(s) if !s.is_empty() => Some(s),
+                IndirectStringKind::Resource { fallback, .. } => fallback.filter(|s| !s.is_empty()),
                 _ => None,
             }
         }
@@ -939,16 +1111,428 @@ mod tests {
             parse_indirect_string(r"@%SystemRoot%\system32\AarSvc.dll,-100"),
             IndirectStringKind::Resource {
                 file_path: r"%SystemRoot%\system32\AarSvc.dll".to_string(),
-                resource_id: 100
+                resource_id: 100,
+                fallback: None,
             }
         );
         assert_eq!(
             parse_indirect_string(r#"@"%SystemRoot%\system32\spoolsv.exe",-2"#),
             IndirectStringKind::Resource {
                 file_path: r"%SystemRoot%\system32\spoolsv.exe".to_string(),
-                resource_id: 2
+                resource_id: 2,
+                fallback: None,
             }
         );
+    }
+
+    #[test]
+    fn parse_indirect_string_prioritizes_numeric_id_over_semicolon_fallback() {
+        assert_eq!(
+            parse_indirect_string(r"@%SystemRoot%\system32\foo.dll,-100;English Fallback"),
+            IndirectStringKind::Resource {
+                file_path: r"%SystemRoot%\system32\foo.dll".to_string(),
+                resource_id: 100,
+                fallback: Some("English Fallback".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_indirect_string(r"@%SystemRoot%\system32\foo.dll,-100;Service, Inc. Helper"),
+            IndirectStringKind::Resource {
+                file_path: r"%SystemRoot%\system32\foo.dll".to_string(),
+                resource_id: 100,
+                fallback: Some("Service, Inc. Helper".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_indirect_string(r#"@"%SystemRoot%\a;b\foo.dll",-2;Quoted Path"#),
+            IndirectStringKind::Resource {
+                file_path: r"%SystemRoot%\a;b\foo.dll".to_string(),
+                resource_id: 2,
+                fallback: Some("Quoted Path".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_indirect_string(r"@\SystemRoot\system32\bar.dll,-50"),
+            IndirectStringKind::Resource {
+                file_path: r"\SystemRoot\system32\bar.dll".to_string(),
+                resource_id: 50,
+                fallback: None,
+            }
+        );
+        assert_eq!(
+            parse_indirect_string("@acpi.inf,%ACPI.SvcDesc%;"),
+            IndirectStringKind::Plain(String::new())
+        );
+
+        let mut resolver = mui_win32::MuiResolver::new(&PathBuf::from(r"C:\nonexistent"), None);
+        assert_eq!(
+            resolver.resolve(r"@%SystemRoot%\system32\missing.dll,-100;Fallback Name"),
+            Some("Fallback Name".to_string())
+        );
+    }
+
+    #[test]
+    fn resolves_image_relative_segments_including_systemroot_and_blocks_unsafe_paths() {
+        let segs = |raw: &str| resolve_image_relative_segments(raw);
+
+        assert_eq!(
+            segs(r"\SystemRoot\System32\foo.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "System32".to_string(),
+                "foo.dll".to_string()
+            ])
+        );
+        assert_eq!(
+            segs(r"\systemroot\system32\foo.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "system32".to_string(),
+                "foo.dll".to_string()
+            ])
+        );
+        assert_eq!(
+            segs("/SystemRoot/System32/foo.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "System32".to_string(),
+                "foo.dll".to_string()
+            ])
+        );
+        assert_eq!(
+            segs(r"%SystemRoot%\system32\foo.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "system32".to_string(),
+                "foo.dll".to_string()
+            ])
+        );
+        assert_eq!(
+            segs(r"%windir%\System32\foo.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "System32".to_string(),
+                "foo.dll".to_string()
+            ])
+        );
+        assert_eq!(
+            segs(r"%SystemDrive%\Windows\System32\foo.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "System32".to_string(),
+                "foo.dll".to_string()
+            ])
+        );
+        assert_eq!(
+            segs(r"C:\Windows\System32\foo.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "System32".to_string(),
+                "foo.dll".to_string()
+            ])
+        );
+        assert_eq!(
+            segs("foo.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "System32".to_string(),
+                "foo.dll".to_string()
+            ])
+        );
+        assert_eq!(
+            segs(r"system32\foo.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "system32".to_string(),
+                "foo.dll".to_string()
+            ])
+        );
+        assert_eq!(
+            segs(r"syswow64\bar.dll"),
+            Some(vec![
+                "Windows".to_string(),
+                "syswow64".to_string(),
+                "bar.dll".to_string()
+            ])
+        );
+
+        for bad in [
+            "",
+            "   ",
+            r"\\server\share\foo.dll",
+            r"\\SystemRoot\System32\foo.dll",
+            r"\SystemRoot\..\..\escape.dll",
+            r"%ProgramFiles%\app\foo.dll",
+            r"\??\C:\Windows\System32\foo.dll",
+            r"%SystemRoot%\System32\foo.dll:ads",
+            r"%SystemRoot%\System32\foo*.dll",
+            r"%SystemRoot%\System32\CON",
+            r"%SystemRoot%\System32\NUL.dll",
+        ] {
+            assert_eq!(segs(bad), None, "expected None for unsafe path '{bad}'");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mui_resolver_rejects_junctions_and_deduplicates_cache_case_insensitively() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "isocraft_mui_junction_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let mount = base.join("mount");
+        let sys32 = mount.join("Windows").join("System32");
+        let outside = base.join("outside");
+        let outside_lang = base.join("outside_lang");
+        fs::create_dir_all(&sys32).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&outside_lang).unwrap();
+
+        let regular_dll = sys32.join("regular.dll");
+        fs::write(&regular_dll, b"not-a-pe").unwrap();
+        let outside_mui = outside_lang.join("regular.dll.mui");
+        fs::write(&outside_mui, b"outside").unwrap();
+        let outside_dll = outside.join("escaped.dll");
+        fs::write(&outside_dll, b"outside").unwrap();
+
+        let lang_junction = sys32.join("en-US");
+        let mk_lang = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &lang_junction.to_string_lossy(),
+                &outside_lang.to_string_lossy(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if mk_lang {
+            let langs = mui_win32::discover_preferred_langs(&mount, Some("en-US"));
+            assert!(
+                !langs.iter().any(|l| l.eq_ignore_ascii_case("en-US")),
+                "junction language dir must be skipped, got {langs:?}"
+            );
+            assert!(
+                mui_win32::validate_relative_binary(
+                    &mount,
+                    &[
+                        "Windows".to_string(),
+                        "System32".to_string(),
+                        "en-US".to_string(),
+                        "regular.dll.mui".to_string()
+                    ]
+                )
+                .is_none()
+            );
+            let _ = fs::remove_dir(&lang_junction);
+        }
+
+        // Valid regular binary inside mount passes validation
+        assert_eq!(
+            mui_win32::validate_relative_binary(
+                &mount,
+                &[
+                    "Windows".to_string(),
+                    "System32".to_string(),
+                    "regular.dll".to_string()
+                ]
+            ),
+            Some(regular_dll.clone())
+        );
+
+        // File symlink check (when developer mode / privilege allows creating file symlinks)
+        let linked_dll = sys32.join("linked.dll");
+        if std::os::windows::fs::symlink_file(&outside_dll, &linked_dll).is_ok() {
+            assert!(
+                mui_win32::validate_relative_binary(
+                    &mount,
+                    &[
+                        "Windows".to_string(),
+                        "System32".to_string(),
+                        "linked.dll".to_string()
+                    ]
+                )
+                .is_none()
+            );
+            let _ = fs::remove_file(&linked_dll);
+        }
+
+        // Lowercase module cache deduplication
+        let mut resolver = mui_win32::MuiResolver::new(&mount, None);
+        assert_eq!(
+            resolver.resolve(r"@%SystemRoot%\System32\missing.dll,-1"),
+            None
+        );
+        assert_eq!(resolver.cached_module_count(), 1);
+        assert_eq!(
+            resolver.resolve(r"@%SystemRoot%\system32\MISSING.DLL,-2"),
+            None
+        );
+        assert_eq!(resolver.cached_module_count(), 1);
+
+        // Junction replacing Windows\System32 blocks both lang discovery and binary validation
+        let sys32_backup = mount.join("Windows").join("System32_real");
+        fs::rename(&sys32, &sys32_backup).unwrap();
+        let mk_sys32 = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &sys32.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if mk_sys32 {
+            assert!(mui_win32::discover_preferred_langs(&mount, Some("en-US")).is_empty());
+            assert!(
+                mui_win32::validate_relative_binary(
+                    &mount,
+                    &[
+                        "Windows".to_string(),
+                        "System32".to_string(),
+                        "escaped.dll".to_string()
+                    ]
+                )
+                .is_none()
+            );
+            let _ = fs::remove_dir(&sys32);
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn make_test_service(name: &str, group: &str, depends_on: &[&str]) -> WindowsServiceInfo {
+        let rule = classify_service_base(name);
+        WindowsServiceInfo {
+            name: name.to_string(),
+            display_name: name.to_string(),
+            description: String::new(),
+            start_type: ServiceStartType::Manual,
+            service_type: 0x10,
+            is_per_user_template: false,
+            has_trigger_start: false,
+            group: group.to_string(),
+            depends_on: depends_on.iter().map(|s| s.to_string()).collect(),
+            required_by: Vec::new(),
+            risk_level: rule.risk_level,
+            category: rule.category,
+            is_locked_critical: rule.is_locked_critical,
+            protection_reason: rule.protection_reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn reclassify_services_resolves_group_dependencies_transitively_and_idempotently() {
+        let mut services = vec![
+            // Critical service depends on +groupa (case-insensitive) and unknown driver group +TDI
+            make_test_service(
+                "RpcSs",
+                "COM Infrastructure",
+                &["+groupa", "+GroupA", "+TDI", "+", ""],
+            ),
+            // Member of GroupA, depends on +GroupB
+            make_test_service("SvcA", "GroupA", &["+GroupB"]),
+            // Member of GroupB, depends on SvcC directly
+            make_test_service("SvcB", "GroupB", &["SvcC"]),
+            // Leaf service reached transitively through GroupA -> GroupB -> SvcC
+            make_test_service("SvcC", "", &[]),
+            // Non-critical service depending on +HelperGroup
+            make_test_service("SvcD", "", &["+HelperGroup"]),
+            make_test_service("SvcHelper", "HelperGroup", &[]),
+            // Self-group dependency must not add self to required_by
+            make_test_service("SvcSelf", "SelfGroup", &["+SelfGroup"]),
+            // Cycle between groups (+CycleA <-> +CycleB)
+            make_test_service("SvcCycle1", "CycleA", &["+CycleB"]),
+            make_test_service("SvcCycle2", "CycleB", &["+CycleA"]),
+            // Name collision: service named "Shared" vs group named "Shared"
+            make_test_service("Shared", "", &[]),
+            make_test_service("SharedGroupMember", "Shared", &[]),
+            make_test_service("SharedConsumer", "", &["+Shared"]),
+        ];
+
+        reclassify_services(&mut services);
+
+        let find = |n: &str| services.iter().find(|s| s.name == n).unwrap();
+
+        let rpcss = find("RpcSs");
+        assert_eq!(rpcss.depends_on, vec!["+GroupA", "+TDI"]);
+
+        for n in ["SvcA", "SvcB", "SvcC"] {
+            let svc = find(n);
+            assert_eq!(
+                svc.risk_level,
+                ServiceRiskLevel::High,
+                "expected '{n}' to be upgraded to High"
+            );
+            assert_eq!(
+                svc.protection_reason.as_deref(),
+                Some("dependency_of_critical"),
+                "expected '{n}' to have dependency_of_critical reason"
+            );
+        }
+        assert_eq!(find("SvcA").required_by, vec!["RpcSs"]);
+        assert_eq!(find("SvcB").required_by, vec!["SvcA"]);
+        assert_eq!(find("SvcC").required_by, vec!["SvcB"]);
+
+        // Non-critical group dependency populates required_by without upgrading risk
+        let helper = find("SvcHelper");
+        assert_eq!(helper.required_by, vec!["SvcD"]);
+        assert_eq!(helper.risk_level, ServiceRiskLevel::Medium);
+        assert_eq!(helper.protection_reason, None);
+
+        // Self-group dependency does not self-reference
+        assert!(find("SvcSelf").required_by.is_empty());
+
+        // Cycle resolved cleanly without infinite loop
+        assert_eq!(find("SvcCycle1").required_by, vec!["SvcCycle2"]);
+        assert_eq!(find("SvcCycle2").required_by, vec!["SvcCycle1"]);
+        assert_eq!(find("SvcCycle1").risk_level, ServiceRiskLevel::Medium);
+
+        // +Shared targets group member, NOT unrelated service named "Shared"
+        assert!(find("Shared").required_by.is_empty());
+        assert_eq!(
+            find("SharedGroupMember").required_by,
+            vec!["SharedConsumer"]
+        );
+
+        // Idempotency across repeated reclassify_services calls (e.g., catalog cache reload)
+        type ServiceSnapshot = (
+            String,
+            Vec<String>,
+            Vec<String>,
+            ServiceRiskLevel,
+            Option<String>,
+        );
+        let capture_snapshot = |items: &[WindowsServiceInfo]| -> Vec<ServiceSnapshot> {
+            items
+                .iter()
+                .map(|s| {
+                    (
+                        s.name.clone(),
+                        s.depends_on.clone(),
+                        s.required_by.clone(),
+                        s.risk_level,
+                        s.protection_reason.clone(),
+                    )
+                })
+                .collect()
+        };
+
+        let snapshot = capture_snapshot(&services);
+        reclassify_services(&mut services);
+        let after = capture_snapshot(&services);
+        assert_eq!(snapshot, after);
     }
 
     #[test]
