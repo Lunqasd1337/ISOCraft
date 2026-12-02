@@ -604,6 +604,14 @@ const REGEX_REG_MESSAGES: Array<[RegExp, (m: RegExpMatchArray) => string]> = [
     (m) => i18n.t("regMessages.expandSzOddBytes", { count: Number(m[1]) }),
   ],
   [
+    /^REG_SZ \(hex\(1\)\) byte count must be even, got (\d+)$/,
+    (m) => i18n.t("regMessages.szOddBytes", { count: Number(m[1]) }),
+  ],
+  [
+    /^Refusing to delete protected root key '([\s\S]+)' in offline hive '([^']+)'\.$/,
+    (m) => i18n.t("regMessages.protectedRootDelete", { key: m[1], hive: m[2] }),
+  ],
+  [
     /^REG_DWORD \(hex\(4\)\) requires 4 bytes, got (\d+)$/,
     (m) => i18n.t("regMessages.dwordByteCount", { count: Number(m[1]) }),
   ],

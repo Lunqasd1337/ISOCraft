@@ -1,15 +1,40 @@
 use crate::fs_utils::read_file_bounded;
-use crate::image::decode_text_bytes;
-use crate::reg_parser::{OfflineHive, ParsedOpKind, ParsedRegFile, ParsedRegOp, parse_reg_content};
-use crate::services::{
-    RawOfflineService, ServiceApplyReport, ServiceStartChange, ServiceStartType, ServicesBuildPlan,
-    is_manageable_win32_service_type, validate_services_plan,
+pub use crate::reg_parser::is_protected_root_delete;
+use crate::reg_parser::{
+    OfflineHive, ParsedOpKind, ParsedRegFile, ParsedRegOp, decode_reg_file_bytes, parse_reg_content,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_REG_FILE_BYTES: u64 = 64 * 1024 * 1024;
+static HIVE_NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_hive_nonce() -> String {
+    let seq = HIVE_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    format!("{ts_ms:x}{seq:04x}")
+}
+
+pub(crate) fn make_temp_hive_name(pid: u32, nonce: &str, suffix: &str) -> String {
+    format!("ISOCRAFT_{pid}_{nonce}_{suffix}")
+}
+
+pub(crate) fn combine_apply_and_unload<T>(
+    apply_res: Result<T, String>,
+    unload_res: Result<(), String>,
+) -> Result<T, String> {
+    match (apply_res, unload_res) {
+        (Ok(val), Ok(())) => Ok(val),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(_), Err(u)) => Err(u),
+        (Err(e), Err(u)) => Err(format!("{e}; additionally hive unload failed: {u}")),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,8 +49,9 @@ pub struct RegistryBuildPlan {
     pub reg_files: Vec<RegQueueEntry>,
 }
 
-/// Validates that a temporary offline hive subkey name matches the `ISOCRAFT_<pid>_<HIVE>` format
-/// and cannot reference arbitrary `HKLM` subkeys or contain path separators / NUL bytes.
+/// Validates that a temporary offline hive subkey name matches the `ISOCRAFT_<pid>_<nonce>_<HIVE>`
+/// (or legacy `ISOCRAFT_<pid>_<HIVE>`) format and cannot reference arbitrary `HKLM` subkeys or
+/// contain path separators / NUL bytes.
 pub fn is_valid_temp_hive_name(name: &str) -> bool {
     let Some(suffix) = name.strip_prefix("ISOCRAFT_") else {
         return false;
@@ -33,27 +59,8 @@ pub fn is_valid_temp_hive_name(name: &str) -> bool {
     !suffix.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Returns true if deleting `resolved_subkey` inside `hive` would destroy a critical root
-/// of the offline hive (e.g., hive root, `SOFTWARE\Classes`, `SYSTEM\Select`, `SYSTEM\ControlSetNNN`).
-pub fn is_protected_root_delete(hive: OfflineHive, resolved_subkey: &str) -> bool {
-    let norm = resolved_subkey.trim_matches('\\').to_ascii_lowercase();
-    if norm.is_empty() {
-        return true;
-    }
-    match hive {
-        OfflineHive::Software => norm == "classes",
-        OfflineHive::System => {
-            norm == "select"
-                || (norm.starts_with("controlset")
-                    && norm.len() == 13
-                    && norm[10..].bytes().all(|b| b.is_ascii_digit()))
-        }
-        _ => false,
-    }
-}
-
 #[cfg(windows)]
-mod win32_impl {
+pub(crate) mod win32_impl {
     use super::*;
     use crate::workspace_state::{register_hive_in_state, unregister_hive_in_state};
     use std::ffi::c_void;
@@ -69,16 +76,15 @@ mod win32_impl {
     };
     use windows::Win32::System::Registry::{
         HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
-        KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_OPEN_CREATE_OPTIONS,
-        REG_OPTION_BACKUP_RESTORE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-        RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegFlushKey, RegLoadKeyW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW, RegUnLoadKeyW,
+        KEY_WRITE, REG_OPEN_CREATE_OPTIONS, REG_OPTION_BACKUP_RESTORE, REG_SAM_FLAGS,
+        REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumKeyExW, RegFlushKey,
+        RegLoadKeyW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, RegUnLoadKeyW,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::core::{PCWSTR, PWSTR};
 
     const DELETE_ACCESS: u32 = 0x0001_0000;
-    const REG_OPTION_OPEN_LINK: u32 = 0x0000_0008;
+    pub(crate) const REG_OPTION_OPEN_LINK: u32 = 0x0000_0008;
     const REG_LINK_VALUE_TYPE: u32 = 6;
 
     #[link(name = "ntdll")]
@@ -86,11 +92,11 @@ mod win32_impl {
         fn NtDeleteKey(KeyHandle: *mut c_void) -> i32;
     }
 
-    fn to_wide_null(s: &str) -> Vec<u16> {
+    pub(crate) fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    struct OwnedHKey(HKEY);
+    pub(crate) struct OwnedHKey(pub(crate) HKEY);
 
     impl Drop for OwnedHKey {
         fn drop(&mut self) {
@@ -180,27 +186,27 @@ mod win32_impl {
         }
     }
 
-    struct LoadedHiveSession {
+    pub(crate) struct LoadedHiveSession {
         workspace_dir: PathBuf,
         loaded: Vec<(Option<OfflineHive>, String, String)>,
     }
 
     impl LoadedHiveSession {
-        fn new(workspace_dir: &Path) -> Self {
+        pub(crate) fn new(workspace_dir: &Path) -> Self {
             Self {
                 workspace_dir: workspace_dir.to_path_buf(),
                 loaded: Vec::new(),
             }
         }
 
-        fn temp_key_for(&self, hive: OfflineHive) -> Option<&str> {
+        pub(crate) fn temp_key_for(&self, hive: OfflineHive) -> Option<&str> {
             self.loaded
                 .iter()
                 .find(|(h, _, _)| *h == Some(hive))
                 .map(|(_, _, k)| k.as_str())
         }
 
-        fn load_hive_file<F>(
+        pub(crate) fn load_hive_file<F>(
             &mut self,
             hive_tag: Option<OfflineHive>,
             hive_label: &str,
@@ -218,7 +224,13 @@ mod win32_impl {
                 ));
             }
 
-            let temp_name = format!("ISOCRAFT_{}_{}", std::process::id(), temp_suffix);
+            let nonce = next_hive_nonce();
+            let temp_name = make_temp_hive_name(std::process::id(), &nonce, temp_suffix);
+            if !is_valid_temp_hive_name(&temp_name) {
+                return Err(format!(
+                    "Generated invalid temporary hive name '{temp_name}'."
+                ));
+            }
             register_hive_in_state(&self.workspace_dir, &temp_name)?;
 
             let sub_w = to_wide_null(&temp_name);
@@ -249,7 +261,7 @@ mod win32_impl {
             Ok(temp_name)
         }
 
-        fn load_hive<F>(
+        pub(crate) fn load_hive<F>(
             &mut self,
             hive: OfflineHive,
             mount_dir: &Path,
@@ -272,28 +284,40 @@ mod win32_impl {
             )
         }
 
-        fn unload_all<F>(&mut self, mut on_log: F) -> Result<(), String>
+        pub(crate) fn unload_all<F>(&mut self, mut on_log: F) -> Result<(), String>
         where
             F: FnMut(&str),
         {
-            let mut first_err: Option<String> = None;
+            let mut errors: Vec<String> = Vec::new();
             while let Some((_hive, hive_label, temp_name)) = self.loaded.pop() {
                 let name_w = to_wide_null(&temp_name);
-                // Flush before unloading
-                let mut hkey = HKEY::default();
-                let open_err = unsafe {
-                    RegOpenKeyExW(
-                        HKEY_LOCAL_MACHINE,
-                        PCWSTR(name_w.as_ptr()),
-                        Some(0),
-                        KEY_READ,
-                        &mut hkey,
-                    )
-                };
-                if open_err == ERROR_SUCCESS && !hkey.is_invalid() {
-                    unsafe {
-                        let _ = RegFlushKey(hkey);
-                        let _ = RegCloseKey(hkey);
+                // Flush before unloading (open with REG_OPTION_BACKUP_RESTORE so SAM/SECURITY succeed,
+                // and close the key handle before RegUnLoadKeyW).
+                {
+                    let mut hkey = HKEY::default();
+                    let open_err = unsafe {
+                        RegOpenKeyExW(
+                            HKEY_LOCAL_MACHINE,
+                            PCWSTR(name_w.as_ptr()),
+                            Some(REG_OPTION_BACKUP_RESTORE.0),
+                            KEY_READ,
+                            &mut hkey,
+                        )
+                    };
+                    if open_err == ERROR_SUCCESS && !hkey.is_invalid() {
+                        let owned = OwnedHKey(hkey);
+                        let flush_err = unsafe { RegFlushKey(owned.0) };
+                        if flush_err != ERROR_SUCCESS {
+                            on_log(&format!(
+                                "Warning: RegFlushKey failed for '{hive_label}' (HKLM\\{temp_name}): WIN32_ERROR({})",
+                                flush_err.0
+                            ));
+                        }
+                    } else if open_err != ERROR_FILE_NOT_FOUND {
+                        on_log(&format!(
+                            "Warning: failed opening hive '{hive_label}' (HKLM\\{temp_name}) for flush: WIN32_ERROR({})",
+                            open_err.0
+                        ));
                     }
                 }
 
@@ -302,21 +326,27 @@ mod win32_impl {
                     || err == ERROR_FILE_NOT_FOUND
                     || err == ERROR_INVALID_PARAMETER
                 {
-                    let _ = unregister_hive_in_state(&self.workspace_dir, &temp_name);
+                    if let Err(e) = unregister_hive_in_state(&self.workspace_dir, &temp_name) {
+                        on_log(&format!(
+                            "Warning: failed unregistering hive '{temp_name}' from workspace state: {e}"
+                        ));
+                    }
                     on_log(&format!(
                         "Unloaded offline hive {hive_label} (HKLM\\{temp_name})"
                     ));
-                } else if first_err.is_none() {
-                    first_err = Some(format!(
+                } else {
+                    let msg = format!(
                         "RegUnLoadKeyW failed for '{hive_label}' (HKLM\\{temp_name}): WIN32_ERROR({})",
                         err.0
-                    ));
+                    );
+                    on_log(&msg);
+                    errors.push(msg);
                 }
             }
-            if let Some(e) = first_err {
-                Err(e)
-            } else {
+            if errors.is_empty() {
                 Ok(())
+            } else {
+                Err(errors.join("; "))
             }
         }
     }
@@ -329,7 +359,13 @@ mod win32_impl {
         }
     }
 
-    fn read_current_control_set_name(system_temp_subkey: &str) -> String {
+    pub(crate) fn read_current_control_set_name<F>(
+        system_temp_subkey: &str,
+        on_log: &mut F,
+    ) -> String
+    where
+        F: FnMut(&str),
+    {
         let select_path = format!("{system_temp_subkey}\\Select");
         let select_w = to_wide_null(&select_path);
         let mut raw_hkey = HKEY::default();
@@ -343,6 +379,10 @@ mod win32_impl {
             )
         };
         if err != ERROR_SUCCESS || raw_hkey.is_invalid() {
+            on_log(&format!(
+                "Warning: failed opening HKLM\\{select_path} (WIN32_ERROR({})); falling back to ControlSet001.",
+                err.0
+            ));
             return "ControlSet001".to_string();
         }
         let owned = OwnedHKey(raw_hkey);
@@ -361,12 +401,20 @@ mod win32_impl {
                 Some(&mut size),
             )
         };
-        if qerr == ERROR_SUCCESS && reg_type == REG_DWORD && size == 4 {
+        if qerr == ERROR_SUCCESS && reg_type.0 == 4 && size == 4 {
             let num = u32::from_le_bytes(buf);
             if (1..=999).contains(&num) {
                 return format!("ControlSet{num:03}");
             }
+            on_log(&format!(
+                "Warning: HKLM\\{select_path}\\Current has out-of-range value {num}; falling back to ControlSet001."
+            ));
+            return "ControlSet001".to_string();
         }
+        on_log(&format!(
+            "Warning: failed reading HKLM\\{select_path}\\Current (WIN32_ERROR({}), type={}, size={size}); falling back to ControlSet001.",
+            qerr.0, reg_type.0
+        ));
         "ControlSet001".to_string()
     }
 
@@ -392,7 +440,7 @@ mod win32_impl {
         Ok(())
     }
 
-    fn open_single_segment_no_link(
+    pub(crate) fn open_single_segment_no_link(
         parent: HKEY,
         segment: &str,
         access: REG_SAM_FLAGS,
@@ -423,7 +471,7 @@ mod win32_impl {
         Ok(Some(owned))
     }
 
-    fn open_subkey_no_links(
+    pub(crate) fn open_subkey_no_links(
         temp_root: &str,
         resolved_subkey: &str,
         final_access: REG_SAM_FLAGS,
@@ -524,7 +572,7 @@ mod win32_impl {
         Ok(current)
     }
 
-    fn enum_subkeys(hkey: HKEY) -> Result<Vec<String>, String> {
+    pub(crate) fn enum_subkeys(hkey: HKEY) -> Result<Vec<String>, String> {
         let mut names = Vec::new();
         let mut index = 0u32;
         let mut buf = vec![0u16; 512];
@@ -751,7 +799,7 @@ mod win32_impl {
 
             let control_set_name = if let Some(sys_temp) = session.temp_key_for(OfflineHive::System)
             {
-                let cs = read_current_control_set_name(sys_temp);
+                let cs = read_current_control_set_name(sys_temp, &mut on_log);
                 on_log(&format!("Resolved SYSTEM CurrentControlSet -> {cs}"));
                 cs
             } else {
@@ -769,9 +817,7 @@ mod win32_impl {
 
         // Guarantee all loaded hives are closed and unloaded BEFORE unmount_wim runs
         let unload_res = session.unload_all(&mut on_log);
-        apply_res?;
-        unload_res?;
-        Ok(())
+        combine_apply_and_unload(apply_res, unload_res)
     }
 
     pub fn apply_reg_files_to_mount<F>(
@@ -810,7 +856,7 @@ mod win32_impl {
                 return Err("Operation cancelled by user.".to_string());
             }
             let bytes = read_file_bounded(path, MAX_REG_FILE_BYTES, true)?;
-            let content = decode_text_bytes(&bytes);
+            let content = decode_reg_file_bytes(&bytes);
             let parsed = parse_reg_content(&content);
             if !parsed.errors.is_empty() {
                 return Err(format!(
@@ -846,7 +892,7 @@ mod win32_impl {
 
             let control_set_name = if let Some(sys_temp) = session.temp_key_for(OfflineHive::System)
             {
-                let cs = read_current_control_set_name(sys_temp);
+                let cs = read_current_control_set_name(sys_temp, &mut on_log);
                 on_log(&format!("Resolved SYSTEM CurrentControlSet -> {cs}"));
                 cs
             } else {
@@ -876,428 +922,14 @@ mod win32_impl {
 
         // Guarantee all loaded hives are closed and unloaded BEFORE unmount_wim runs
         let unload_res = session.unload_all(&mut on_log);
-        apply_res?;
-        unload_res?;
-        Ok(())
-    }
-
-    fn query_dword_value(hkey: HKEY, name: &str) -> Option<u32> {
-        let val_w = to_wide_null(name);
-        let mut reg_type = REG_VALUE_TYPE(0);
-        let mut buf = [0u8; 4];
-        let mut size = 4u32;
-        let qerr = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(val_w.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                Some(buf.as_mut_ptr()),
-                Some(&mut size),
-            )
-        };
-        if qerr == ERROR_SUCCESS && reg_type == REG_DWORD && size == 4 {
-            Some(u32::from_le_bytes(buf))
-        } else {
-            None
-        }
-    }
-
-    fn query_raw_value_bytes(hkey: HKEY, name: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
-        const MAX_SERVICE_VAL_BYTES: u32 = 256 * 1024;
-        let val_w = to_wide_null(name);
-        let mut reg_type = REG_VALUE_TYPE(0);
-        let mut size = 0u32;
-        let qerr = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(val_w.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                None,
-                Some(&mut size),
-            )
-        };
-        if qerr != ERROR_SUCCESS || size == 0 || size > MAX_SERVICE_VAL_BYTES {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize];
-        let mut actual_size = size;
-        let qerr2 = unsafe {
-            RegQueryValueExW(
-                hkey,
-                PCWSTR(val_w.as_ptr()),
-                None,
-                Some(&mut reg_type),
-                Some(buf.as_mut_ptr()),
-                Some(&mut actual_size),
-            )
-        };
-        if qerr2 != ERROR_SUCCESS {
-            return None;
-        }
-        buf.truncate(actual_size as usize);
-        Some((reg_type, buf))
-    }
-
-    fn query_string_value(hkey: HKEY, name: &str) -> Option<String> {
-        let (reg_type, bytes) = query_raw_value_bytes(hkey, name)?;
-        if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
-            return None;
-        }
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .take_while(|&u| u != 0)
-            .collect();
-        let s = String::from_utf16_lossy(&units).trim().to_string();
-        if s.is_empty() { None } else { Some(s) }
-    }
-
-    fn query_multi_sz_value(hkey: HKEY, name: &str) -> Vec<String> {
-        let Some((reg_type, bytes)) = query_raw_value_bytes(hkey, name) else {
-            return Vec::new();
-        };
-        if reg_type != REG_MULTI_SZ && reg_type != REG_SZ {
-            return Vec::new();
-        }
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_le_bytes(c))
-            .collect();
-        let mut items = Vec::new();
-        let mut start = 0usize;
-        for (idx, &u) in units.iter().enumerate() {
-            if u == 0 {
-                if idx > start {
-                    let s = String::from_utf16_lossy(&units[start..idx])
-                        .trim()
-                        .to_string();
-                    if !s.is_empty() {
-                        items.push(s);
-                    }
-                }
-                start = idx + 1;
-            }
-        }
-        if start < units.len() {
-            let tail = String::from_utf16_lossy(&units[start..]).trim().to_string();
-            if !tail.is_empty() {
-                items.push(tail);
-            }
-        }
-        items
-    }
-
-    fn has_subkey(parent: HKEY, name: &str) -> bool {
-        let sub_w = to_wide_null(name);
-        let mut raw = HKEY::default();
-        let err = unsafe {
-            RegOpenKeyExW(
-                parent,
-                PCWSTR(sub_w.as_ptr()),
-                Some(REG_OPTION_BACKUP_RESTORE.0 | REG_OPTION_OPEN_LINK),
-                KEY_QUERY_VALUE,
-                &mut raw,
-            )
-        };
-        if err == ERROR_SUCCESS && !raw.is_invalid() {
-            let _owned = OwnedHKey(raw);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[allow(clippy::permissions_set_readonly_false)]
-    fn clear_file_readonly(path: &Path) {
-        if let Ok(meta) = std::fs::metadata(path) {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(path, perms);
-            }
-        }
-    }
-
-    fn cleanup_temp_system_hive_files(inspect_dir: &Path) {
-        for suffix in ["temp_SYSTEM", "temp_SYSTEM.LOG1", "temp_SYSTEM.LOG2"] {
-            let p = inspect_dir.join(suffix);
-            if p.exists() {
-                clear_file_readonly(&p);
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
-
-    /// Reads Win32 services from a read-only mounted WIM by copying `SYSTEM` (+ logs)
-    /// into `inspect_dir`, clearing ReadOnly, and loading it temporarily with `SeBackupPrivilege`.
-    pub fn read_offline_services_from_mount<F, C>(
-        mount_dir: &Path,
-        inspect_dir: &Path,
-        workspace_dir: &Path,
-        is_cancelled: C,
-        mut on_log: F,
-    ) -> Result<Vec<RawOfflineService>, String>
-    where
-        F: FnMut(&str),
-        C: Fn() -> bool,
-    {
-        let src_system = mount_dir.join(OfflineHive::System.relative_hive_path());
-        if !src_system.is_file() {
-            return Err(format!(
-                "Offline registry hive file missing: {}",
-                src_system.display()
-            ));
-        }
-
-        std::fs::create_dir_all(inspect_dir)
-            .map_err(|e| format!("Failed creating inspect dir: {e}"))?;
-        cleanup_temp_system_hive_files(inspect_dir);
-
-        let dst_system = inspect_dir.join("temp_SYSTEM");
-        std::fs::copy(&src_system, &dst_system)
-            .map_err(|e| format!("Failed copying SYSTEM hive for inspection: {e}"))?;
-        clear_file_readonly(&dst_system);
-
-        for log_ext in ["LOG1", "LOG2"] {
-            let src_log = mount_dir.join(format!(
-                "{}.{}",
-                OfflineHive::System.relative_hive_path(),
-                log_ext
-            ));
-            if src_log.is_file() {
-                let dst_log = inspect_dir.join(format!("temp_SYSTEM.{log_ext}"));
-                if std::fs::copy(&src_log, &dst_log).is_ok() {
-                    clear_file_readonly(&dst_log);
-                }
-            }
-        }
-
-        let read_res: Result<Vec<RawOfflineService>, String> = (|| {
-            enable_backup_restore_privileges()?;
-            let mut session = LoadedHiveSession::new(workspace_dir);
-            let inner: Result<Vec<RawOfflineService>, String> = (|| {
-                if is_cancelled() {
-                    return Err("Operation cancelled by user.".to_string());
-                }
-                let temp_root = session.load_hive_file(
-                    None,
-                    "SYSTEM (RO)",
-                    "SYSTEM_RO",
-                    &dst_system,
-                    &mut on_log,
-                )?;
-                let control_set_name = read_current_control_set_name(&temp_root);
-                let services_subkey = format!("{control_set_name}\\Services");
-
-                let svc_access = REG_SAM_FLAGS(KEY_ENUMERATE_SUB_KEYS.0 | KEY_QUERY_VALUE.0);
-                let Some(services_key) =
-                    open_subkey_no_links(&temp_root, &services_subkey, svc_access)?
-                else {
-                    return Ok(Vec::new());
-                };
-
-                let names = enum_subkeys(services_key.0)?;
-                let mut raw_services = Vec::with_capacity(names.len());
-                for name in names {
-                    if is_cancelled() {
-                        return Err("Operation cancelled by user.".to_string());
-                    }
-                    let trace = format!("{temp_root}\\{services_subkey}\\{name}");
-                    let Ok(Some(entry_key)) = open_single_segment_no_link(
-                        services_key.0,
-                        &name,
-                        KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS,
-                        &trace,
-                    ) else {
-                        continue;
-                    };
-
-                    let Some(service_type) = query_dword_value(entry_key.0, "Type") else {
-                        continue;
-                    };
-                    if !is_manageable_win32_service_type(service_type) {
-                        continue;
-                    }
-                    let Some(start) = query_dword_value(entry_key.0, "Start") else {
-                        continue;
-                    };
-                    let delayed_autostart = query_dword_value(entry_key.0, "DelayedAutostart");
-                    if ServiceStartType::from_registry_values(start, delayed_autostart).is_none() {
-                        continue;
-                    }
-
-                    let display_name = query_string_value(entry_key.0, "DisplayName");
-                    let description = query_string_value(entry_key.0, "Description");
-                    let group = query_string_value(entry_key.0, "Group");
-                    let depends_on = query_multi_sz_value(entry_key.0, "DependOnService");
-                    let has_trigger_start = has_subkey(entry_key.0, "TriggerInfo");
-
-                    raw_services.push(RawOfflineService {
-                        name,
-                        service_type,
-                        start,
-                        delayed_autostart,
-                        display_name,
-                        description,
-                        group,
-                        depends_on,
-                        has_trigger_start,
-                    });
-                }
-                Ok(raw_services)
-            })();
-            let unload_res = session.unload_all(&mut on_log);
-            let data = inner?;
-            unload_res?;
-            Ok(data)
-        })();
-
-        cleanup_temp_system_hive_files(inspect_dir);
-        read_res
-    }
-
-    pub fn apply_service_changes_to_mount_cancellable<F, C>(
-        mount_dir: &Path,
-        workspace_dir: &Path,
-        changes: &[ServiceStartChange],
-        is_cancelled: C,
-        mut on_log: F,
-    ) -> Result<ServiceApplyReport, String>
-    where
-        F: FnMut(&str),
-        C: Fn() -> bool,
-    {
-        if changes.is_empty() {
-            return Ok(ServiceApplyReport::default());
-        }
-        validate_services_plan(&ServicesBuildPlan {
-            changes: changes.to_vec(),
-        })?;
-
-        enable_backup_restore_privileges()?;
-
-        let mut session = LoadedHiveSession::new(workspace_dir);
-        let mut report = ServiceApplyReport::default();
-
-        let apply_res: Result<(), String> = (|| {
-            if is_cancelled() {
-                return Err("Operation cancelled by user.".to_string());
-            }
-            let sys_temp = session.load_hive(OfflineHive::System, mount_dir, &mut on_log)?;
-            let control_set_name = read_current_control_set_name(&sys_temp);
-            on_log(&format!(
-                "Resolved SYSTEM CurrentControlSet -> {control_set_name} (for {} service change(s))",
-                changes.len()
-            ));
-
-            let access = REG_SAM_FLAGS(KEY_QUERY_VALUE.0 | KEY_SET_VALUE.0);
-            for change in changes {
-                if is_cancelled() {
-                    return Err("Operation cancelled by user.".to_string());
-                }
-                let subkey = format!("{control_set_name}\\Services\\{}", change.name);
-                let Some(key) = open_subkey_no_links(&sys_temp, &subkey, access)? else {
-                    on_log(&format!(
-                        "Service '{}' not found in mounted edition; skipping.",
-                        change.name
-                    ));
-                    report.skipped_missing += 1;
-                    continue;
-                };
-
-                let Some(service_type) = query_dword_value(key.0, "Type") else {
-                    on_log(&format!(
-                        "Registry key '{}' has no service Type value; skipping.",
-                        change.name
-                    ));
-                    report.skipped_non_win32 += 1;
-                    continue;
-                };
-                if !is_manageable_win32_service_type(service_type) {
-                    on_log(&format!(
-                        "Entry '{}' is not a manageable Win32 service (Type=0x{service_type:x}); skipping.",
-                        change.name
-                    ));
-                    report.skipped_non_win32 += 1;
-                    continue;
-                }
-
-                let (start_dword, set_delayed) = change.start_type.to_registry_values();
-                let start_w = to_wide_null("Start");
-                let start_bytes = start_dword.to_le_bytes();
-                let err = unsafe {
-                    RegSetValueExW(
-                        key.0,
-                        PCWSTR(start_w.as_ptr()),
-                        Some(0),
-                        REG_DWORD,
-                        Some(&start_bytes),
-                    )
-                };
-                if err != ERROR_SUCCESS {
-                    return Err(format!(
-                        "RegSetValueExW failed for service '{}\\Start': WIN32_ERROR({})",
-                        change.name, err.0
-                    ));
-                }
-
-                let delayed_w = to_wide_null("DelayedAutostart");
-                if set_delayed {
-                    let one_bytes = 1u32.to_le_bytes();
-                    let derr = unsafe {
-                        RegSetValueExW(
-                            key.0,
-                            PCWSTR(delayed_w.as_ptr()),
-                            Some(0),
-                            REG_DWORD,
-                            Some(&one_bytes),
-                        )
-                    };
-                    if derr != ERROR_SUCCESS {
-                        return Err(format!(
-                            "RegSetValueExW failed for service '{}\\DelayedAutostart': WIN32_ERROR({})",
-                            change.name, derr.0
-                        ));
-                    }
-                } else {
-                    let derr = unsafe { RegDeleteValueW(key.0, PCWSTR(delayed_w.as_ptr())) };
-                    if derr != ERROR_SUCCESS && derr != ERROR_FILE_NOT_FOUND {
-                        return Err(format!(
-                            "RegDeleteValueW failed for service '{}\\DelayedAutostart': WIN32_ERROR({})",
-                            change.name, derr.0
-                        ));
-                    }
-                }
-
-                report.applied += 1;
-                on_log(&format!(
-                    "Service '{}' -> {} (Start={start_dword}, DelayedAutostart={set_delayed})",
-                    change.name,
-                    change.start_type.label()
-                ));
-            }
-            Ok(())
-        })();
-
-        // Guarantee loaded SYSTEM hive is closed and unloaded BEFORE unmount_wim runs
-        let unload_res = session.unload_all(&mut on_log);
-        apply_res?;
-        unload_res?;
-        Ok(report)
+        combine_apply_and_unload(apply_res, unload_res)
     }
 }
 
 #[cfg(windows)]
 pub use win32_impl::{
     apply_reg_files_to_mount, apply_reg_files_to_mount_cancellable,
-    apply_reg_ops_to_mount_cancellable, apply_service_changes_to_mount_cancellable,
-    enable_backup_restore_privileges, read_offline_services_from_mount, unload_hive_by_name,
+    apply_reg_ops_to_mount_cancellable, enable_backup_restore_privileges, unload_hive_by_name,
 };
 
 #[cfg(not(windows))]
@@ -1358,36 +990,6 @@ where
     Err("Offline registry operations are only supported on Windows.".to_string())
 }
 
-#[cfg(not(windows))]
-pub fn read_offline_services_from_mount<F, C>(
-    _mount_dir: &Path,
-    _inspect_dir: &Path,
-    _workspace_dir: &Path,
-    _is_cancelled: C,
-    _on_log: F,
-) -> Result<Vec<RawOfflineService>, String>
-where
-    F: FnMut(&str),
-    C: Fn() -> bool,
-{
-    Err("Offline registry operations are only supported on Windows.".to_string())
-}
-
-#[cfg(not(windows))]
-pub fn apply_service_changes_to_mount_cancellable<F, C>(
-    _mount_dir: &Path,
-    _workspace_dir: &Path,
-    _changes: &[ServiceStartChange],
-    _is_cancelled: C,
-    _on_log: F,
-) -> Result<ServiceApplyReport, String>
-where
-    F: FnMut(&str),
-    C: Fn() -> bool,
-{
-    Err("Offline registry operations are only supported on Windows.".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1395,6 +997,7 @@ mod tests {
     #[test]
     fn validates_temp_hive_names_strictly() {
         assert!(is_valid_temp_hive_name("ISOCRAFT_1234_SOFTWARE"));
+        assert!(is_valid_temp_hive_name("ISOCRAFT_1234_18f0a0001_SOFTWARE"));
         assert!(is_valid_temp_hive_name("ISOCRAFT_99_NTUSER"));
 
         assert!(!is_valid_temp_hive_name(""));
@@ -1410,34 +1013,32 @@ mod tests {
     }
 
     #[test]
-    fn blocks_protected_root_deletions_and_allows_subkeys() {
-        assert!(is_protected_root_delete(OfflineHive::Software, ""));
-        assert!(is_protected_root_delete(OfflineHive::Software, "Classes"));
-        assert!(is_protected_root_delete(
-            OfflineHive::Software,
-            "\\classes\\"
-        ));
-        assert!(is_protected_root_delete(OfflineHive::System, "Select"));
-        assert!(is_protected_root_delete(
-            OfflineHive::System,
-            "ControlSet001"
-        ));
-        assert!(is_protected_root_delete(
-            OfflineHive::System,
-            "controlset002"
-        ));
+    fn generates_unique_valid_temp_hive_names() {
+        let n1 = next_hive_nonce();
+        let n2 = next_hive_nonce();
+        assert_ne!(n1, n2);
 
-        assert!(!is_protected_root_delete(
-            OfflineHive::Software,
-            r"Classes\MyCustomExt"
-        ));
-        assert!(!is_protected_root_delete(
-            OfflineHive::System,
-            r"ControlSet001\Services\Foo"
-        ));
-        assert!(!is_protected_root_delete(
-            OfflineHive::DefaultUser,
-            r"Software\MyApp"
-        ));
+        let h1 = make_temp_hive_name(1234, &n1, "SYSTEM_RO");
+        let h2 = make_temp_hive_name(1234, &n2, "SYSTEM_RO");
+        assert_ne!(h1, h2);
+        assert!(is_valid_temp_hive_name(&h1));
+        assert!(is_valid_temp_hive_name(&h2));
+    }
+
+    #[test]
+    fn combines_apply_and_unload_errors() {
+        assert_eq!(combine_apply_and_unload(Ok(42), Ok(())), Ok(42));
+        assert_eq!(
+            combine_apply_and_unload::<()>(Err("apply err".into()), Ok(())),
+            Err("apply err".into())
+        );
+        assert_eq!(
+            combine_apply_and_unload(Ok(42), Err("unload err".into())),
+            Err("unload err".into())
+        );
+        assert_eq!(
+            combine_apply_and_unload::<()>(Err("apply err".into()), Err("unload err".into())),
+            Err("apply err; additionally hive unload failed: unload err".into())
+        );
     }
 }

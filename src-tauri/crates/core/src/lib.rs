@@ -14,6 +14,7 @@ pub mod preset;
 pub mod process;
 pub mod reg_parser;
 pub mod registry;
+pub mod registry_services;
 pub mod services;
 pub mod settings;
 pub mod storage;

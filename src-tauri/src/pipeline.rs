@@ -27,9 +27,8 @@ use isocraft_core::post_setup::{
 };
 use isocraft_core::process::OperationKind;
 use isocraft_core::reg_parser::preview_reg_file;
-use isocraft_core::registry::{
-    apply_reg_files_to_mount_cancellable, apply_service_changes_to_mount_cancellable,
-};
+use isocraft_core::registry::apply_reg_files_to_mount_cancellable;
+use isocraft_core::registry_services::apply_service_changes_to_mount_cancellable;
 use isocraft_core::services::validate_services_plan;
 use isocraft_core::updates::{apply_updates, inspect_update_path, run_component_cleanup};
 use isocraft_core::wim::{
@@ -1632,6 +1631,20 @@ mod tests {
             enabled: true,
         });
         assert!(preflight_validate_build_config(&cfg, &dir).is_err());
+
+        // Protected root deletion in .reg rejected upfront in preflight
+        let root_del_reg = dir.join("root_del.reg");
+        std::fs::write(
+            &root_del_reg,
+            "Windows Registry Editor Version 5.00\r\n[-HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet]\r\n",
+        )
+        .unwrap();
+        cfg.registry.reg_files = vec![RegQueueEntry {
+            path: root_del_reg.to_string_lossy().to_string(),
+            enabled: true,
+        }];
+        let err = preflight_validate_build_config(&cfg, &dir).unwrap_err();
+        assert!(err.contains("protected root key"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

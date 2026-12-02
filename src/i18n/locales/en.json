@@ -889,11 +889,13 @@
     "invalidDwordHex": "Invalid DWORD hex value '{{value}}'",
     "invalidHexType": "Invalid hex(<type>) specifier '{{spec}}'",
     "expandSzOddBytes": "REG_EXPAND_SZ (hex(2)) byte count must be even, got {{count}}",
+    "szOddBytes": "REG_SZ (hex(1)) byte count must be even, got {{count}}",
     "dwordByteCount": "REG_DWORD (hex(4)) requires 4 bytes, got {{count}}",
     "multiSzOddBytes": "REG_MULTI_SZ (hex(7)) byte count must be even, got {{count}}",
     "qwordByteCount": "REG_QWORD (hex(b)) requires 8 bytes, got {{count}}",
     "unsupportedValueSyntax": "Unsupported registry value syntax: '{{syntax}}'",
     "regLinkNotAllowed": "REG_LINK (hex(6)) values are not allowed in offline registry files.",
+    "protectedRootDelete": "Refusing to delete protected root key '{{key}}' in offline hive '{{hive}}'.",
     "failedReadFile": "Failed reading '{{path}}': {{details}}",
     "previewTruncated": "Preview truncated to first {{limit}} operations (total: {{total}})."
   },

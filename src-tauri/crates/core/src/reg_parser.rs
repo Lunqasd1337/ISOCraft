@@ -53,6 +53,25 @@ impl OfflineHive {
     }
 }
 
+/// Returns true if deleting `resolved_subkey` inside `hive` would destroy a critical root
+/// of the offline hive (e.g., hive root, `SOFTWARE\Classes`, `SYSTEM\Select`, `SYSTEM\ControlSetNNN`).
+pub fn is_protected_root_delete(hive: OfflineHive, resolved_subkey: &str) -> bool {
+    let norm = resolved_subkey.trim_matches('\\').to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    match hive {
+        OfflineHive::Software => norm == "classes",
+        OfflineHive::System => {
+            norm == "select"
+                || (norm.starts_with("controlset")
+                    && norm.len() == 13
+                    && norm[10..].bytes().all(|b| b.is_ascii_digit()))
+        }
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegValueData {
     Sz(String),
@@ -157,7 +176,7 @@ fn decode_utf16le_z(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn decode_utf16le_multi(bytes: &[u8]) -> Vec<String> {
+pub(crate) fn decode_utf16le_multi(bytes: &[u8]) -> Vec<String> {
     let units: Vec<u16> = bytes
         .as_chunks::<2>()
         .0
@@ -168,9 +187,10 @@ fn decode_utf16le_multi(bytes: &[u8]) -> Vec<String> {
     let mut start = 0usize;
     for (idx, &u) in units.iter().enumerate() {
         if u == 0 {
-            if idx > start {
-                items.push(String::from_utf16_lossy(&units[start..idx]));
+            if idx == start {
+                return items;
             }
+            items.push(String::from_utf16_lossy(&units[start..idx]));
             start = idx + 1;
         }
     }
@@ -442,15 +462,131 @@ fn parse_hex_byte_list(raw: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn encode_ansi_or_utf8_to_utf16le(segment: &[u8], out: &mut Vec<u8>) {
-    if let Ok(s) = std::str::from_utf8(segment) {
-        for cu in s.encode_utf16() {
-            out.extend_from_slice(&cu.to_le_bytes());
+fn cp1252_byte_to_u16(b: u8) -> u16 {
+    match b {
+        0x80 => 0x20AC,
+        0x82 => 0x201A,
+        0x83 => 0x0192,
+        0x84 => 0x201E,
+        0x85 => 0x2026,
+        0x86 => 0x2020,
+        0x87 => 0x2021,
+        0x88 => 0x02C6,
+        0x89 => 0x2030,
+        0x8A => 0x0160,
+        0x8B => 0x2039,
+        0x8C => 0x0152,
+        0x8E => 0x017D,
+        0x91 => 0x2018,
+        0x92 => 0x2019,
+        0x93 => 0x201C,
+        0x94 => 0x201D,
+        0x95 => 0x2022,
+        0x96 => 0x2013,
+        0x97 => 0x2014,
+        0x98 => 0x02DC,
+        0x99 => 0x2122,
+        0x9A => 0x0161,
+        0x9B => 0x203A,
+        0x9C => 0x0153,
+        0x9E => 0x017E,
+        0x9F => 0x0178,
+        other => u16::from(other),
+    }
+}
+
+#[cfg(windows)]
+mod ansi_win32 {
+    use super::cp1252_byte_to_u16;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+
+    pub(super) fn decode_ansi_with_codepage(bytes: &[u8], code_page: u32) -> Vec<u16> {
+        if bytes.is_empty() {
+            return Vec::new();
         }
-    } else {
-        for &b in segment {
-            out.extend_from_slice(&u16::from(b).to_le_bytes());
+        if bytes.is_ascii() {
+            return bytes.iter().map(|&b| u16::from(b)).collect();
         }
+        let Ok(in_len) = i32::try_from(bytes.len()) else {
+            return bytes.iter().map(|&b| cp1252_byte_to_u16(b)).collect();
+        };
+        let required = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                0,
+                bytes.as_ptr(),
+                in_len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if required <= 0 {
+            return bytes.iter().map(|&b| cp1252_byte_to_u16(b)).collect();
+        }
+        let mut out = vec![0u16; required as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                code_page,
+                0,
+                bytes.as_ptr(),
+                in_len,
+                out.as_mut_ptr(),
+                required,
+            )
+        };
+        if written <= 0 {
+            return bytes.iter().map(|&b| cp1252_byte_to_u16(b)).collect();
+        }
+        out.truncate(written as usize);
+        out
+    }
+}
+
+fn decode_ansi_to_utf16(bytes: &[u8]) -> Vec<u16> {
+    #[cfg(windows)]
+    {
+        ansi_win32::decode_ansi_with_codepage(bytes, 0)
+    }
+    #[cfg(not(windows))]
+    {
+        bytes.iter().map(|&b| cp1252_byte_to_u16(b)).collect()
+    }
+}
+
+pub(crate) fn decode_reg_file_bytes(bytes: &[u8]) -> String {
+    let has_bom = bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+        || bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let sample_len = bytes.len().min(128);
+    let looks_like_utf16le_without_bom = sample_len >= 4 && bytes.len().is_multiple_of(2) && {
+        let pairs = sample_len / 2;
+        let zero_odd = (0..pairs).filter(|&i| bytes[i * 2 + 1] == 0).count();
+        let has_ascii_even = (0..pairs).any(|i| bytes[i * 2].is_ascii_graphic());
+        has_ascii_even && zero_odd * 4 >= pairs * 3
+    };
+    if has_bom || looks_like_utf16le_without_bom {
+        return decode_text_bytes(bytes);
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_owned();
+    }
+    String::from_utf16_lossy(&decode_ansi_to_utf16(bytes))
+}
+
+fn encode_ansi_to_utf16le(segment: &[u8], out: &mut Vec<u8>) {
+    for cu in decode_ansi_to_utf16(segment) {
+        out.extend_from_slice(&cu.to_le_bytes());
     }
 }
 
@@ -459,9 +595,9 @@ fn regedit4_bytes_to_utf16le(bytes: &[u8], double_null: bool) -> Vec<u8> {
     if double_null {
         for seg in bytes.split(|&b| b == 0) {
             if seg.is_empty() {
-                continue;
+                break;
             }
-            encode_ansi_or_utf8_to_utf16le(seg, &mut out);
+            encode_ansi_to_utf16le(seg, &mut out);
             out.extend_from_slice(&[0, 0]);
         }
         if out.is_empty() {
@@ -471,7 +607,7 @@ fn regedit4_bytes_to_utf16le(bytes: &[u8], double_null: bool) -> Vec<u8> {
         }
     } else {
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-        encode_ansi_or_utf8_to_utf16le(&bytes[..end], &mut out);
+        encode_ansi_to_utf16le(&bytes[..end], &mut out);
         out.extend_from_slice(&[0, 0]);
     }
     out
@@ -516,7 +652,21 @@ fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>,
         let bytes = parse_hex_byte_list(&trimmed[close_paren + 2..])?;
         let data = match reg_type {
             0 => RegValueData::None(bytes),
-            1 => RegValueData::Raw { reg_type: 1, bytes },
+            1 => {
+                if is_regedit4 {
+                    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                    let decoded = String::from_utf16_lossy(&decode_ansi_to_utf16(&bytes[..end]));
+                    RegValueData::Sz(decoded)
+                } else {
+                    if !bytes.len().is_multiple_of(2) {
+                        return Err(format!(
+                            "REG_SZ (hex(1)) byte count must be even, got {}",
+                            bytes.len()
+                        ));
+                    }
+                    RegValueData::Sz(decode_utf16le_z(&bytes))
+                }
+            }
             2 => {
                 if is_regedit4 {
                     RegValueData::ExpandSz(regedit4_bytes_to_utf16le(&bytes, false))
@@ -581,7 +731,32 @@ fn parse_value_rhs(rhs: &str, is_regedit4: bool) -> Result<Option<RegValueData>,
     Err(format!("Unsupported registry value syntax: '{trimmed}'"))
 }
 
+fn split_value_lhs_rhs(line: &str) -> Result<(String, &str), String> {
+    if let Some(after_at) = line.strip_prefix('@') {
+        let after_at_trimmed = after_at.trim_start();
+        let Some(rhs) = after_at_trimmed.strip_prefix('=') else {
+            return Err("Expected '=' after '@' default value.".to_string());
+        };
+        Ok((String::new(), rhs))
+    } else if line.starts_with('"') {
+        let (name, rest) = parse_quoted_string_literal(line)?;
+        let rest_trimmed = rest.trim_start();
+        let Some(rhs) = rest_trimmed.strip_prefix('=') else {
+            return Err(format!("Expected '=' after value name \"{name}\"."));
+        };
+        Ok((name, rhs))
+    } else {
+        Err(format!("Invalid registry entry '{line}'."))
+    }
+}
+
+fn is_hex_rhs(rhs: &str) -> bool {
+    let lower = rhs.trim_start().to_ascii_lowercase();
+    lower.starts_with("hex:") || (lower.starts_with("hex(") && lower.contains("):"))
+}
+
 pub fn parse_reg_content(content: &str) -> ParsedRegFile {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut operations = Vec::new();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
@@ -643,6 +818,27 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
 
             match map_offline_key_path(key_str) {
                 KeyMapOutcome::Mapped(mapped) => {
+                    if is_delete {
+                        let resolved = if mapped.uses_current_control_set {
+                            if mapped.subkey.is_empty() {
+                                "ControlSet001".to_string()
+                            } else {
+                                format!("ControlSet001\\{}", mapped.subkey)
+                            }
+                        } else {
+                            mapped.subkey.clone()
+                        };
+                        if is_protected_root_delete(mapped.hive, &resolved) {
+                            errors.push(format!(
+                                "Line {start_line_num}: Refusing to delete protected root key '{}' in offline hive '{}'.",
+                                mapped.original_key,
+                                mapped.hive.label()
+                            ));
+                            current_section = None;
+                            in_unsupported_section = false;
+                            continue;
+                        }
+                    }
                     in_unsupported_section = false;
                     let kind = if is_delete {
                         ParsedOpKind::DeleteKey
@@ -677,9 +873,11 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
             continue;
         }
 
-        // Join backslash line continuations for value lines
+        // Join backslash line continuations strictly for hex value lines
+        let should_join_continuations =
+            split_value_lhs_rhs(line_trimmed).is_ok_and(|(_, rhs)| is_hex_rhs(rhs));
         let mut logical = line_trimmed.to_string();
-        while logical.ends_with('\\') && idx < raw_lines.len() {
+        while should_join_continuations && logical.ends_with('\\') && idx < raw_lines.len() {
             logical.pop();
             let cont = raw_lines[idx].trim_start();
             logical.push_str(cont.trim_end());
@@ -697,37 +895,12 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
             continue;
         };
 
-        let (value_name, rhs) = if let Some(after_at) = logical.strip_prefix('@') {
-            let after_at_trimmed = after_at.trim_start();
-            let Some(rhs) = after_at_trimmed.strip_prefix('=') else {
-                errors.push(format!(
-                    "Line {start_line_num}: Expected '=' after '@' default value."
-                ));
+        let (value_name, rhs) = match split_value_lhs_rhs(&logical) {
+            Ok(parts) => parts,
+            Err(err) => {
+                errors.push(format!("Line {start_line_num}: {err}"));
                 continue;
-            };
-            (String::new(), rhs)
-        } else if logical.starts_with('"') {
-            match parse_quoted_string_literal(&logical) {
-                Ok((name, rest)) => {
-                    let rest_trimmed = rest.trim_start();
-                    let Some(rhs) = rest_trimmed.strip_prefix('=') else {
-                        errors.push(format!(
-                            "Line {start_line_num}: Expected '=' after value name \"{name}\"."
-                        ));
-                        continue;
-                    };
-                    (name, rhs)
-                }
-                Err(e) => {
-                    errors.push(format!("Line {start_line_num}: {e}"));
-                    continue;
-                }
             }
-        } else {
-            errors.push(format!(
-                "Line {start_line_num}: Invalid registry entry '{logical}'."
-            ));
-            continue;
         };
 
         if value_name.contains('\0') {
@@ -781,7 +954,7 @@ pub fn parse_reg_content(content: &str) -> ParsedRegFile {
 
 pub fn preview_reg_file(path: &Path) -> Result<RegFilePreview, String> {
     let bytes = read_file_bounded(path, MAX_REG_FILE_BYTES, true)?;
-    let content = decode_text_bytes(&bytes);
+    let content = decode_reg_file_bytes(&bytes);
     let parsed = parse_reg_content(&content);
 
     let mut total_set = 0usize;
@@ -1117,5 +1290,265 @@ Windows Registry Editor Version 5.00
         let parsed = parse_reg_content(reg);
         assert_eq!(parsed.errors.len(), 1);
         assert!(parsed.errors[0].contains("REG_LINK (hex(6))"));
+    }
+
+    #[test]
+    fn blocks_protected_root_deletions_and_allows_subkeys() {
+        assert!(is_protected_root_delete(OfflineHive::Software, ""));
+        assert!(is_protected_root_delete(OfflineHive::Software, "Classes"));
+        assert!(is_protected_root_delete(
+            OfflineHive::Software,
+            "\\classes\\"
+        ));
+        assert!(is_protected_root_delete(OfflineHive::System, "Select"));
+        assert!(is_protected_root_delete(
+            OfflineHive::System,
+            "ControlSet001"
+        ));
+        assert!(is_protected_root_delete(
+            OfflineHive::System,
+            "controlset002"
+        ));
+
+        assert!(!is_protected_root_delete(
+            OfflineHive::Software,
+            r"Classes\MyCustomExt"
+        ));
+        assert!(!is_protected_root_delete(
+            OfflineHive::System,
+            r"ControlSet001\Services\Foo"
+        ));
+        assert!(!is_protected_root_delete(
+            OfflineHive::DefaultUser,
+            r"Software\MyApp"
+        ));
+    }
+
+    #[test]
+    fn rejects_protected_root_deletions_in_parse_and_preview() {
+        let reg = "Windows Registry Editor Version 5.00\r\n\
+[-HKLM\\SOFTWARE]\r\n\
+[-HKLM\\SOFTWARE\\Classes]\r\n\
+[-HKCR]\r\n\
+[-HKLM\\SYSTEM\\Select]\r\n\
+[-HKLM\\SYSTEM\\ControlSet001]\r\n\
+[-HKLM\\SYSTEM\\CurrentControlSet]\r\n\
+[-HKCU]\r\n\
+[-HKLM\\SOFTWARE\\Classes\\MyCustomExt]\r\n\
+[-HKLM\\SYSTEM\\CurrentControlSet\\Services\\Foo]\r\n";
+
+        let parsed = parse_reg_content(reg);
+        assert_eq!(parsed.errors.len(), 7, "errors: {:?}", parsed.errors);
+        assert!(
+            parsed
+                .errors
+                .iter()
+                .all(|e| e.contains("Refusing to delete protected root key"))
+        );
+        assert_eq!(parsed.operations.len(), 2);
+        assert!(
+            parsed
+                .operations
+                .iter()
+                .all(|op| op.kind == ParsedOpKind::DeleteKey)
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "isocraft_reg_prot_root_test_{}_{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let reg_path = dir.join("protected_delete.reg");
+        fs::write(&reg_path, reg).unwrap();
+        let preview = preview_reg_file(&reg_path).unwrap();
+        assert!(!preview.valid);
+        assert_eq!(preview.errors.len(), 7);
+        assert_eq!(preview.total_delete, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_hex1_reg_sz_for_v5_and_regedit4() {
+        let reg_v5 = "Windows Registry Editor Version 5.00\r\n\
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Hex1Test]\r\n\
+\"ValidSz\"=hex(1):48,00,69,00,00,00\r\n\
+\"EmptySz\"=hex(1):\r\n\
+\"OddSz\"=hex(1):41,00,42\r\n";
+        let parsed_v5 = parse_reg_content(reg_v5);
+        assert_eq!(parsed_v5.errors.len(), 1, "errors: {:?}", parsed_v5.errors);
+        assert!(parsed_v5.errors[0].contains("REG_SZ (hex(1))"));
+        assert_eq!(
+            parsed_v5.operations[1].value_data,
+            Some(RegValueData::Sz("Hi".to_string()))
+        );
+        assert_eq!(
+            parsed_v5.operations[2].value_data,
+            Some(RegValueData::Sz(String::new()))
+        );
+
+        let reg_r4 = "REGEDIT4\r\n\
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\Hex1Legacy]\r\n\
+\"LegacySz\"=hex(1):48,69,00\r\n";
+        let parsed_r4 = parse_reg_content(reg_r4);
+        assert!(
+            parsed_r4.errors.is_empty(),
+            "errors: {:?}",
+            parsed_r4.errors
+        );
+        let sz_data = parsed_r4.operations[1].value_data.as_ref().unwrap();
+        assert_eq!(sz_data, &RegValueData::Sz("Hi".to_string()));
+        assert_eq!(
+            sz_data.to_win32_bytes(),
+            vec![0x48, 0x00, 0x69, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn converts_non_ascii_ansi_in_regedit4() {
+        assert_eq!(cp1252_byte_to_u16(0x80), 0x20AC);
+        assert_eq!(cp1252_byte_to_u16(0x96), 0x2013);
+        assert_eq!(cp1252_byte_to_u16(0xE9), 0x00E9);
+
+        #[cfg(windows)]
+        {
+            let cp1251 =
+                ansi_win32::decode_ansi_with_codepage(&[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2], 1251);
+            assert_eq!(String::from_utf16_lossy(&cp1251), "Привет");
+
+            let cp1252 = ansi_win32::decode_ansi_with_codepage(&[0x80, 0x96, 0xE9], 1252);
+            assert_eq!(String::from_utf16_lossy(&cp1252), "€–é");
+        }
+
+        // Bytes [0xD0, 0x90] are valid 2-byte UTF-8 ('А'), which REGEDIT4 must treat as ANSI, not UTF-8,
+        // and [0x80, 0xE9] is invalid UTF-8.
+        let expected_sz = String::from_utf16_lossy(&decode_ansi_to_utf16(&[0xD0, 0x90]));
+        let expected_multi = String::from_utf16_lossy(&decode_ansi_to_utf16(&[0x80, 0xE9]));
+        let reg = "REGEDIT4\r\n\
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\AnsiTest]\r\n\
+\"Hex1\"=hex(1):d0,90,00\r\n\
+\"Hex2\"=hex(2):d0,90,00\r\n\
+\"Hex7\"=hex(7):80,e9,00,00\r\n";
+        let parsed = parse_reg_content(reg);
+        assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+        assert_eq!(
+            parsed.operations[1].value_data,
+            Some(RegValueData::Sz(expected_sz.clone()))
+        );
+        if let Some(RegValueData::ExpandSz(bytes)) = &parsed.operations[2].value_data {
+            assert_eq!(decode_utf16le_z(bytes), expected_sz);
+        } else {
+            panic!("expected ExpandSz");
+        }
+        if let Some(RegValueData::MultiSz(bytes)) = &parsed.operations[3].value_data {
+            assert_eq!(decode_utf16le_multi(bytes), vec![expected_multi]);
+        } else {
+            panic!("expected MultiSz");
+        }
+
+        let raw_ansi =
+            b"REGEDIT4\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\AnsiFile]\r\n\"Val\"=\"\x80\xE9\"\r\n";
+        let decoded = decode_reg_file_bytes(raw_ansi);
+        assert!(!decoded.contains('\u{FFFD}'));
+        assert!(
+            decoded.contains(&String::from_utf16_lossy(&decode_ansi_to_utf16(&[
+                0x80, 0xE9
+            ])))
+        );
+    }
+
+    #[test]
+    fn stops_multi_sz_decoding_at_double_null() {
+        let utf16_with_tail: Vec<u8> = [b'A' as u16, 0, 0, b'B' as u16, 0, 0]
+            .iter()
+            .flat_map(|cu| cu.to_le_bytes())
+            .collect();
+        assert_eq!(decode_utf16le_multi(&utf16_with_tail), vec!["A"]);
+        assert!(decode_utf16le_multi(&[0, 0, 0, 0, b'X', 0, 0, 0]).is_empty());
+
+        let reg = "REGEDIT4\r\n\
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\MultiStop]\r\n\
+\"List\"=hex(7):41,00,00,42,00,00\r\n";
+        let parsed = parse_reg_content(reg);
+        assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
+        assert_eq!(
+            parsed.operations[1]
+                .value_data
+                .as_ref()
+                .unwrap()
+                .preview_string(),
+            "[A]"
+        );
+    }
+
+    #[test]
+    fn strips_utf8_bom_on_parse_reg_content_entry() {
+        let v5 = "\u{feff}Windows Registry Editor Version 5.00\r\n\
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\BomV5]\r\n\
+\"K\"=dword:00000001\r\n";
+        let parsed_v5 = parse_reg_content(v5);
+        assert!(
+            parsed_v5.errors.is_empty(),
+            "errors: {:?}",
+            parsed_v5.errors
+        );
+        assert_eq!(parsed_v5.operations.len(), 2);
+
+        let r4 = "\u{feff}REGEDIT4\r\n\
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\BomR4]\r\n\
+\"K\"=dword:00000001\r\n";
+        let parsed_r4 = parse_reg_content(r4);
+        assert!(
+            parsed_r4.errors.is_empty(),
+            "errors: {:?}",
+            parsed_r4.errors
+        );
+        assert_eq!(parsed_r4.operations.len(), 2);
+    }
+
+    #[test]
+    fn limits_backslash_continuations_to_hex_values_only() {
+        let reg = "Windows Registry Editor Version 5.00\r\n\
+[HKEY_LOCAL_MACHINE\\HARDWARE\\Ignored]\r\n\
+\"IgnoredMulti\"=hex:01,02,\\\r\n  03,04\r\n\
+\"IgnoredNonHex\"=\"C:\\\" ; comment \\\r\n\
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\AfterUnsupported]\r\n\
+\"PathWithComment\"=\"C:\\\\\" ; trailing backslash in comment \\\r\n\
+\"AfterComment\"=dword:00000001\r\n\
+\"BadString\"=\"C:\\\r\n\
+\"AfterBadString\"=dword:00000002\r\n\
+\"HexMulti\"=hex(2):41,00,\\\r\n  00,00\r\n";
+
+        let parsed = parse_reg_content(reg);
+        assert_eq!(parsed.warnings.len(), 1);
+        assert_eq!(parsed.errors.len(), 1, "errors: {:?}", parsed.errors);
+        assert!(parsed.errors[0].contains("Unterminated quoted string"));
+
+        // CreateKey(AfterUnsupported), PathWithComment, AfterComment, AfterBadString, HexMulti
+        assert_eq!(parsed.operations.len(), 5);
+        assert_eq!(parsed.operations[0].subkey, "AfterUnsupported");
+        assert_eq!(
+            parsed.operations[1].value_data,
+            Some(RegValueData::Sz(r"C:\".to_string()))
+        );
+        assert_eq!(
+            parsed.operations[2].value_data,
+            Some(RegValueData::Dword(1))
+        );
+        assert_eq!(
+            parsed.operations[3].value_data,
+            Some(RegValueData::Dword(2))
+        );
+        assert_eq!(
+            parsed.operations[4]
+                .value_data
+                .as_ref()
+                .unwrap()
+                .preview_string(),
+            "\"A\""
+        );
     }
 }
