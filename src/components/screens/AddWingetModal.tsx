@@ -15,8 +15,9 @@ import {
 } from "lucide-react";
 import { FluentModal, useAnimatedModalClose } from "../FluentModal";
 import { FluentSegmentedControl } from "../FluentMotion";
-import { localizeBackendError } from "../../utils/backendErrors";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import type {
+  BackendErrorValue,
   PostSetupItem,
   WingetScope,
   WingetSearchEntry,
@@ -88,7 +89,7 @@ export function AddWingetModal({
   const [searching, setSearching] = useState(false);
   const [refreshingIndex, setRefreshingIndex] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchError, setSearchError] = useState<BackendErrorValue | null>(null);
   const [indexUpdatedAt, setIndexUpdatedAt] = useState<string | null>(null);
 
   const [selectedPackages, setSelectedPackages] = useState<Map<string, WingetSearchEntry>>(
@@ -174,7 +175,7 @@ export function AddWingetModal({
         }
       } catch (err) {
         if (!mountedRef.current || searchSeqRef.current !== reqId) return;
-        setSearchError(String(err));
+        setSearchError(toBackendError(err));
         if (trimmed) {
           setResults([]);
           setHasSearched(true);
@@ -496,7 +497,7 @@ export function AddWingetModal({
             <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-center px-4">
               <AlertTriangle className="w-5 h-5 text-status-danger" strokeWidth={1.75} />
               <div className="text-[12px] text-status-danger max-w-md break-words">
-                {localizeBackendError(searchError)}
+                {localizeApiError(searchError)}
               </div>
               <button
                 type="button"

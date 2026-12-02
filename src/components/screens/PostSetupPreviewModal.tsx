@@ -4,8 +4,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { AlertTriangle, Check, Copy, FileCode2, Loader2, X } from "lucide-react";
 import { FluentModal, useAnimatedModalClose } from "../FluentModal";
 import { FluentSegmentedControl } from "../FluentMotion";
-import { localizeBackendError } from "../../utils/backendErrors";
-import type { PostSetupPreview, PostSetupQueueState } from "../../types/studio";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
+import type {
+  BackendErrorValue,
+  PostSetupPreview,
+  PostSetupQueueState,
+} from "../../types/studio";
 
 interface PostSetupPreviewModalProps {
   plan: PostSetupQueueState;
@@ -30,7 +34,7 @@ export function PostSetupPreviewModal({
 }: PostSetupPreviewModalProps) {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<BackendErrorValue | null>(null);
   const [preview, setPreview] = useState<PostSetupPreview | null>(null);
   const [activeTab, setActiveTab] = useState<PreviewTabId>("beforeLogon");
   const [copied, setCopied] = useState(false);
@@ -55,7 +59,7 @@ export function PostSetupPreviewModal({
         else if (res.autounattendSnippet) setActiveTab("autounattend");
       })
       .catch((err) => {
-        if (active) setError(String(err));
+        if (active) setError(toBackendError(err));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -163,7 +167,7 @@ export function PostSetupPreviewModal({
         ) : error ? (
           <div className="px-4 py-3 rounded-lg bg-status-danger-bg text-status-danger text-[12.5px] flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-            <span className="break-words">{localizeBackendError(error)}</span>
+            <span className="break-words">{localizeApiError(error)}</span>
           </div>
         ) : tabs.length === 0 ? (
           <div className="py-10 text-center text-[13px] text-text-secondary">

@@ -1,4 +1,5 @@
-use crate::fs_utils::{is_symlink_or_reparse, read_file_bounded};
+use crate::error::{ApiError, ErrorCode};
+use crate::fs_utils::is_symlink_or_reparse;
 use crate::process::{
     ProcessGuard, run_tracked_command_raw_cancellable, run_tracked_command_raw_limited,
 };
@@ -61,29 +62,41 @@ pub(crate) enum HttpsError {
     TooManyRedirects(String),
     SizeLimitExceeded(u64),
     CurlExit { exit_code: i32, stderr: String },
+    Api(ApiError),
     Io(String),
 }
 
 impl HttpsError {
-    pub(crate) fn into_message_with(self, context: &str) -> String {
+    pub(crate) fn into_api_error(self, context: &str) -> ApiError {
         match self {
-            Self::Cancelled => "Operation cancelled by user.".to_string(),
-            Self::BlockedRedirect(url) => {
-                format!("Blocked download redirect to untrusted host: '{url}'.")
-            }
-            Self::MissingLocation { status, url } => {
-                format!("HTTP {status} redirect missing Location header from '{url}'.")
-            }
-            Self::TooManyRedirects(url) => {
-                format!("Too many redirects resolving download URL '{url}'.")
-            }
-            Self::SizeLimitExceeded(max_bytes) => {
-                format!("{context} exceeded maximum allowed size of {max_bytes} bytes.")
-            }
+            Self::Cancelled => ApiError::cancelled(),
+            Self::BlockedRedirect(url) => ApiError::new(
+                ErrorCode::BlockedUntrustedRedirect,
+                format!("Blocked download redirect to untrusted host: '{url}'."),
+            )
+            .with_param("url", url),
+            Self::MissingLocation { status, url } => ApiError::new(
+                ErrorCode::RedirectMissingLocation,
+                format!("HTTP {status} redirect missing Location header from '{url}'."),
+            )
+            .with_param("status", status.to_string())
+            .with_param("url", url),
+            Self::TooManyRedirects(url) => ApiError::new(
+                ErrorCode::TooManyRedirects,
+                format!("Too many redirects resolving download URL '{url}'."),
+            )
+            .with_param("url", url),
+            Self::SizeLimitExceeded(max_bytes) => ApiError::new(
+                ErrorCode::FileTooLarge,
+                format!("{context} exceeded maximum allowed size of {max_bytes} bytes."),
+            )
+            .with_param("path", context.to_string())
+            .with_param("maxBytes", max_bytes.to_string()),
             Self::CurlExit { exit_code, stderr } => {
-                format!("{context} (exit {exit_code}): {stderr}")
+                ApiError::unknown(format!("{context} (exit {exit_code}): {stderr}"))
             }
-            Self::Io(msg) => msg,
+            Self::Api(err) => err,
+            Self::Io(msg) => ApiError::unknown(msg),
         }
     }
 }
@@ -413,14 +426,18 @@ pub(crate) fn parse_curl_meta_trailer<'a>(
     Ok((payload, status, effective_url))
 }
 
-fn ensure_non_symlink_if_exists(path: &Path) -> Result<(), HttpsError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
+async fn ensure_non_symlink_if_exists(path: &Path) -> Result<(), HttpsError> {
+    if let Ok(meta) = tokio::fs::symlink_metadata(path).await
         && is_symlink_or_reparse(&meta)
     {
-        return Err(HttpsError::Io(format!(
-            "Refusing to overwrite symlink or reparse point at '{}'.",
-            path.display()
-        )));
+        let path_str = path.to_string_lossy().to_string();
+        return Err(HttpsError::Api(
+            ApiError::new(
+                ErrorCode::SymlinkOverwriteBlocked,
+                format!("Refusing to overwrite symlink or reparse point at '{path_str}'."),
+            )
+            .with_param("path", path_str),
+        ));
     }
     Ok(())
 }
@@ -523,12 +540,12 @@ pub(crate) async fn https_fetch_bounded(
         let out = run_tracked_command_raw_limited(&curl_str, &args, None, guard, raw_limit)
             .await
             .map_err(|e| {
-                if e == "Operation cancelled by user." {
+                if e.is_cancelled() {
                     HttpsError::Cancelled
-                } else if e.contains("exceeded maximum allowed limit") {
+                } else if e.code == ErrorCode::FileTooLarge {
                     HttpsError::SizeLimitExceeded(max_body_bytes as u64)
                 } else {
-                    HttpsError::Io(e)
+                    HttpsError::Api(e)
                 }
             })?;
 
@@ -620,8 +637,8 @@ where
             return Err(HttpsError::BlockedRedirect(current_url));
         }
 
-        ensure_non_symlink_if_exists(part_path)?;
-        ensure_non_symlink_if_exists(hdr_path)?;
+        ensure_non_symlink_if_exists(part_path).await?;
+        ensure_non_symlink_if_exists(hdr_path).await?;
         let _ = tokio::fs::remove_file(part_path).await;
         let _ = tokio::fs::remove_file(hdr_path).await;
 
@@ -712,10 +729,10 @@ where
             Err(e) => {
                 let _ = tokio::fs::remove_file(part_path).await;
                 let _ = tokio::fs::remove_file(hdr_path).await;
-                if e == "Operation cancelled by user." {
+                if e.is_cancelled() {
                     return Err(HttpsError::Cancelled);
                 }
-                return Err(HttpsError::Io(e));
+                return Err(HttpsError::Api(e));
             }
         };
 
@@ -754,22 +771,23 @@ where
                 let _ = tokio::fs::remove_file(hdr_path).await;
                 return Err(HttpsError::TooManyRedirects(initial_url.to_string()));
             }
-            let hdr_bytes =
-                read_file_bounded(hdr_path, MAX_HEADER_FILE_BYTES, true).map_err(HttpsError::Io)?;
+            let hdr_bytes = read_header_file_bounded(hdr_path)
+                .await
+                .map_err(HttpsError::Io)?;
             let hdr_str = String::from_utf8_lossy(&hdr_bytes);
-            let loc = extract_redirect_location(&hdr_str).ok_or_else(|| {
-                let _ = fs::remove_file(part_path);
-                let _ = fs::remove_file(hdr_path);
-                HttpsError::MissingLocation {
+            let Some(loc) = extract_redirect_location(&hdr_str) else {
+                let _ = tokio::fs::remove_file(part_path).await;
+                let _ = tokio::fs::remove_file(hdr_path).await;
+                return Err(HttpsError::MissingLocation {
                     status,
                     url: current_url.clone(),
-                }
-            })?;
-            let next = resolve_redirect_url(&current_url, &loc).ok_or_else(|| {
-                let _ = fs::remove_file(part_path);
-                let _ = fs::remove_file(hdr_path);
-                HttpsError::BlockedRedirect(loc.clone())
-            })?;
+                });
+            };
+            let Some(next) = resolve_redirect_url(&current_url, &loc) else {
+                let _ = tokio::fs::remove_file(part_path).await;
+                let _ = tokio::fs::remove_file(hdr_path).await;
+                return Err(HttpsError::BlockedRedirect(loc));
+            };
             if !is_allowed_microsoft_host(&next) {
                 let _ = tokio::fs::remove_file(part_path).await;
                 let _ = tokio::fs::remove_file(hdr_path).await;
@@ -790,22 +808,25 @@ where
         }
 
         let _ = tokio::fs::remove_file(hdr_path).await;
-        let part_meta = fs::symlink_metadata(part_path).map_err(|e| {
-            let _ = fs::remove_file(part_path);
-            HttpsError::Io(format!(
-                "Downloaded file '{}' is missing: {e}",
-                part_path.display()
-            ))
-        })?;
+        let part_meta = match tokio::fs::symlink_metadata(part_path).await {
+            Ok(meta) => meta,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(part_path).await;
+                return Err(HttpsError::Io(format!(
+                    "Downloaded file '{}' is missing: {e}",
+                    part_path.display()
+                )));
+            }
+        };
         if is_symlink_or_reparse(&part_meta) || !part_meta.is_file() {
-            let _ = fs::remove_file(part_path);
+            let _ = tokio::fs::remove_file(part_path).await;
             return Err(HttpsError::Io(format!(
                 "Downloaded path '{}' is not a regular non-symlink file.",
                 part_path.display()
             )));
         }
         if part_meta.len() > max_bytes {
-            let _ = fs::remove_file(part_path);
+            let _ = tokio::fs::remove_file(part_path).await;
             return Err(HttpsError::SizeLimitExceeded(max_bytes));
         }
 

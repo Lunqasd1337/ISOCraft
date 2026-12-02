@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -16,7 +17,6 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_STDOUT_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STDERR_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
 const STREAM_CHANNEL_CAPACITY: usize = 256;
-const CANCELLED_ERR: &str = "Operation cancelled by user.";
 const TERMINATE_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,12 +381,14 @@ impl ProcessGuard {
     }
 }
 
+#[derive(Debug)]
 pub struct CommandOutput {
     pub exit_code: i32,
     pub stdout: String,
     pub stderr: String,
 }
 
+#[derive(Debug)]
 pub struct RawCommandOutput {
     pub exit_code: i32,
     pub stdout: Vec<u8>,
@@ -470,10 +472,10 @@ async fn spawn_tracked_child<'a>(
     current_dir: Option<&Path>,
     envs: &[(&str, &std::ffi::OsStr)],
     guard: Option<&'a ProcessGuard>,
-) -> Result<SpawnedChild<'a>, String> {
+) -> CoreResult<SpawnedChild<'a>> {
     let cancel_signal = guard.map(|g| g.cancel_signal());
     if is_cancelled(cancel_signal.as_ref()) {
-        return Err(CANCELLED_ERR.to_string());
+        return Err(ApiError::cancelled());
     }
 
     let mut cmd = Command::new(program);
@@ -494,16 +496,21 @@ async fn spawn_tracked_child<'a>(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn '{program}': {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        ApiError::new(
+            ErrorCode::FailedSpawnProcess,
+            format!("Failed to spawn '{program}': {e}"),
+        )
+        .with_param("program", program)
+        .with_param("details", e.to_string())
+    })?;
 
     let child_pid = child.id();
     let pid_guard = PidRegistrationGuard::new(guard, child_pid);
 
     if is_cancelled(cancel_signal.as_ref()) {
         terminate_child(&mut child, child_pid).await;
-        return Err(CANCELLED_ERR.to_string());
+        return Err(ApiError::cancelled());
     }
 
     Ok(SpawnedChild {
@@ -519,20 +526,27 @@ async fn wait_child_cancellable(
     child_pid: Option<u32>,
     program: &str,
     cancel_signal: Option<&(Arc<AtomicBool>, Arc<Notify>)>,
-) -> Result<std::process::ExitStatus, String> {
+) -> CoreResult<std::process::ExitStatus> {
     let status = tokio::select! {
         biased;
         _ = wait_for_cancel(cancel_signal) => {
             terminate_child(child, child_pid).await;
-            return Err(CANCELLED_ERR.to_string());
+            return Err(ApiError::cancelled());
         }
         res = child.wait() => {
-            res.map_err(|e| format!("Failed waiting for '{program}': {e}"))?
+            res.map_err(|e| {
+                ApiError::new(
+                    ErrorCode::FailedWaitProcess,
+                    format!("Failed waiting for '{program}': {e}"),
+                )
+                .with_param("program", program)
+                .with_param("details", e.to_string())
+            })?
         }
     };
 
     if is_cancelled(cancel_signal) {
-        return Err(CANCELLED_ERR.to_string());
+        return Err(ApiError::cancelled());
     }
 
     Ok(status)
@@ -746,7 +760,7 @@ pub async fn run_tracked_command<F>(
     current_dir: Option<&Path>,
     guard: Option<&ProcessGuard>,
     on_line: F,
-) -> Result<CommandOutput, String>
+) -> CoreResult<CommandOutput>
 where
     F: FnMut(&str) + Send,
 {
@@ -760,7 +774,7 @@ pub async fn run_tracked_command_with_env<F>(
     envs: &[(&str, &std::ffi::OsStr)],
     guard: Option<&ProcessGuard>,
     mut on_line: F,
-) -> Result<CommandOutput, String>
+) -> CoreResult<CommandOutput>
 where
     F: FnMut(&str) + Send,
 {
@@ -795,7 +809,7 @@ where
                     drop(rx);
                     drop(reader_tasks);
                     terminate_child(&mut spawned.child, spawned.child_pid).await;
-                    return Err(CANCELLED_ERR.to_string());
+                    return Err(ApiError::cancelled());
                 }
                 item = rx.recv() => {
                     let Some((is_err, line)) = item else {
@@ -832,7 +846,7 @@ pub async fn run_tracked_command_raw(
     args: &[String],
     current_dir: Option<&Path>,
     guard: Option<&ProcessGuard>,
-) -> Result<RawCommandOutput, String> {
+) -> CoreResult<RawCommandOutput> {
     run_tracked_command_raw_with_env(program, args, current_dir, &[], guard).await
 }
 
@@ -842,7 +856,7 @@ pub async fn run_tracked_command_raw_with_env(
     current_dir: Option<&Path>,
     envs: &[(&str, &std::ffi::OsStr)],
     guard: Option<&ProcessGuard>,
-) -> Result<RawCommandOutput, String> {
+) -> CoreResult<RawCommandOutput> {
     run_tracked_command_raw_inner(program, args, current_dir, envs, guard, None, None).await
 }
 
@@ -854,7 +868,7 @@ pub async fn run_tracked_command_raw_limited(
     current_dir: Option<&Path>,
     guard: Option<&ProcessGuard>,
     max_stdout_bytes: usize,
-) -> Result<RawCommandOutput, String> {
+) -> CoreResult<RawCommandOutput> {
     run_tracked_command_raw_inner(
         program,
         args,
@@ -875,7 +889,7 @@ pub async fn run_tracked_command_raw_cancellable(
     current_dir: Option<&Path>,
     guard: Option<&ProcessGuard>,
     extra_cancel: Option<&(Arc<AtomicBool>, Arc<Notify>)>,
-) -> Result<RawCommandOutput, String> {
+) -> CoreResult<RawCommandOutput> {
     run_tracked_command_raw_inner(program, args, current_dir, &[], guard, extra_cancel, None).await
 }
 
@@ -887,15 +901,15 @@ async fn run_tracked_command_raw_inner(
     guard: Option<&ProcessGuard>,
     extra_cancel: Option<&(Arc<AtomicBool>, Arc<Notify>)>,
     strict_stdout_limit: Option<usize>,
-) -> Result<RawCommandOutput, String> {
+) -> CoreResult<RawCommandOutput> {
     if is_cancelled(extra_cancel) {
-        return Err("Operation aborted locally.".to_string());
+        return Err(ApiError::unknown("Operation aborted locally."));
     }
 
     let mut spawned = spawn_tracked_child(program, args, current_dir, envs, guard).await?;
     if is_cancelled(extra_cancel) {
         terminate_child(&mut spawned.child, spawned.child_pid).await;
-        return Err("Operation aborted locally.".to_string());
+        return Err(ApiError::unknown("Operation aborted locally."));
     }
 
     let stdout_handle = spawned.child.stdout.take();
@@ -950,17 +964,20 @@ async fn run_tracked_command_raw_inner(
         ReadOutcome::Done(out, err) => (out, err),
         ReadOutcome::StdoutExceeded(limit) => {
             terminate_child(&mut spawned.child, spawned.child_pid).await;
-            return Err(format!(
-                "Response size exceeded maximum allowed limit of {limit} bytes."
-            ));
+            return Err(ApiError::new(
+                ErrorCode::FileTooLarge,
+                format!("Response size exceeded maximum allowed limit of {limit} bytes."),
+            )
+            .with_param("path", program)
+            .with_param("maxBytes", limit));
         }
         ReadOutcome::GuardCancelled => {
             terminate_child(&mut spawned.child, spawned.child_pid).await;
-            return Err(CANCELLED_ERR.to_string());
+            return Err(ApiError::cancelled());
         }
         ReadOutcome::ExtraCancelled => {
             terminate_child(&mut spawned.child, spawned.child_pid).await;
-            return Err("Operation aborted locally.".to_string());
+            return Err(ApiError::unknown("Operation aborted locally."));
         }
     };
 
@@ -969,21 +986,28 @@ async fn run_tracked_command_raw_inner(
         by_guard = wait_for_either_cancel(spawned.cancel_signal.as_ref(), extra_cancel) => {
             terminate_child(&mut spawned.child, spawned.child_pid).await;
             return Err(if by_guard {
-                CANCELLED_ERR.to_string()
+                ApiError::cancelled()
             } else {
-                "Operation aborted locally.".to_string()
+                ApiError::unknown("Operation aborted locally.")
             });
         }
         res = spawned.child.wait() => {
-            res.map_err(|e| format!("Failed waiting for '{program}': {e}"))?
+            res.map_err(|e| {
+                ApiError::new(
+                    ErrorCode::FailedWaitProcess,
+                    format!("Failed waiting for '{program}': {e}"),
+                )
+                .with_param("program", program)
+                .with_param("details", e.to_string())
+            })?
         }
     };
 
     if is_cancelled(spawned.cancel_signal.as_ref()) {
-        return Err(CANCELLED_ERR.to_string());
+        return Err(ApiError::cancelled());
     }
     if is_cancelled(extra_cancel) {
-        return Err("Operation aborted locally.".to_string());
+        return Err(ApiError::unknown("Operation aborted locally."));
     }
 
     Ok(RawCommandOutput {
@@ -1329,7 +1353,7 @@ mod tests {
         .await
         .expect("streaming cancel timed out");
 
-        assert_eq!(res.err().as_deref(), Some(CANCELLED_ERR));
+        assert_eq!(res.unwrap_err().code, ErrorCode::OperationCancelled);
         assert_eq!(guard.tracked_pid_count(), 0);
     }
 
@@ -1361,7 +1385,7 @@ mod tests {
         .await
         .expect("raw cancel timed out");
 
-        assert_eq!(res.err().as_deref(), Some(CANCELLED_ERR));
+        assert_eq!(res.unwrap_err().code, ErrorCode::OperationCancelled);
         assert_eq!(guard.tracked_pid_count(), 0);
     }
 
@@ -1473,7 +1497,8 @@ mod tests {
             Ok(_) => panic!("expected size limit error"),
             Err(e) => e,
         };
-        assert!(err.contains("exceeded maximum allowed limit"));
+        assert_eq!(err.code, ErrorCode::FileTooLarge);
+        assert!(err.raw.contains("exceeded maximum allowed limit"));
         assert_eq!(guard.tracked_pid_count(), 0);
     }
 }

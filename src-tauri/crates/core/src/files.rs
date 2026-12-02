@@ -4,6 +4,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{
     DEFAULT_COPY_BUFFER_SIZE, copy_file_cancellable_with_buf, is_symlink_or_reparse,
     is_unc_or_device_path, is_windows_reserved_name, prepare_file_for_overwrite,
@@ -60,7 +61,7 @@ pub struct FileInjectionReport {
 /// Normalizes a relative Windows destination directory path inside `mount_install` or `iso_root`.
 /// Empty input (or `"/"` / `"\\"`) maps to the root (`PathBuf::new()`).
 /// Rejects drive letters, UNC paths, traversal segments (`.`, `..`), empty internal segments, and invalid filename chars.
-pub fn normalize_destination_dir(raw_dest: &str) -> Result<PathBuf, String> {
+pub fn normalize_destination_dir(raw_dest: &str) -> CoreResult<PathBuf> {
     let trimmed = raw_dest.trim();
     if trimmed.is_empty() {
         return Ok(PathBuf::new());
@@ -68,19 +69,25 @@ pub fn normalize_destination_dir(raw_dest: &str) -> Result<PathBuf, String> {
 
     let unified = trimmed.replace('/', "\\");
     if unified.starts_with("\\\\") {
-        return Err("UNC network paths are not allowed as a destination path.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::FileUncNotAllowed,
+            "UNC network paths are not allowed as a destination path.",
+        ));
     }
     if unified.contains(':') {
-        return Err(
-            "Drive letters or ':' characters are not allowed in destination path.".to_string(),
-        );
+        return Err(ApiError::new(
+            ErrorCode::FileDriveLetterNotAllowed,
+            "Drive letters or ':' characters are not allowed in destination path.",
+        ));
     }
 
     for ch in unified.chars() {
         if matches!(ch, '<' | '>' | '"' | '|' | '?' | '*') || (ch as u32) <= 0x1F {
-            return Err(format!(
-                "Destination path contains invalid Windows path character: '{ch}'."
-            ));
+            return Err(ApiError::new(
+                ErrorCode::FileInvalidChar,
+                format!("Destination path contains invalid Windows path character: '{ch}'."),
+            )
+            .with_param("char", ch.to_string()));
         }
     }
 
@@ -92,7 +99,10 @@ pub fn normalize_destination_dir(raw_dest: &str) -> Result<PathBuf, String> {
     let mut out = PathBuf::new();
     for seg in stripped.split('\\') {
         if seg.is_empty() {
-            return Err("Destination path contains an empty path segment.".to_string());
+            return Err(ApiError::new(
+                ErrorCode::FileEmptySegment,
+                "Destination path contains an empty path segment.",
+            ));
         }
         let seg_trimmed = seg.trim_end_matches([' ', '.']);
         if seg == "."
@@ -101,9 +111,13 @@ pub fn normalize_destination_dir(raw_dest: &str) -> Result<PathBuf, String> {
             || seg != seg_trimmed
             || is_windows_reserved_name(seg)
         {
-            return Err(format!(
-                "Path traversal or invalid segment '{seg}' is not allowed in destination path."
-            ));
+            return Err(ApiError::new(
+                ErrorCode::FileInvalidSegment,
+                format!(
+                    "Path traversal or invalid segment '{seg}' is not allowed in destination path."
+                ),
+            )
+            .with_param("segment", seg));
         }
         out.push(seg);
     }
@@ -111,7 +125,7 @@ pub fn normalize_destination_dir(raw_dest: &str) -> Result<PathBuf, String> {
     Ok(out)
 }
 
-fn rel_path_to_lower_backslash(rel_path: &Path) -> Result<String, String> {
+fn rel_path_to_lower_backslash(rel_path: &Path) -> CoreResult<String> {
     let mut parts: Vec<String> = Vec::new();
     for comp in rel_path.components() {
         match comp {
@@ -121,10 +135,12 @@ fn rel_path_to_lower_backslash(rel_path: &Path) -> Result<String, String> {
             }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
-                    "Invalid non-relative component in destination path '{}'.",
-                    rel_path.display()
-                ));
+                let path_str = rel_path.to_string_lossy().to_string();
+                return Err(ApiError::new(
+                    ErrorCode::FileNonRelativeComponent,
+                    format!("Invalid non-relative component in destination path '{path_str}'."),
+                )
+                .with_param("path", path_str));
             }
         }
     }
@@ -132,21 +148,25 @@ fn rel_path_to_lower_backslash(rel_path: &Path) -> Result<String, String> {
 }
 
 /// Blocks critical system registry hives in `install.wim` and boot/install payload files in ISO root.
-pub fn check_protected_relative_path(target: &FileTarget, rel_path: &Path) -> Result<(), String> {
+pub fn check_protected_relative_path(target: &FileTarget, rel_path: &Path) -> CoreResult<()> {
     let norm = rel_path_to_lower_backslash(rel_path)?;
     if norm.is_empty() {
         return Ok(());
     }
+    let rel_str = rel_path.to_string_lossy().to_string();
 
     match target {
         FileTarget::InstallWim => {
             if norm == "windows\\system32\\config"
                 || norm.starts_with("windows\\system32\\config\\")
             {
-                return Err(format!(
-                    "Protected system path cannot be modified via file copy: '{}'. Use the Registry screen instead.",
-                    rel_path.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::FileProtectedSystemHive,
+                    format!(
+                        "Protected system path cannot be modified via file copy: '{rel_str}'. Use the Registry screen instead."
+                    ),
+                )
+                .with_param("path", rel_str));
             }
             if let Some(after) = norm.strip_prefix("users\\default\\") {
                 let first_seg = after.split('\\').next().unwrap_or("");
@@ -155,10 +175,13 @@ pub fn check_protected_relative_path(target: &FileTarget, rel_path: &Path) -> Re
                     || first_seg.ends_with(".blf")
                     || first_seg.ends_with(".regtrans-ms")
                 {
-                    return Err(format!(
-                        "Protected Default user hive cannot be modified via file copy: '{}'. Use the Registry screen instead.",
-                        rel_path.display()
-                    ));
+                    return Err(ApiError::new(
+                        ErrorCode::FileProtectedDefaultUserHive,
+                        format!(
+                            "Protected Default user hive cannot be modified via file copy: '{rel_str}'. Use the Registry screen instead."
+                        ),
+                    )
+                    .with_param("path", rel_str));
                 }
             }
         }
@@ -180,18 +203,22 @@ pub fn check_protected_relative_path(target: &FileTarget, rel_path: &Path) -> Re
                 .iter()
                 .any(|&p| norm == p || norm.starts_with(&format!("{p}\\")))
             {
-                return Err(format!(
-                    "Protected ISO boot/image file cannot be overwritten: '{}'.",
-                    rel_path.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::FileProtectedIsoFile,
+                    format!("Protected ISO boot/image file cannot be overwritten: '{rel_str}'."),
+                )
+                .with_param("path", rel_str));
             }
             if let Some(file_part) = norm.strip_prefix("sources\\") {
                 let first_seg = file_part.split('\\').next().unwrap_or("");
                 if first_seg.starts_with("install") && first_seg.ends_with(".swm") {
-                    return Err(format!(
-                        "Protected ISO split image file cannot be overwritten: '{}'.",
-                        rel_path.display()
-                    ));
+                    return Err(ApiError::new(
+                        ErrorCode::FileProtectedIsoSwm,
+                        format!(
+                            "Protected ISO split image file cannot be overwritten: '{rel_str}'."
+                        ),
+                    )
+                    .with_param("path", rel_str));
                 }
             }
         }
@@ -207,24 +234,26 @@ struct VerifiedTargetDirCache {
 }
 
 impl VerifiedTargetDirCache {
-    fn new(target_root: &Path) -> Result<Self, String> {
+    fn new(target_root: &Path) -> CoreResult<Self> {
         let root_meta = fs::symlink_metadata(target_root).map_err(|e| {
-            format!(
+            ApiError::unknown(format!(
                 "Failed reading target root metadata '{}': {e}",
                 target_root.display()
-            )
+            ))
         })?;
         if is_symlink_or_reparse(&root_meta) {
-            return Err(format!(
-                "Target root '{}' must not be a symbolic link or reparse point.",
-                target_root.display()
-            ));
+            let path_str = target_root.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!("Target root '{path_str}' must not be a symbolic link or reparse point."),
+            )
+            .with_param("path", path_str));
         }
         if !root_meta.is_dir() {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Target root '{}' is not a directory.",
                 target_root.display()
-            ));
+            )));
         }
         let canon_root = fs::canonicalize(target_root).ok();
         let mut verified_dirs = HashSet::new();
@@ -236,7 +265,7 @@ impl VerifiedTargetDirCache {
         })
     }
 
-    fn verify_rel_path(&mut self, rel_path: &Path) -> Result<(), String> {
+    fn verify_rel_path(&mut self, rel_path: &Path) -> CoreResult<()> {
         let mut cur = self.target_root.clone();
         let mut key = String::new();
         for comp in rel_path.components() {
@@ -258,19 +287,23 @@ impl VerifiedTargetDirCache {
                     match fs::symlink_metadata(&cur) {
                         Ok(meta) => {
                             if is_symlink_or_reparse(&meta) {
-                                return Err(format!(
-                                    "Destination path traverses a symbolic link or NTFS junction inside target image: '{}'.",
-                                    rel_path.display()
-                                ));
+                                let path_str = rel_path.to_string_lossy().to_string();
+                                return Err(ApiError::new(
+                                    ErrorCode::SymlinkNotAllowed,
+                                    format!(
+                                        "Destination path traverses a symbolic link or NTFS junction inside target image: '{path_str}'."
+                                    ),
+                                )
+                                .with_param("path", path_str));
                             }
                             if let (Some(cr), Ok(cc)) = (&self.canon_root, fs::canonicalize(&cur))
                                 && !cc.starts_with(cr)
                             {
-                                return Err(format!(
+                                return Err(ApiError::unknown(format!(
                                     "Destination path escapes target root '{}': '{}'.",
                                     self.target_root.display(),
                                     rel_path.display()
-                                ));
+                                )));
                             }
                             if meta.is_dir() {
                                 self.verified_dirs.insert(key.clone());
@@ -278,18 +311,23 @@ impl VerifiedTargetDirCache {
                         }
                         Err(e) if e.kind() == ErrorKind::NotFound => break,
                         Err(e) => {
-                            return Err(format!(
-                                "Failed inspecting destination path '{}': {e}",
-                                cur.display()
-                            ));
+                            let path_str = cur.to_string_lossy().to_string();
+                            return Err(ApiError::new(
+                                ErrorCode::FileInspectFailed,
+                                format!("Failed inspecting destination path '{path_str}': {e}"),
+                            )
+                            .with_param("path", path_str)
+                            .with_param("details", e.to_string()));
                         }
                     }
                 }
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(format!(
-                        "Invalid non-relative component in destination path '{}'.",
-                        rel_path.display()
-                    ));
+                    let path_str = rel_path.to_string_lossy().to_string();
+                    return Err(ApiError::new(
+                        ErrorCode::FileNonRelativeComponent,
+                        format!("Invalid non-relative component in destination path '{path_str}'."),
+                    )
+                    .with_param("path", path_str));
                 }
             }
         }
@@ -311,55 +349,66 @@ impl VerifiedTargetDirCache {
 
 /// Verifies that no existing path segment along `target_root / rel_path` is a symlink or NTFS reparse point
 /// (preventing escape out of `mount_install` via Windows compatibility junctions such as `Users\All Users`).
-pub fn check_target_no_reparse_escape(target_root: &Path, rel_path: &Path) -> Result<(), String> {
+pub fn check_target_no_reparse_escape(target_root: &Path, rel_path: &Path) -> CoreResult<()> {
     VerifiedTargetDirCache::new(target_root)?.verify_rel_path(rel_path)
 }
 
-fn validate_file_injection_header(item: &FileInjectionItem) -> Result<(PathBuf, PathBuf), String> {
+fn validate_file_injection_header(item: &FileInjectionItem) -> CoreResult<(PathBuf, PathBuf)> {
     let trimmed_src = item.source_path.trim();
     if trimmed_src.is_empty() {
-        return Err("Custom file or folder path must not be empty.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::FilePathEmpty,
+            "Custom file or folder path must not be empty.",
+        ));
     }
     let src = PathBuf::from(trimmed_src);
     if is_unc_or_device_path(&src) {
-        return Err(format!(
-            "UNC network or device paths are not allowed for '{}'.",
-            src.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("UNC network or device paths are not allowed for '{trimmed_src}'."),
+        )
+        .with_param("path", trimmed_src));
     }
-    let src_meta = fs::symlink_metadata(&src)
-        .map_err(|_| format!("Custom file or folder does not exist: '{}'", trimmed_src))?;
+    let src_meta = fs::symlink_metadata(&src).map_err(|_| {
+        ApiError::new(
+            ErrorCode::FilePathNotFound,
+            format!("Custom file or folder does not exist: '{trimmed_src}'"),
+        )
+        .with_param("path", trimmed_src)
+    })?;
     if is_symlink_or_reparse(&src_meta) {
-        return Err(format!(
-            "Symbolic links and junctions are not supported as custom sources: '{}'",
-            trimmed_src
-        ));
+        return Err(ApiError::new(
+            ErrorCode::SymlinkNotAllowed,
+            format!(
+                "Symbolic links and junctions are not supported as custom sources: '{trimmed_src}'"
+            ),
+        )
+        .with_param("path", trimmed_src));
     }
 
     if item.is_directory && !src_meta.is_dir() {
-        return Err(format!(
-            "Expected a directory for custom file rule, got file: '{}'",
-            trimmed_src
-        ));
+        return Err(ApiError::unknown(format!(
+            "Expected a directory for custom file rule, got file: '{trimmed_src}'"
+        )));
     }
     if !item.is_directory && !src_meta.is_file() {
-        return Err(format!(
-            "Expected a file for custom file rule, got directory: '{}'",
-            trimmed_src
-        ));
+        return Err(ApiError::unknown(format!(
+            "Expected a file for custom file rule, got directory: '{trimmed_src}'"
+        )));
     }
 
     let entry_name = src.file_name().ok_or_else(|| {
-        format!(
-            "Source path has no valid file or folder name: '{}'",
-            trimmed_src
-        )
+        ApiError::unknown(format!(
+            "Source path has no valid file or folder name: '{trimmed_src}'"
+        ))
     })?;
-    if is_windows_reserved_name(&entry_name.to_string_lossy()) {
-        return Err(format!(
-            "Source entry name '{}' is a reserved Windows device name.",
-            entry_name.to_string_lossy()
-        ));
+    let entry_name_str = entry_name.to_string_lossy().to_string();
+    if is_windows_reserved_name(&entry_name_str) {
+        return Err(ApiError::new(
+            ErrorCode::FileInvalidSegment,
+            format!("Source entry name '{entry_name_str}' is a reserved Windows device name."),
+        )
+        .with_param("segment", entry_name_str));
     }
 
     let dest_dir = normalize_destination_dir(&item.destination_path)?;
@@ -378,7 +427,7 @@ fn collect_directory_entries<C>(
     rel_base: &Path,
     target: &FileTarget,
     is_cancelled: &C,
-) -> Result<Vec<(PathBuf, PathBuf, bool)>, String>
+) -> CoreResult<Vec<(PathBuf, PathBuf, bool)>>
 where
     C: Fn() -> bool,
 {
@@ -386,23 +435,29 @@ where
     let mut stack: Vec<(PathBuf, PathBuf)> = vec![(src_root.to_path_buf(), rel_base.to_path_buf())];
     while let Some((cur_src, cur_rel)) = stack.pop() {
         if is_cancelled() {
-            return Err("Operation cancelled by user.".to_string());
+            return Err(ApiError::cancelled());
         }
         let entries = fs::read_dir(&cur_src).map_err(|e| {
-            format!(
-                "Failed reading custom directory '{}': {e}",
-                cur_src.display()
+            let path_str = cur_src.to_string_lossy().to_string();
+            ApiError::new(
+                ErrorCode::FileReadFolderFailed,
+                format!("Failed reading custom directory '{path_str}': {e}"),
             )
+            .with_param("path", path_str)
+            .with_param("details", e.to_string())
         })?;
         for entry in entries {
             if is_cancelled() {
-                return Err("Operation cancelled by user.".to_string());
+                return Err(ApiError::cancelled());
             }
             let entry = entry.map_err(|e| {
-                format!(
-                    "Failed iterating custom directory '{}': {e}",
-                    cur_src.display()
+                let path_str = cur_src.to_string_lossy().to_string();
+                ApiError::new(
+                    ErrorCode::FileReadFolderFailed,
+                    format!("Failed iterating custom directory '{path_str}': {e}"),
                 )
+                .with_param("path", path_str)
+                .with_param("details", e.to_string())
             })?;
             let child_path = entry.path();
             let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
@@ -412,11 +467,15 @@ where
                 continue;
             }
             let child_name = entry.file_name();
-            if is_windows_reserved_name(&child_name.to_string_lossy()) {
-                return Err(format!(
-                    "Source entry name '{}' is a reserved Windows device name.",
-                    child_name.to_string_lossy()
-                ));
+            let child_name_str = child_name.to_string_lossy().to_string();
+            if is_windows_reserved_name(&child_name_str) {
+                return Err(ApiError::new(
+                    ErrorCode::FileInvalidSegment,
+                    format!(
+                        "Source entry name '{child_name_str}' is a reserved Windows device name."
+                    ),
+                )
+                .with_param("segment", child_name_str));
             }
             let child_rel = cur_rel.join(child_name);
             check_protected_relative_path(target, &child_rel)?;
@@ -433,7 +492,7 @@ where
 
 /// Validates a queued file/folder injection item prior to mounting images.
 /// Returns the normalized relative destination path (`<destination_path>\<source_name>`).
-pub fn validate_file_injection_item(item: &FileInjectionItem) -> Result<PathBuf, String> {
+pub fn validate_file_injection_item(item: &FileInjectionItem) -> CoreResult<PathBuf> {
     let (src, full_rel) = validate_file_injection_header(item)?;
 
     if item.is_directory {
@@ -444,32 +503,48 @@ pub fn validate_file_injection_item(item: &FileInjectionItem) -> Result<PathBuf,
 }
 
 /// Scans a user-chosen file or folder to inspect file count and total size.
-pub fn scan_custom_file_path(path: &Path) -> Result<FileScanResult, String> {
+pub fn scan_custom_file_path(path: &Path) -> CoreResult<FileScanResult> {
+    let path_str = path.to_string_lossy().to_string();
     if is_unc_or_device_path(path) {
-        return Err(format!(
-            "UNC network or device paths are not allowed for '{}'.",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("UNC network or device paths are not allowed for '{path_str}'."),
+        )
+        .with_param("path", path_str));
     }
 
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            return Err(format!("Path does not exist: {}", path.display()));
+            return Err(ApiError::new(
+                ErrorCode::FilePathNotFound,
+                format!("Path does not exist: {path_str}"),
+            )
+            .with_param("path", path_str));
         }
-        Err(e) => return Err(format!("Failed inspecting '{}': {e}", path.display())),
+        Err(e) => {
+            return Err(ApiError::new(
+                ErrorCode::FileInspectFailed,
+                format!("Failed inspecting '{path_str}': {e}"),
+            )
+            .with_param("path", path_str)
+            .with_param("details", e.to_string()));
+        }
     };
 
     if is_symlink_or_reparse(&meta) {
-        return Err(format!(
-            "Symbolic links and junctions are not supported as top-level custom sources: '{}'",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::SymlinkNotAllowed,
+            format!(
+                "Symbolic links and junctions are not supported as top-level custom sources: '{path_str}'"
+            ),
+        )
+        .with_param("path", path_str));
     }
 
     if meta.is_file() {
         return Ok(FileScanResult {
-            path: path.to_string_lossy().to_string(),
+            path: path_str,
             is_directory: false,
             file_count: 1,
             total_bytes: meta.len(),
@@ -482,8 +557,15 @@ pub fn scan_custom_file_path(path: &Path) -> Result<FileScanResult, String> {
         let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
 
         while let Some(dir) = stack.pop() {
-            let entries = fs::read_dir(&dir)
-                .map_err(|e| format!("Failed reading folder '{}': {e}", dir.display()))?;
+            let entries = fs::read_dir(&dir).map_err(|e| {
+                let dir_str = dir.to_string_lossy().to_string();
+                ApiError::new(
+                    ErrorCode::FileReadFolderFailed,
+                    format!("Failed reading folder '{dir_str}': {e}"),
+                )
+                .with_param("path", dir_str)
+                .with_param("details", e.to_string())
+            })?;
             for entry in entries.flatten() {
                 let child_path = entry.path();
                 let Ok(child_meta) = fs::symlink_metadata(&child_path) else {
@@ -502,14 +584,16 @@ pub fn scan_custom_file_path(path: &Path) -> Result<FileScanResult, String> {
         }
 
         return Ok(FileScanResult {
-            path: path.to_string_lossy().to_string(),
+            path: path_str,
             is_directory: true,
             file_count,
             total_bytes,
         });
     }
 
-    Err(format!("Unsupported path type: {}", path.display()))
+    Err(ApiError::unknown(format!(
+        "Unsupported path type: {path_str}"
+    )))
 }
 
 /// Copies all queued custom files/folders matching `target_kind` into `target_root` (`mount_install` or `iso_root`).
@@ -519,7 +603,7 @@ pub fn apply_file_injections<F, C>(
     items: &[FileInjectionItem],
     is_cancelled: C,
     mut on_log: F,
-) -> Result<FileInjectionReport, String>
+) -> CoreResult<FileInjectionReport>
 where
     F: FnMut(&str),
     C: Fn() -> bool,
@@ -530,7 +614,7 @@ where
 
     for item in items.iter().filter(|i| i.target == target_kind) {
         if is_cancelled() {
-            return Err("Operation cancelled by user.".to_string());
+            return Err(ApiError::cancelled());
         }
 
         let (src, rel_base) = validate_file_injection_header(item)?;
@@ -544,10 +628,10 @@ where
                     .is_some_and(|e| e.kind() == ErrorKind::NotFound)
             {
                 fs::create_dir_all(parent).map_err(|e| {
-                    format!(
+                    ApiError::unknown(format!(
                         "Failed creating destination directory '{}': {e}",
                         parent.display()
-                    )
+                    ))
                 })?;
                 if let Some(rel_parent) = rel_base.parent() {
                     dir_cache.mark_verified_dir(rel_parent);
@@ -557,16 +641,18 @@ where
 
             if let Ok(dest_meta) = fs::symlink_metadata(&dest_file) {
                 if is_symlink_or_reparse(&dest_meta) {
-                    return Err(format!(
-                        "Refusing to overwrite symlink or reparse point at '{}'.",
-                        dest_file.display()
-                    ));
+                    let path_str = dest_file.to_string_lossy().to_string();
+                    return Err(ApiError::new(
+                        ErrorCode::SymlinkOverwriteBlocked,
+                        format!("Refusing to overwrite symlink or reparse point at '{path_str}'."),
+                    )
+                    .with_param("path", path_str));
                 }
                 if dest_meta.is_dir() {
-                    return Err(format!(
+                    return Err(ApiError::unknown(format!(
                         "Destination path '{}' already exists as a directory and cannot be overwritten by a file.",
                         dest_file.display()
-                    ));
+                    )));
                 }
                 if item.conflict_policy == ConflictPolicy::Skip {
                     report.skipped_files += 1;
@@ -594,23 +680,25 @@ where
             let dest_root = target_root.join(&rel_base);
             if let Ok(dest_meta) = fs::symlink_metadata(&dest_root) {
                 if is_symlink_or_reparse(&dest_meta) {
-                    return Err(format!(
-                        "Refusing to traverse symlink or reparse point at '{}'.",
-                        dest_root.display()
-                    ));
+                    let path_str = dest_root.to_string_lossy().to_string();
+                    return Err(ApiError::new(
+                        ErrorCode::SymlinkNotAllowed,
+                        format!("Refusing to traverse symlink or reparse point at '{path_str}'."),
+                    )
+                    .with_param("path", path_str));
                 }
                 if !dest_meta.is_dir() {
-                    return Err(format!(
+                    return Err(ApiError::unknown(format!(
                         "Destination path '{}' already exists as a file and cannot be replaced by a directory.",
                         dest_root.display()
-                    ));
+                    )));
                 }
             } else {
                 fs::create_dir_all(&dest_root).map_err(|e| {
-                    format!(
+                    ApiError::unknown(format!(
                         "Failed creating destination directory '{}': {e}",
                         dest_root.display()
-                    )
+                    ))
                 })?;
                 report.created_dirs += 1;
             }
@@ -621,30 +709,34 @@ where
 
             for (child_src, child_rel, child_is_dir) in planned {
                 if is_cancelled() {
-                    return Err("Operation cancelled by user.".to_string());
+                    return Err(ApiError::cancelled());
                 }
 
                 let child_dest = target_root.join(&child_rel);
                 if child_is_dir {
                     if let Ok(existing_meta) = fs::symlink_metadata(&child_dest) {
                         if is_symlink_or_reparse(&existing_meta) {
-                            return Err(format!(
-                                "Refusing to traverse symlink or reparse point at '{}'.",
-                                child_dest.display()
-                            ));
+                            let path_str = child_dest.to_string_lossy().to_string();
+                            return Err(ApiError::new(
+                                ErrorCode::SymlinkNotAllowed,
+                                format!(
+                                    "Refusing to traverse symlink or reparse point at '{path_str}'."
+                                ),
+                            )
+                            .with_param("path", path_str));
                         }
                         if !existing_meta.is_dir() {
-                            return Err(format!(
+                            return Err(ApiError::unknown(format!(
                                 "Destination path '{}' already exists as a file and cannot be replaced by a directory.",
                                 child_dest.display()
-                            ));
+                            )));
                         }
                     } else {
                         fs::create_dir_all(&child_dest).map_err(|e| {
-                            format!(
+                            ApiError::unknown(format!(
                                 "Failed creating destination directory '{}': {e}",
                                 child_dest.display()
-                            )
+                            ))
                         })?;
                         report.created_dirs += 1;
                     }
@@ -652,16 +744,20 @@ where
                 } else {
                     if let Ok(existing_meta) = fs::symlink_metadata(&child_dest) {
                         if is_symlink_or_reparse(&existing_meta) {
-                            return Err(format!(
-                                "Refusing to overwrite symlink or reparse point at '{}'.",
-                                child_dest.display()
-                            ));
+                            let path_str = child_dest.to_string_lossy().to_string();
+                            return Err(ApiError::new(
+                                ErrorCode::SymlinkOverwriteBlocked,
+                                format!(
+                                    "Refusing to overwrite symlink or reparse point at '{path_str}'."
+                                ),
+                            )
+                            .with_param("path", path_str));
                         }
                         if existing_meta.is_dir() {
-                            return Err(format!(
+                            return Err(ApiError::unknown(format!(
                                 "Destination path '{}' already exists as a directory and cannot be overwritten by a file.",
                                 child_dest.display()
-                            ));
+                            )));
                         }
                         if item.conflict_policy == ConflictPolicy::Skip {
                             dir_skipped += 1;
@@ -756,7 +852,7 @@ mod tests {
                     Path::new(r"AllUsersLink\Startup\evil.cmd"),
                 )
                 .unwrap_err();
-                assert!(err.contains("symbolic link") || err.contains("junction"));
+                assert_eq!(err.code, ErrorCode::SymlinkNotAllowed);
 
                 let src_file = base.join("payload.cmd");
                 fs::write(&src_file, b"echo hi").unwrap();
@@ -1085,7 +1181,7 @@ mod tests {
             let broken_link = base.join("broken.txt");
             if std::os::windows::fs::symlink_file(base.join("missing.txt"), &broken_link).is_ok() {
                 let err = scan_custom_file_path(&broken_link).unwrap_err();
-                assert!(err.contains("Symbolic links"));
+                assert_eq!(err.code, ErrorCode::SymlinkNotAllowed);
             }
 
             let _ = fs::remove_dir_all(&base);

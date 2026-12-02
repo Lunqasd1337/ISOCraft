@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult};
 use crate::fs_utils::{is_path_strictly_within_dir, normalize_path_for_prefix, write_file_atomic};
 use crate::process::run_tracked_command;
 use chrono::Local;
@@ -66,24 +67,22 @@ fn read_workspace_state_status_unlocked(workspace_dir: &Path) -> (WorkspaceState
     (empty_workspace_state(), false)
 }
 
-fn write_workspace_state_unlocked(
-    workspace_dir: &Path,
-    state: &WorkspaceState,
-) -> Result<(), String> {
+fn write_workspace_state_unlocked(workspace_dir: &Path, state: &WorkspaceState) -> CoreResult<()> {
     fs::create_dir_all(workspace_dir)
-        .map_err(|e| format!("Failed creating workspace directory: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed creating workspace directory: {e}")))?;
     let path = state_file_path(workspace_dir);
     if !state.is_dirty() {
         if path.exists() {
-            fs::remove_file(&path)
-                .map_err(|e| format!("Failed removing workspace_state.json: {e}"))?;
+            fs::remove_file(&path).map_err(|e| {
+                ApiError::unknown(format!("Failed removing workspace_state.json: {e}"))
+            })?;
         }
         return Ok(());
     }
     let json = serde_json::to_string_pretty(state)
-        .map_err(|e| format!("Failed serializing workspace_state.json: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed serializing workspace_state.json: {e}")))?;
     write_file_atomic(&path, json.as_bytes())
-        .map_err(|e| format!("Failed writing workspace_state.json: {e}"))
+        .map_err(|e| ApiError::unknown(format!("Failed writing workspace_state.json: {e}")))
 }
 
 pub fn read_workspace_state_status(workspace_dir: &Path) -> (WorkspaceState, bool) {
@@ -97,7 +96,7 @@ pub fn read_workspace_state(workspace_dir: &Path) -> WorkspaceState {
     read_workspace_state_status(workspace_dir).0
 }
 
-pub fn write_workspace_state(workspace_dir: &Path, state: &WorkspaceState) -> Result<(), String> {
+pub fn write_workspace_state(workspace_dir: &Path, state: &WorkspaceState) -> CoreResult<()> {
     let _lock = WORKSPACE_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -116,7 +115,7 @@ pub fn is_mount_registered_in_state(workspace_dir: &Path, mount_dir: &Path) -> b
         .any(|m| normalize_mount_key(Path::new(m)) == target_key)
 }
 
-pub fn register_mount_in_state(workspace_dir: &Path, mount_dir: &Path) -> Result<(), String> {
+pub fn register_mount_in_state(workspace_dir: &Path, mount_dir: &Path) -> CoreResult<()> {
     let _lock = WORKSPACE_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -135,7 +134,7 @@ pub fn register_mount_in_state(workspace_dir: &Path, mount_dir: &Path) -> Result
     write_workspace_state_unlocked(workspace_dir, &state)
 }
 
-pub fn unregister_mount_in_state(workspace_dir: &Path, mount_dir: &Path) -> Result<(), String> {
+pub fn unregister_mount_in_state(workspace_dir: &Path, mount_dir: &Path) -> CoreResult<()> {
     let _lock = WORKSPACE_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -148,7 +147,7 @@ pub fn unregister_mount_in_state(workspace_dir: &Path, mount_dir: &Path) -> Resu
     write_workspace_state_unlocked(workspace_dir, &state)
 }
 
-pub fn register_hive_in_state(workspace_dir: &Path, hive_name: &str) -> Result<(), String> {
+pub fn register_hive_in_state(workspace_dir: &Path, hive_name: &str) -> CoreResult<()> {
     let _lock = WORKSPACE_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -164,7 +163,7 @@ pub fn register_hive_in_state(workspace_dir: &Path, hive_name: &str) -> Result<(
     write_workspace_state_unlocked(workspace_dir, &state)
 }
 
-pub fn unregister_hive_in_state(workspace_dir: &Path, hive_name: &str) -> Result<(), String> {
+pub fn unregister_hive_in_state(workspace_dir: &Path, hive_name: &str) -> CoreResult<()> {
     let _lock = WORKSPACE_STATE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -315,9 +314,9 @@ pub async fn recover_workspace_async<U, F>(
     workspace_dir: &Path,
     unload_hive: U,
     on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
-    U: FnMut(&str) -> Result<(), String> + Send,
+    U: FnMut(&str) -> CoreResult<()> + Send,
     F: FnMut(&str) + Send,
 {
     let log_path = workspace_dir.join("dism.log");
@@ -328,18 +327,28 @@ where
     recover_workspace_with_ops(workspace_dir, &mut ops, unload_hive, on_log).await
 }
 
+async fn check_strictly_within_workspace(path: PathBuf, workspace: PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || is_path_strictly_within_dir(&path, &workspace))
+        .await
+        .unwrap_or(false)
+}
+
 async fn recover_workspace_with_ops<O, U, F>(
     workspace_dir: &Path,
     ops: &mut O,
     mut unload_hive: U,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     O: DismRecoveryOps,
-    U: FnMut(&str) -> Result<(), String> + Send,
+    U: FnMut(&str) -> CoreResult<()> + Send,
     F: FnMut(&str) + Send,
 {
-    let (state, is_corrupted) = read_workspace_state_status(workspace_dir);
+    let ws_for_read = workspace_dir.to_path_buf();
+    let (state, is_corrupted) =
+        tokio::task::spawn_blocking(move || read_workspace_state_status(&ws_for_read))
+            .await
+            .map_err(|e| ApiError::unknown(format!("Workspace state read task failed: {e}")))?;
     if is_corrupted {
         on_log(
             "Detected corrupted workspace_state.json; running DISM cleanup and resetting state...",
@@ -380,9 +389,10 @@ where
     if is_corrupted {
         if let Some(ref live_dirs) = live_mounts {
             for live_dir in live_dirs {
-                let live_path = Path::new(live_dir);
-                if is_path_strictly_within_dir(live_path, workspace_dir)
-                    && seen_keys.insert(normalize_mount_key(live_path))
+                let live_path = PathBuf::from(live_dir);
+                if check_strictly_within_workspace(live_path.clone(), workspace_dir.to_path_buf())
+                    .await
+                    && seen_keys.insert(normalize_mount_key(&live_path))
                 {
                     on_log(&format!(
                         "Discovered active DISM mount inside workspace while recovering corrupted state: '{live_dir}'"
@@ -399,7 +409,7 @@ where
 
     for mount in &mounts_to_recover {
         let mount_path = PathBuf::from(mount);
-        if !is_path_strictly_within_dir(&mount_path, workspace_dir) {
+        if !check_strictly_within_workspace(mount_path.clone(), workspace_dir.to_path_buf()).await {
             let msg =
                 format!("Refusing to discard stale mount outside workspace directory: '{mount}'");
             on_log(&msg);
@@ -416,7 +426,7 @@ where
             ));
             continue;
         }
-        if mount_path.exists() {
+        if tokio::fs::try_exists(&mount_path).await.unwrap_or(false) {
             on_log(&format!("Discarding stale WIM mount: {mount}"));
             if let Err(msg) = ops.discard_mount(mount, &mut on_log).await {
                 on_log(&msg);
@@ -452,10 +462,16 @@ where
                 .map(|d| normalize_mount_key(Path::new(d)))
                 .collect();
             let before_len = remaining_mounts.len();
-            remaining_mounts.retain(|m| {
-                !is_path_strictly_within_dir(Path::new(m), workspace_dir)
-                    || after_keys.contains(&normalize_mount_key(Path::new(m)))
-            });
+            let mut filtered_remaining = Vec::with_capacity(remaining_mounts.len());
+            for m in remaining_mounts {
+                let within =
+                    check_strictly_within_workspace(PathBuf::from(&m), workspace_dir.to_path_buf())
+                        .await;
+                if !within || after_keys.contains(&normalize_mount_key(Path::new(&m))) {
+                    filtered_remaining.push(m);
+                }
+            }
+            remaining_mounts = filtered_remaining;
             if remaining_mounts.len() < before_len && remaining_mounts.is_empty() {
                 errors.retain(|e| !e.contains("DISM /Unmount-Image /Discard failed"));
             }
@@ -487,16 +503,19 @@ where
             loaded_hives: remaining_hives,
             updated_at: Local::now().to_rfc3339(),
         };
-        write_workspace_state(workspace_dir, &next_state)?;
+        let ws_for_write = workspace_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || write_workspace_state(&ws_for_write, &next_state))
+            .await
+            .map_err(|e| ApiError::unknown(format!("Workspace state write task failed: {e}")))??;
     }
 
     if errors.is_empty() {
         Ok(())
     } else {
-        Err(format!(
+        Err(ApiError::unknown(format!(
             "Workspace recovery completed with errors: {}",
             errors.join("; ")
-        ))
+        )))
     }
 }
 
@@ -806,7 +825,7 @@ Status : Needs Remount\r\n";
         let res = recover_workspace_with_ops(
             &dir,
             &mut ops,
-            |_| Err("Access denied".to_string()),
+            |_| Err(ApiError::unknown("Access denied")),
             |_| {},
         )
         .await;

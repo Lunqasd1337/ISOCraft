@@ -26,10 +26,11 @@ import { MissingPresetPathsCard } from "./build/MissingPresetPathsCard";
 import { BuildSummaryCard, type BuildSummaryRow } from "./build/BuildSummaryCard";
 import { BuildProgressCard, type DiagStatus } from "./build/BuildProgressCard";
 import type { PresetBannerState } from "../../hooks/usePresetWorkflow";
-import { localizeBackendError, localizeXmlError } from "../../utils/backendErrors";
+import { isApiErrorPayload, localizeApiError, toBackendError } from "../../utils/backendErrors";
 import type {
   AppsQueueState,
   AutounattendValidation,
+  BackendErrorValue,
   BuildProgressEvent,
   BuildResultState,
   DriversQueueState,
@@ -63,7 +64,7 @@ interface BuildScreenProps {
   onNavigate: (section: SectionId) => void;
   isBuilding: boolean;
   cancellingBuild?: boolean;
-  cancelError?: string | null;
+  cancelError?: BackendErrorValue | null;
   buildStartedAt?: number | null;
   presetLoading?: boolean;
   buildProgress: BuildProgressEvent | null;
@@ -128,11 +129,14 @@ export function BuildScreen({
         })
         .catch((err) => {
           if (active) {
+            const backendErr = toBackendError(err);
             setXmlStatus({
               valid: false,
               rootElement: null,
               passes: [],
-              error: String(err),
+              error: isApiErrorPayload(backendErr)
+                ? backendErr
+                : { code: "unknown", raw: backendErr },
             });
           }
         });
@@ -163,7 +167,7 @@ export function BuildScreen({
         onChangeOutput({ ...output, outputPath: dest });
       }
     } catch (err) {
-      setDiagStatus({ ok: false, error: String(err) });
+      setDiagStatus({ ok: false, error: toBackendError(err) });
     }
   };
 
@@ -177,7 +181,7 @@ export function BuildScreen({
         onChangeOutput({ ...output, autounattendPath: selected });
       }
     } catch (err) {
-      setDiagStatus({ ok: false, error: String(err) });
+      setDiagStatus({ ok: false, error: toBackendError(err) });
     }
   };
 
@@ -197,7 +201,7 @@ export function BuildScreen({
     } catch (err) {
       setDiagStatus({
         ok: false,
-        error: String(err),
+        error: toBackendError(err),
       });
     }
   };
@@ -458,7 +462,7 @@ export function BuildScreen({
                     })
                   : t("screens.build.presetLoaded", { path: presetBanner.path })
                 : t("screens.build.presetError", {
-                    error: localizeBackendError(presetBanner.error),
+                    error: localizeApiError(presetBanner.error),
                   })}
             </span>
           </div>
@@ -527,7 +531,7 @@ export function BuildScreen({
                           path: buildResultMessage.path,
                         })
                       : t("screens.build.buildError", {
-                          error: localizeBackendError(buildResultMessage.error),
+                          error: localizeApiError(buildResultMessage.error),
                         })}
                   </span>
                   <div className="flex items-center gap-2 shrink-0">
@@ -538,7 +542,7 @@ export function BuildScreen({
                           void invoke("reveal_in_explorer", {
                             path: buildResultMessage.path,
                           }).catch((err) =>
-                            setDiagStatus({ ok: false, error: String(err) })
+                            setDiagStatus({ ok: false, error: toBackendError(err) })
                           );
                         }}
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-surface/80 text-text-primary border border-border-subtle text-[11.5px] transition-all duration-150 active:scale-[0.98]"
@@ -573,7 +577,7 @@ export function BuildScreen({
                           path: diagStatus.path,
                         })
                       : t("screens.build.diagnosticsExportError", {
-                          error: localizeBackendError(diagStatus.error),
+                          error: localizeApiError(diagStatus.error),
                         })}
                   </span>
                   <button
@@ -691,7 +695,7 @@ export function BuildScreen({
                               <XCircle className="w-3.5 h-3.5" strokeWidth={1.75} />
                               {t("screens.build.xmlInvalid", {
                                 error: xmlStatus.error
-                                  ? localizeXmlError(xmlStatus.error)
+                                  ? localizeApiError(xmlStatus.error)
                                   : "",
                               })}
                             </>

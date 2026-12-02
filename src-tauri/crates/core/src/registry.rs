@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::read_file_bounded;
 pub use crate::reg_parser::is_protected_root_delete;
 use crate::reg_parser::{
@@ -25,14 +26,17 @@ pub(crate) fn make_temp_hive_name(pid: u32, nonce: &str, suffix: &str) -> String
 }
 
 pub(crate) fn combine_apply_and_unload<T>(
-    apply_res: Result<T, String>,
-    unload_res: Result<(), String>,
-) -> Result<T, String> {
+    apply_res: CoreResult<T>,
+    unload_res: CoreResult<()>,
+) -> CoreResult<T> {
     match (apply_res, unload_res) {
         (Ok(val), Ok(())) => Ok(val),
         (Err(e), Ok(())) => Err(e),
         (Ok(_), Err(u)) => Err(u),
-        (Err(e), Err(u)) => Err(format!("{e}; additionally hive unload failed: {u}")),
+        (Err(mut e), Err(u)) => {
+            e.raw = format!("{}; additionally hive unload failed: {}", e.raw, u.raw);
+            Err(e)
+        }
     }
 }
 
@@ -108,12 +112,13 @@ pub(crate) mod win32_impl {
         }
     }
 
-    fn enable_single_privilege(token: HANDLE, name: &str) -> Result<(), String> {
+    fn enable_single_privilege(token: HANDLE, name: &str) -> CoreResult<()> {
         let wide = to_wide_null(name);
         let mut luid = LUID::default();
         unsafe {
-            LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(wide.as_ptr()), &mut luid)
-                .map_err(|e| format!("LookupPrivilegeValueW({name}) failed: {e}"))?;
+            LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(wide.as_ptr()), &mut luid).map_err(
+                |e| ApiError::unknown(format!("LookupPrivilegeValueW({name}) failed: {e}")),
+            )?;
 
             let tp = TOKEN_PRIVILEGES {
                 PrivilegeCount: 1,
@@ -123,19 +128,20 @@ pub(crate) mod win32_impl {
                 }],
             };
 
-            AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None)
-                .map_err(|e| format!("AdjustTokenPrivileges({name}) failed: {e}"))?;
+            AdjustTokenPrivileges(token, false, Some(&tp), 0, None, None).map_err(|e| {
+                ApiError::unknown(format!("AdjustTokenPrivileges({name}) failed: {e}"))
+            })?;
 
             if GetLastError() == ERROR_NOT_ALL_ASSIGNED {
-                return Err(format!(
+                return Err(ApiError::unknown(format!(
                     "Privilege '{name}' could not be assigned (Administrator elevation required)."
-                ));
+                )));
             }
         }
         Ok(())
     }
 
-    pub fn enable_backup_restore_privileges() -> Result<(), String> {
+    pub fn enable_backup_restore_privileges() -> CoreResult<()> {
         unsafe {
             let mut token = HANDLE::default();
             OpenProcessToken(
@@ -143,7 +149,7 @@ pub(crate) mod win32_impl {
                 TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
                 &mut token,
             )
-            .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+            .map_err(|e| ApiError::unknown(format!("OpenProcessToken failed: {e}")))?;
 
             let r1 = enable_single_privilege(token, "SeBackupPrivilege");
             let r2 = enable_single_privilege(token, "SeRestorePrivilege");
@@ -167,11 +173,11 @@ pub(crate) mod win32_impl {
         err
     }
 
-    pub fn unload_hive_by_name(temp_subkey: &str) -> Result<(), String> {
+    pub fn unload_hive_by_name(temp_subkey: &str) -> CoreResult<()> {
         if !is_valid_temp_hive_name(temp_subkey) {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Refusing to unload untrusted hive name '{temp_subkey}'."
-            ));
+            )));
         }
         let _ = enable_backup_restore_privileges();
         let wide = to_wide_null(temp_subkey);
@@ -179,10 +185,10 @@ pub(crate) mod win32_impl {
         if err == ERROR_SUCCESS || err == ERROR_FILE_NOT_FOUND || err == ERROR_INVALID_PARAMETER {
             Ok(())
         } else {
-            Err(format!(
+            Err(ApiError::unknown(format!(
                 "RegUnLoadKeyW failed for '{temp_subkey}': WIN32_ERROR({})",
                 err.0
-            ))
+            )))
         }
     }
 
@@ -213,23 +219,23 @@ pub(crate) mod win32_impl {
             temp_suffix: &str,
             hive_file: &Path,
             on_log: &mut F,
-        ) -> Result<String, String>
+        ) -> CoreResult<String>
         where
             F: FnMut(&str),
         {
             if !hive_file.is_file() {
-                return Err(format!(
+                return Err(ApiError::unknown(format!(
                     "Offline registry hive file missing: {}",
                     hive_file.display()
-                ));
+                )));
             }
 
             let nonce = next_hive_nonce();
             let temp_name = make_temp_hive_name(std::process::id(), &nonce, temp_suffix);
             if !is_valid_temp_hive_name(&temp_name) {
-                return Err(format!(
+                return Err(ApiError::unknown(format!(
                     "Generated invalid temporary hive name '{temp_name}'."
-                ));
+                )));
             }
             register_hive_in_state(&self.workspace_dir, &temp_name)?;
 
@@ -245,12 +251,12 @@ pub(crate) mod win32_impl {
 
             if err != ERROR_SUCCESS {
                 let _ = unregister_hive_in_state(&self.workspace_dir, &temp_name);
-                return Err(format!(
+                return Err(ApiError::unknown(format!(
                     "RegLoadKeyW failed for '{}' at '{}': WIN32_ERROR({})",
                     hive_label,
                     hive_file.display(),
                     err.0
-                ));
+                )));
             }
 
             on_log(&format!(
@@ -266,7 +272,7 @@ pub(crate) mod win32_impl {
             hive: OfflineHive,
             mount_dir: &Path,
             mut on_log: F,
-        ) -> Result<String, String>
+        ) -> CoreResult<String>
         where
             F: FnMut(&str),
         {
@@ -284,7 +290,7 @@ pub(crate) mod win32_impl {
             )
         }
 
-        pub(crate) fn unload_all<F>(&mut self, mut on_log: F) -> Result<(), String>
+        pub(crate) fn unload_all<F>(&mut self, mut on_log: F) -> CoreResult<()>
         where
             F: FnMut(&str),
         {
@@ -346,7 +352,7 @@ pub(crate) mod win32_impl {
             if errors.is_empty() {
                 Ok(())
             } else {
-                Err(errors.join("; "))
+                Err(ApiError::unknown(errors.join("; ")))
             }
         }
     }
@@ -418,7 +424,7 @@ pub(crate) mod win32_impl {
         "ControlSet001".to_string()
     }
 
-    fn check_not_reg_link(hkey: HKEY, display_path: &str) -> Result<(), String> {
+    fn check_not_reg_link(hkey: HKEY, display_path: &str) -> CoreResult<()> {
         let sym_w = to_wide_null("SymbolicLinkValue");
         let mut reg_type = REG_VALUE_TYPE(0);
         let mut size = 0u32;
@@ -433,9 +439,9 @@ pub(crate) mod win32_impl {
             )
         };
         if qerr == ERROR_SUCCESS && reg_type.0 == REG_LINK_VALUE_TYPE {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Refusing to traverse registry symbolic link (REG_LINK) at '{display_path}'."
-            ));
+            )));
         }
         Ok(())
     }
@@ -445,7 +451,7 @@ pub(crate) mod win32_impl {
         segment: &str,
         access: REG_SAM_FLAGS,
         display_path: &str,
-    ) -> Result<Option<OwnedHKey>, String> {
+    ) -> CoreResult<Option<OwnedHKey>> {
         let sub_w = to_wide_null(segment);
         let mut raw_hkey = HKEY::default();
         let err = unsafe {
@@ -461,10 +467,10 @@ pub(crate) mod win32_impl {
             return Ok(None);
         }
         if err != ERROR_SUCCESS {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Failed opening registry key '{display_path}': WIN32_ERROR({})",
                 err.0
-            ));
+            )));
         }
         let owned = OwnedHKey(raw_hkey);
         check_not_reg_link(owned.0, display_path)?;
@@ -475,7 +481,7 @@ pub(crate) mod win32_impl {
         temp_root: &str,
         resolved_subkey: &str,
         final_access: REG_SAM_FLAGS,
-    ) -> Result<Option<OwnedHKey>, String> {
+    ) -> CoreResult<Option<OwnedHKey>> {
         let segments: Vec<&str> = resolved_subkey
             .split('\\')
             .filter(|s| !s.is_empty())
@@ -514,7 +520,7 @@ pub(crate) mod win32_impl {
         temp_root: &str,
         resolved_subkey: &str,
         final_access: REG_SAM_FLAGS,
-    ) -> Result<OwnedHKey, String> {
+    ) -> CoreResult<OwnedHKey> {
         let segments: Vec<&str> = resolved_subkey
             .split('\\')
             .filter(|s| !s.is_empty())
@@ -527,7 +533,11 @@ pub(crate) mod win32_impl {
         };
         let mut current =
             open_single_segment_no_link(HKEY_LOCAL_MACHINE, temp_root, root_access, temp_root)?
-                .ok_or_else(|| format!("Temporary offline hive root '{temp_root}' is missing."))?;
+                .ok_or_else(|| {
+                    ApiError::unknown(format!(
+                        "Temporary offline hive root '{temp_root}' is missing."
+                    ))
+                })?;
 
         let mut trace = temp_root.to_string();
         for (idx, seg) in segments.iter().enumerate() {
@@ -560,10 +570,10 @@ pub(crate) mod win32_impl {
                 )
             };
             if err != ERROR_SUCCESS {
-                return Err(format!(
+                return Err(ApiError::unknown(format!(
                     "RegCreateKeyExW(REG_OPTION_BACKUP_RESTORE) failed for '{trace}': WIN32_ERROR({})",
                     err.0
-                ));
+                )));
             }
             let created = OwnedHKey(raw_hkey);
             check_not_reg_link(created.0, &trace)?;
@@ -572,7 +582,7 @@ pub(crate) mod win32_impl {
         Ok(current)
     }
 
-    pub(crate) fn enum_subkeys(hkey: HKEY) -> Result<Vec<String>, String> {
+    pub(crate) fn enum_subkeys(hkey: HKEY) -> CoreResult<Vec<String>> {
         let mut names = Vec::new();
         let mut index = 0u32;
         let mut buf = vec![0u16; 512];
@@ -594,7 +604,10 @@ pub(crate) mod win32_impl {
                 break;
             }
             if err != ERROR_SUCCESS {
-                return Err(format!("RegEnumKeyExW failed: WIN32_ERROR({})", err.0));
+                return Err(ApiError::unknown(format!(
+                    "RegEnumKeyExW failed: WIN32_ERROR({})",
+                    err.0
+                )));
             }
             names.push(String::from_utf16_lossy(&buf[..len as usize]));
             index += 1;
@@ -602,10 +615,7 @@ pub(crate) mod win32_impl {
         Ok(names)
     }
 
-    fn delete_key_recursive_privileged(
-        temp_root: &str,
-        resolved_subkey: &str,
-    ) -> Result<(), String> {
+    fn delete_key_recursive_privileged(temp_root: &str, resolved_subkey: &str) -> CoreResult<()> {
         const MAX_DELETE_DEPTH: usize = 512;
 
         struct StackFrame {
@@ -638,9 +648,9 @@ pub(crate) mod win32_impl {
                     (children, top.name.clone(), stack.len())
                 };
                 if !children.is_empty() && cur_depth >= MAX_DELETE_DEPTH {
-                    return Err(format!(
+                    return Err(ApiError::unknown(format!(
                         "Registry deletion depth limit ({MAX_DELETE_DEPTH}) exceeded at '{cur_name}'"
-                    ));
+                    )));
                 }
                 stack.last_mut().expect("stack non-empty").pending_children = Some(children);
             }
@@ -669,10 +679,10 @@ pub(crate) mod win32_impl {
                 let frame = stack.pop().expect("stack non-empty");
                 let status = unsafe { NtDeleteKey(frame.handle.0.0) };
                 if status != 0 {
-                    return Err(format!(
+                    return Err(ApiError::unknown(format!(
                         "NtDeleteKey failed for '{}' with NTSTATUS 0x{:08x}",
                         frame.name, status as u32
-                    ));
+                    )));
                 }
             }
         }
@@ -685,7 +695,7 @@ pub(crate) mod win32_impl {
         operations: &[ParsedRegOp],
         is_cancelled: &C,
         on_log: &mut F,
-    ) -> Result<(), String>
+    ) -> CoreResult<()>
     where
         F: FnMut(&str),
         C: Fn() -> bool,
@@ -693,11 +703,11 @@ pub(crate) mod win32_impl {
         let _ = on_log;
         for op in operations {
             if is_cancelled() {
-                return Err("Operation cancelled by user.".to_string());
+                return Err(ApiError::cancelled());
             }
             let temp_root = session
                 .temp_key_for(op.hive)
-                .ok_or_else(|| format!("Hive {} not loaded", op.hive.label()))?;
+                .ok_or_else(|| ApiError::unknown(format!("Hive {} not loaded", op.hive.label())))?;
             let resolved = op.resolved_subkey(control_set_name);
 
             match op.kind {
@@ -706,11 +716,16 @@ pub(crate) mod win32_impl {
                 }
                 ParsedOpKind::DeleteKey => {
                     if is_protected_root_delete(op.hive, &resolved) {
-                        return Err(format!(
-                            "Refusing to delete protected root key '{}' in offline hive '{}'.",
-                            op.original_key,
-                            op.hive.label()
-                        ));
+                        return Err(ApiError::new(
+                            ErrorCode::RegProtectedRootDelete,
+                            format!(
+                                "Refusing to delete protected root key '{}' in offline hive '{}'.",
+                                op.original_key,
+                                op.hive.label()
+                            ),
+                        )
+                        .with_param("key", &op.original_key)
+                        .with_param("hive", op.hive.label()));
                     }
                     delete_key_recursive_privileged(temp_root, &resolved)?;
                 }
@@ -719,7 +734,7 @@ pub(crate) mod win32_impl {
                     let val_data = op
                         .value_data
                         .as_ref()
-                        .ok_or("Missing value data for SetValue")?;
+                        .ok_or_else(|| ApiError::unknown("Missing value data for SetValue"))?;
                     let key = create_subkey_no_links(temp_root, &resolved, KEY_SET_VALUE)?;
                     let name_w = to_wide_null(val_name);
                     let name_ptr = if val_name.is_empty() {
@@ -738,10 +753,10 @@ pub(crate) mod win32_impl {
                         )
                     };
                     if err != ERROR_SUCCESS {
-                        return Err(format!(
+                        return Err(ApiError::unknown(format!(
                             "RegSetValueExW failed for '{}\\{val_name}': WIN32_ERROR({})",
                             op.original_key, err.0
-                        ));
+                        )));
                     }
                 }
                 ParsedOpKind::DeleteValue => {
@@ -755,10 +770,10 @@ pub(crate) mod win32_impl {
                         };
                         let err = unsafe { RegDeleteValueW(key.0, name_ptr) };
                         if err != ERROR_SUCCESS && err != ERROR_FILE_NOT_FOUND {
-                            return Err(format!(
+                            return Err(ApiError::unknown(format!(
                                 "RegDeleteValueW failed for '{}\\{val_name}': WIN32_ERROR({})",
                                 op.original_key, err.0
-                            ));
+                            )));
                         }
                     }
                 }
@@ -773,7 +788,7 @@ pub(crate) mod win32_impl {
         operations: &[ParsedRegOp],
         is_cancelled: C,
         mut on_log: F,
-    ) -> Result<(), String>
+    ) -> CoreResult<()>
     where
         F: FnMut(&str),
         C: Fn() -> bool,
@@ -789,10 +804,10 @@ pub(crate) mod win32_impl {
         enable_backup_restore_privileges()?;
 
         let mut session = LoadedHiveSession::new(workspace_dir);
-        let apply_res: Result<(), String> = (|| {
+        let apply_res: CoreResult<()> = (|| {
             for hive in &needed_hives {
                 if is_cancelled() {
-                    return Err("Operation cancelled by user.".to_string());
+                    return Err(ApiError::cancelled());
                 }
                 session.load_hive(*hive, mount_dir, &mut on_log)?;
             }
@@ -825,7 +840,7 @@ pub(crate) mod win32_impl {
         workspace_dir: &Path,
         reg_paths: &[PathBuf],
         on_log: F,
-    ) -> Result<(), String>
+    ) -> CoreResult<()>
     where
         F: FnMut(&str),
     {
@@ -838,7 +853,7 @@ pub(crate) mod win32_impl {
         reg_paths: &[PathBuf],
         is_cancelled: C,
         mut on_log: F,
-    ) -> Result<(), String>
+    ) -> CoreResult<()>
     where
         F: FnMut(&str),
         C: Fn() -> bool,
@@ -853,20 +868,28 @@ pub(crate) mod win32_impl {
 
         for path in reg_paths {
             if is_cancelled() {
-                return Err("Operation cancelled by user.".to_string());
+                return Err(ApiError::cancelled());
             }
             let bytes = read_file_bounded(path, MAX_REG_FILE_BYTES, true)?;
             let content = decode_reg_file_bytes(&bytes);
             let parsed = parse_reg_content(&content);
             if !parsed.errors.is_empty() {
-                return Err(format!(
-                    "Syntax error(s) in '{}': {}",
-                    path.display(),
-                    parsed.errors.join("; ")
-                ));
+                let path_str = path.to_string_lossy().to_string();
+                let joined = parsed
+                    .errors
+                    .iter()
+                    .map(|e| e.raw.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                return Err(ApiError::new(
+                    ErrorCode::RegSyntaxErrors,
+                    format!("Syntax error(s) in '{path_str}': {joined}"),
+                )
+                .with_param("path", path_str)
+                .with_nested_list("errors", parsed.errors));
             }
             for warn in &parsed.warnings {
-                on_log(&format!("[{}] {warn}", path.display()));
+                on_log(&format!("[{}] {}", path.display(), warn.raw));
             }
             for op in &parsed.operations {
                 needed_hives.insert(op.hive);
@@ -882,10 +905,10 @@ pub(crate) mod win32_impl {
         enable_backup_restore_privileges()?;
 
         let mut session = LoadedHiveSession::new(workspace_dir);
-        let apply_res: Result<(), String> = (|| {
+        let apply_res: CoreResult<()> = (|| {
             for hive in &needed_hives {
                 if is_cancelled() {
-                    return Err("Operation cancelled by user.".to_string());
+                    return Err(ApiError::cancelled());
                 }
                 session.load_hive(*hive, mount_dir, &mut on_log)?;
             }
@@ -901,7 +924,7 @@ pub(crate) mod win32_impl {
 
             for (path, parsed) in &parsed_files {
                 if is_cancelled() {
-                    return Err("Operation cancelled by user.".to_string());
+                    return Err(ApiError::cancelled());
                 }
                 on_log(&format!(
                     "Applying .reg file ({} operations): {}",
@@ -933,16 +956,18 @@ pub use win32_impl::{
 };
 
 #[cfg(not(windows))]
-pub fn enable_backup_restore_privileges() -> Result<(), String> {
-    Err("Offline registry operations are only supported on Windows.".to_string())
+pub fn enable_backup_restore_privileges() -> CoreResult<()> {
+    Err(ApiError::unknown(
+        "Offline registry operations are only supported on Windows.",
+    ))
 }
 
 #[cfg(not(windows))]
-pub fn unload_hive_by_name(temp_subkey: &str) -> Result<(), String> {
+pub fn unload_hive_by_name(temp_subkey: &str) -> CoreResult<()> {
     if !is_valid_temp_hive_name(temp_subkey) {
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "Refusing to unload untrusted hive name '{temp_subkey}'."
-        ));
+        )));
     }
     Ok(())
 }
@@ -954,12 +979,14 @@ pub fn apply_reg_ops_to_mount_cancellable<F, C>(
     _operations: &[ParsedRegOp],
     _is_cancelled: C,
     _on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str),
     C: Fn() -> bool,
 {
-    Err("Offline registry operations are only supported on Windows.".to_string())
+    Err(ApiError::unknown(
+        "Offline registry operations are only supported on Windows.",
+    ))
 }
 
 #[cfg(not(windows))]
@@ -968,7 +995,7 @@ pub fn apply_reg_files_to_mount<F>(
     workspace_dir: &Path,
     reg_paths: &[PathBuf],
     on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str),
 {
@@ -982,12 +1009,14 @@ pub fn apply_reg_files_to_mount_cancellable<F, C>(
     _reg_paths: &[PathBuf],
     _is_cancelled: C,
     _on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str),
     C: Fn() -> bool,
 {
-    Err("Offline registry operations are only supported on Windows.".to_string())
+    Err(ApiError::unknown(
+        "Offline registry operations are only supported on Windows.",
+    ))
 }
 
 #[cfg(test)]
@@ -1027,18 +1056,27 @@ mod tests {
 
     #[test]
     fn combines_apply_and_unload_errors() {
-        assert_eq!(combine_apply_and_unload(Ok(42), Ok(())), Ok(42));
+        assert_eq!(combine_apply_and_unload(Ok(42), Ok(())).unwrap(), 42);
         assert_eq!(
-            combine_apply_and_unload::<()>(Err("apply err".into()), Ok(())),
-            Err("apply err".into())
+            combine_apply_and_unload::<()>(Err(ApiError::unknown("apply err")), Ok(()))
+                .unwrap_err()
+                .raw,
+            "apply err"
         );
         assert_eq!(
-            combine_apply_and_unload(Ok(42), Err("unload err".into())),
-            Err("unload err".into())
+            combine_apply_and_unload(Ok(42), Err(ApiError::unknown("unload err")))
+                .unwrap_err()
+                .raw,
+            "unload err"
         );
         assert_eq!(
-            combine_apply_and_unload::<()>(Err("apply err".into()), Err("unload err".into())),
-            Err("apply err; additionally hive unload failed: unload err".into())
+            combine_apply_and_unload::<()>(
+                Err(ApiError::unknown("apply err")),
+                Err(ApiError::unknown("unload err"))
+            )
+            .unwrap_err()
+            .raw,
+            "apply err; additionally hive unload failed: unload err"
         );
     }
 }

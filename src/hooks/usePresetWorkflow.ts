@@ -9,9 +9,11 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useTranslation } from "react-i18next";
-import { localizeBackendError } from "../utils/backendErrors";
+import { toBackendError } from "../utils/backendErrors";
 import type {
+  ApiErrorPayload,
   AppsQueueState,
+  BackendErrorValue,
   DriverQueueItem,
   DriverScanResult,
   DriversQueueState,
@@ -40,7 +42,7 @@ import type {
 export type PresetBannerState =
   | { ok: true; kind: "saved" | "loaded"; path: string }
   | { ok: true; kind: "loadedWithMissing"; path: string; count: number }
-  | { ok: false; kind: "error"; error: string };
+  | { ok: false; kind: "error"; error: BackendErrorValue };
 
 interface UsePresetWorkflowParams {
   inspection: ImageInspectionResult | null;
@@ -217,7 +219,7 @@ export function usePresetWorkflow({
       setPresetBanner({
         ok: false,
         kind: "error",
-        error: localizeBackendError(String(err)),
+        error: toBackendError(err),
       });
       return;
     }
@@ -334,7 +336,7 @@ export function usePresetWorkflow({
       setPresetBanner({
         ok: false,
         kind: "error",
-        error: localizeBackendError(String(err)),
+        error: toBackendError(err),
       });
     }
   };
@@ -355,7 +357,7 @@ export function usePresetWorkflow({
       setPresetBanner({
         ok: false,
         kind: "error",
-        error: localizeBackendError(String(err)),
+        error: toBackendError(err),
       });
       return;
     }
@@ -515,14 +517,18 @@ export function usePresetWorkflow({
         async (r): Promise<RegQueueItem> => {
           const missingReg = isMissing("regFile", r.path);
           let preview: RegFilePreview | null = null;
-          let readError: string | null = null;
+          let readError: ApiErrorPayload | null = null;
           if (!missingReg) {
             try {
               preview = await invoke<RegFilePreview>("preview_reg_file", {
                 path: r.path,
               });
             } catch (err) {
-              readError = localizeBackendError(String(err));
+              const rawErr = toBackendError(err);
+              readError =
+                typeof rawErr === "string"
+                  ? { code: "unknown", raw: rawErr }
+                  : rawErr;
               preview = null;
             }
           }
@@ -687,7 +693,7 @@ export function usePresetWorkflow({
         setPresetBanner({
           ok: false,
           kind: "error",
-          error: localizeBackendError(String(err)),
+          error: toBackendError(err),
         });
       }
     } finally {
@@ -749,7 +755,7 @@ export function usePresetWorkflow({
       setPresetBanner({
         ok: false,
         kind: "error",
-        error: localizeBackendError(String(err)),
+        error: toBackendError(err),
       });
       return;
     }
@@ -986,7 +992,7 @@ export function usePresetWorkflow({
       setPresetBanner({
         ok: false,
         kind: "error",
-        error: localizeBackendError(String(err)),
+        error: toBackendError(err),
       });
     }
   };

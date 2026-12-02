@@ -15,9 +15,10 @@ import {
   X,
 } from "lucide-react";
 import { FluentModal, useAnimatedModalClose } from "../FluentModal";
-import { localizeBackendError } from "../../utils/backendErrors";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import { driverCategoryLabelKey } from "../../utils/driverCategories";
 import type {
+  BackendErrorValue,
   DriverExportProgress,
   HostDriverExportResult,
   InstalledDriverInfo,
@@ -63,7 +64,7 @@ export function ExportHostDriversModal({
   const { t } = useTranslation();
   const [drivers, setDrivers] = useState<InstalledDriverInfo[]>([]);
   const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<BackendErrorValue | null>(null);
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
@@ -76,7 +77,7 @@ export function ExportHostDriversModal({
   const [exporting, setExporting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [exportProgress, setExportProgress] = useState<DriverExportProgress | null>(null);
-  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<BackendErrorValue | null>(null);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
@@ -95,7 +96,7 @@ export function ExportHostDriversModal({
       setDrivers(items);
     } catch (err) {
       if (!mountedRef.current || loadSeqRef.current !== seq) return;
-      setLoadError(String(err));
+      setLoadError(toBackendError(err));
     } finally {
       if (mountedRef.current && loadSeqRef.current === seq) {
         setLoading(false);
@@ -189,7 +190,7 @@ export function ExportHostDriversModal({
         setDestinationDir(selected);
       }
     } catch (err) {
-      setExportError(String(err));
+      setExportError(toBackendError(err));
     }
   };
 
@@ -221,7 +222,7 @@ export function ExportHostDriversModal({
       onClose();
     } catch (err) {
       if (!mountedRef.current) return;
-      setExportError(String(err));
+      setExportError(toBackendError(err));
       setExporting(false);
       setCancelling(false);
     }
@@ -233,7 +234,7 @@ export function ExportHostDriversModal({
     try {
       await invoke("cancel_driver_export");
     } catch (err) {
-      setExportError(String(err));
+      setExportError(toBackendError(err));
     }
   };
 
@@ -342,7 +343,7 @@ export function ExportHostDriversModal({
           <div className="p-6 flex flex-col items-center text-center gap-3">
             <div className="px-4 py-2.5 rounded-lg bg-status-danger-bg text-status-danger text-[12.5px] flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-              <span>{localizeBackendError(loadError)}</span>
+              <span>{localizeApiError(loadError)}</span>
             </div>
             <button
               type="button"
@@ -410,7 +411,7 @@ export function ExportHostDriversModal({
           <div className="animate-fluent-item flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px]">
             <div className="flex items-center gap-2 min-w-0">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-              <span className="break-words">{localizeBackendError(exportError)}</span>
+              <span className="break-words">{localizeApiError(exportError)}</span>
             </div>
             <button
               type="button"

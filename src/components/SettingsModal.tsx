@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { FluentModal, useAnimatedModalClose } from "./FluentModal";
 import { prefersReducedMotion } from "../utils/motion";
-import { localizeBackendError } from "../utils/backendErrors";
+import { localizeApiError, toBackendError } from "../utils/backendErrors";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -24,6 +24,7 @@ import type {
   AppSettings,
   AppUpdateInfo,
   AppUpdateProgress,
+  BackendErrorValue,
   EnvironmentStatus,
   ToolStatus,
   WorkspaceStorageStats,
@@ -78,7 +79,7 @@ export function SettingsModal({
   const [refreshing, setRefreshing] = useState(false);
   const [refreshSpinning, setRefreshSpinning] = useState(false);
   const refreshingRef = useRef(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<BackendErrorValue | null>(null);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [storageStats, setStorageStats] = useState<WorkspaceStorageStats | null>(null);
   const [clearingTarget, setClearingTarget] = useState<"cache" | "downloads" | null>(
@@ -94,7 +95,7 @@ export function SettingsModal({
     percent: number | null;
     downloadedBytes: number;
   }>({ percent: null, downloadedBytes: 0 });
-  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<BackendErrorValue | null>(null);
 
   const isUpdateLocked =
     updateStatus === "downloading" || updateStatus === "installing";
@@ -164,7 +165,7 @@ export function SettingsModal({
         setWorkspaceDir(selected);
       }
     } catch (err) {
-      setError(String(err));
+      setError(toBackendError(err));
     }
   };
 
@@ -180,7 +181,7 @@ export function SettingsModal({
         setOscdimgPath(selected);
       }
     } catch (err) {
-      setError(String(err));
+      setError(toBackendError(err));
     }
   };
 
@@ -220,7 +221,7 @@ export function SettingsModal({
       }
     } catch (err) {
       if (!mountedRef.current) return;
-      setUpdateError(err instanceof Error ? err.message : String(err));
+      setUpdateError(toBackendError(err));
       setUpdateStatus("error");
     } finally {
       checkingRef.current = false;
@@ -241,7 +242,7 @@ export function SettingsModal({
       await invoke("install_app_update");
     } catch (err) {
       if (!mountedRef.current) return;
-      setUpdateError(err instanceof Error ? err.message : String(err));
+      setUpdateError(toBackendError(err));
       setUpdateStatus("error");
     }
   };
@@ -264,7 +265,7 @@ export function SettingsModal({
       await onRefreshEnv();
     } catch (err) {
       if (mountedRef.current) {
-        setError(String(err));
+        setError(toBackendError(err));
       }
     } finally {
       if (mountedRef.current) {
@@ -289,7 +290,7 @@ export function SettingsModal({
       }
     } catch (err) {
       if (mountedRef.current) {
-        setError(String(err));
+        setError(toBackendError(err));
       }
     } finally {
       if (mountedRef.current) {
@@ -519,7 +520,7 @@ export function SettingsModal({
                   type="button"
                   onClick={() =>
                     invoke("open_external_url", { url: GITHUB_RELEASES_URL }).catch(
-                      (err) => setError(String(err))
+                      (err) => setError(toBackendError(err))
                     )
                   }
                   className="inline-flex items-center gap-1 px-2 py-1 rounded text-[12px] font-medium text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.98]"
@@ -640,7 +641,7 @@ export function SettingsModal({
                 <XCircle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
                 <span className="break-words">
                   {t("settings.updatesError", {
-                    error: localizeBackendError(updateError),
+                    error: localizeApiError(updateError),
                   })}
                 </span>
               </div>
@@ -709,7 +710,7 @@ export function SettingsModal({
 
           {error && (
             <div className="animate-fluent-item px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12.5px]">
-              {localizeBackendError(error)}
+              {localizeApiError(error)}
             </div>
           )}
         </div>

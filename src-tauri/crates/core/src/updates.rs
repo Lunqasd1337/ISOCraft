@@ -1,4 +1,5 @@
 use crate::dism::run_dism_command;
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{is_symlink_or_reparse, is_unc_or_device_path};
 use crate::process::ProcessGuard;
 use serde::{Deserialize, Serialize};
@@ -44,32 +45,41 @@ pub(crate) fn is_update_file(path: &Path) -> Option<&'static str> {
     }
 }
 
-pub fn inspect_update_path(path: &Path) -> Result<UpdateScanInfo, String> {
+pub fn inspect_update_path(path: &Path) -> CoreResult<UpdateScanInfo> {
+    let path_str = path.to_string_lossy().to_string();
     if is_unc_or_device_path(path) {
-        return Err(format!(
-            "UNC network or device paths are not allowed for '{}'.",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("UNC network or device paths are not allowed for '{path_str}'."),
+        )
+        .with_param("path", path_str));
     }
-    let top_meta = fs::symlink_metadata(path)
-        .map_err(|_| format!("Update path does not exist: {}", path.display()))?;
+    let top_meta = fs::symlink_metadata(path).map_err(|_| {
+        ApiError::new(
+            ErrorCode::UpdatePathNotFound,
+            format!("Update path does not exist: {path_str}"),
+        )
+        .with_param("path", &path_str)
+    })?;
     if is_symlink_or_reparse(&top_meta) {
-        return Err(format!(
-            "Symbolic links and junctions are not supported for update paths: {}",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::UpdateSymlinkUnsupported,
+            format!("Symbolic links and junctions are not supported for update paths: {path_str}"),
+        )
+        .with_param("path", path_str));
     }
 
     if top_meta.is_file() {
         let kind = is_update_file(path).ok_or_else(|| {
-            format!(
-                "Unsupported update file '{}'. Expected .msu or .cab.",
-                path.display()
+            ApiError::new(
+                ErrorCode::UpdateUnsupportedFile,
+                format!("Unsupported update file '{path_str}'. Expected .msu or .cab."),
             )
+            .with_param("path", &path_str)
         })?;
         let total_bytes = top_meta.len();
         return Ok(UpdateScanInfo {
-            path: path.to_string_lossy().to_string(),
+            path: path_str,
             is_directory: false,
             kind: kind.to_string(),
             package_count: 1,
@@ -83,8 +93,14 @@ pub fn inspect_update_path(path: &Path) -> Result<UpdateScanInfo, String> {
         let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
 
         while let Some(dir) = stack.pop() {
-            let entries = fs::read_dir(&dir)
-                .map_err(|e| format!("Failed reading update folder '{}': {e}", dir.display()))?;
+            let entries = fs::read_dir(&dir).map_err(|e| {
+                ApiError::new(
+                    ErrorCode::UpdateReadFolderFailed,
+                    format!("Failed reading update folder '{}': {e}", dir.display()),
+                )
+                .with_param("path", dir.to_string_lossy().to_string())
+                .with_param("details", e.to_string())
+            })?;
             for entry in entries.flatten() {
                 let child = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&child) else {
@@ -103,11 +119,14 @@ pub fn inspect_update_path(path: &Path) -> Result<UpdateScanInfo, String> {
         }
 
         if package_count == 0 {
-            return Err("Selected folder contains no .msu or .cab update packages.".to_string());
+            return Err(ApiError::new(
+                ErrorCode::UpdateNoPackagesFound,
+                "Selected folder contains no .msu or .cab update packages.",
+            ));
         }
 
         return Ok(UpdateScanInfo {
-            path: path.to_string_lossy().to_string(),
+            path: path_str,
             is_directory: true,
             kind: "folder".to_string(),
             package_count,
@@ -115,7 +134,9 @@ pub fn inspect_update_path(path: &Path) -> Result<UpdateScanInfo, String> {
         });
     }
 
-    Err(format!("Invalid update path: {}", path.display()))
+    Err(ApiError::unknown(format!(
+        "Invalid update path: {path_str}"
+    )))
 }
 
 pub fn build_add_packages_args(
@@ -136,7 +157,7 @@ pub fn build_add_packages_args(
     args
 }
 
-pub fn explain_dism_update_error(exit_code: i32, stdout: &str, stderr: &str) -> Option<String> {
+pub fn explain_dism_update_error(exit_code: i32, stdout: &str, stderr: &str) -> Option<ErrorCode> {
     let hex_code = format!("0x{:08x}", exit_code as u32);
     let combined = format!("{stdout}\n{stderr}\n{hex_code}").to_ascii_lowercase();
 
@@ -145,34 +166,40 @@ pub fn explain_dism_update_error(exit_code: i32, stdout: &str, stderr: &str) -> 
         || combined.contains("0x800f0988")
         || combined.contains("0x800f0982")
     {
-        return Some(
-            "Windows 11 24H2+ Checkpoint Cumulative Update prerequisite missing (0x800f0993 / 0x80073712): place the baseline Checkpoint .msu and target cumulative .msu in the same folder or queue them together so DISM can resolve the update chain."
-                .to_string(),
-        );
+        return Some(ErrorCode::DismHintCheckpoint);
     }
 
     if combined.contains("0x800f081e") {
-        return Some(
-            "Update package is not applicable to this Windows 11 image (0x800f081e): verify build, edition, and x64 architecture."
-                .to_string(),
-        );
+        return Some(ErrorCode::DismHintNotApplicable);
     }
 
     if combined.contains("0x800f0823") {
-        return Some(
-            "Update package requires a newer Servicing Stack Update (SSU) to be integrated first (0x800f0823)."
-                .to_string(),
-        );
+        return Some(ErrorCode::DismHintSsuRequired);
     }
 
     if combined.contains("0x800f0806") {
-        return Some(
-            "The offline image has pending CBS servicing operations (0x800f0806) that will complete on first boot."
-                .to_string(),
-        );
+        return Some(ErrorCode::DismHintPendingCbs);
     }
 
     None
+}
+
+fn dism_hint_raw(code: ErrorCode) -> &'static str {
+    match code {
+        ErrorCode::DismHintCheckpoint => {
+            "Windows 11 24H2+ Checkpoint Cumulative Update prerequisite missing (0x800f0993 / 0x80073712): place the baseline Checkpoint .msu and target cumulative .msu in the same folder or queue them together so DISM can resolve the update chain."
+        }
+        ErrorCode::DismHintNotApplicable => {
+            "Update package is not applicable to this Windows 11 image (0x800f081e): verify build, edition, and x64 architecture."
+        }
+        ErrorCode::DismHintSsuRequired => {
+            "Update package requires a newer Servicing Stack Update (SSU) to be integrated first (0x800f0823)."
+        }
+        ErrorCode::DismHintPendingCbs => {
+            "The offline image has pending CBS servicing operations (0x800f0806) that will complete on first boot."
+        }
+        _ => "",
+    }
 }
 
 pub fn is_dism_pending_error(exit_code: i32, stdout: &str, stderr: &str) -> bool {
@@ -255,7 +282,7 @@ pub async fn apply_updates<F>(
     items: &[UpdateQueueItem],
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -269,7 +296,7 @@ where
 
     for batch in batches {
         if guard.is_some_and(|g| g.is_cancel_requested()) {
-            return Err("Operation cancelled by user.".to_string());
+            return Err(ApiError::cancelled());
         }
 
         match batch {
@@ -292,9 +319,9 @@ where
                         out.stderr.trim()
                     );
                     if let Some(h) = hint {
-                        msg.push_str(&format!("\nHint: {h}"));
+                        msg.push_str(&format!("\nHint: {}", dism_hint_raw(h)));
                     }
-                    return Err(msg);
+                    return Err(ApiError::unknown(msg).with_opt_hint(hint));
                 }
             }
             UpdateExecutionBatch::Files(file_paths) => {
@@ -316,9 +343,9 @@ where
                         out.stderr.trim()
                     );
                     if let Some(h) = hint {
-                        msg.push_str(&format!("\nHint: {h}"));
+                        msg.push_str(&format!("\nHint: {}", dism_hint_raw(h)));
                     }
-                    return Err(msg);
+                    return Err(ApiError::unknown(msg).with_opt_hint(hint));
                 }
             }
         }
@@ -352,7 +379,7 @@ pub async fn run_component_cleanup<F>(
     reset_base: bool,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<bool, String>
+) -> CoreResult<bool>
 where
     F: FnMut(&str) + Send,
 {
@@ -367,12 +394,12 @@ where
         if is_dism_pending_error(out.exit_code, &out.stdout, &out.stderr) {
             return Ok(false);
         }
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "DISM /StartComponentCleanup failed (exit {}): {} {}",
             out.exit_code,
             out.stdout.trim(),
             out.stderr.trim()
-        ));
+        )));
     }
     Ok(true)
 }
@@ -400,7 +427,7 @@ mod tests {
         assert_eq!(info.total_bytes, 8);
 
         let empty_err = inspect_update_path(&empty).unwrap_err();
-        assert!(empty_err.contains("no .msu or .cab"));
+        assert_eq!(empty_err.code, ErrorCode::UpdateNoPackagesFound);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -425,14 +452,14 @@ mod tests {
 
     #[test]
     fn explains_known_dism_update_errors() {
-        let h1 = explain_dism_update_error(-2146498157, "Error: 0x800f0993", "").unwrap();
-        assert!(h1.contains("Checkpoint"));
+        let h1 = explain_dism_update_error(-2146498157, "Error: 0x800f0993", "");
+        assert_eq!(h1, Some(ErrorCode::DismHintCheckpoint));
 
-        let h2 = explain_dism_update_error(1, "", "HRESULT 0x80073712 missing file").unwrap();
-        assert!(h2.contains("Checkpoint"));
+        let h2 = explain_dism_update_error(1, "", "HRESULT 0x80073712 missing file");
+        assert_eq!(h2, Some(ErrorCode::DismHintCheckpoint));
 
-        let h3 = explain_dism_update_error(-2146498530, "", "").unwrap();
-        assert!(h3.contains("0x800f081e"));
+        let h3 = explain_dism_update_error(-2146498530, "", "");
+        assert_eq!(h3, Some(ErrorCode::DismHintNotApplicable));
     }
 
     #[test]
@@ -562,6 +589,6 @@ mod tests {
     #[test]
     fn inspect_update_path_rejects_unc_path() {
         let err = inspect_update_path(Path::new(r"\\server\share\kb.msu")).unwrap_err();
-        assert!(err.contains("UNC"));
+        assert_eq!(err.code, ErrorCode::UncPathNotAllowed);
     }
 }

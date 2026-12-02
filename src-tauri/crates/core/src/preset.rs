@@ -1,5 +1,6 @@
 use crate::apps::StubOption;
 use crate::drivers::is_valid_published_inf_name;
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::features::{validate_capability_name, validate_feature_name};
 use crate::files::{
     ConflictPolicy, FileTarget, check_protected_relative_path, normalize_destination_dir,
@@ -522,13 +523,15 @@ where
     Ok(())
 }
 
-pub fn reject_unc_paths_in_preset(preset: &StudioPreset) -> Result<(), String> {
+pub fn reject_unc_paths_in_preset(preset: &StudioPreset) -> CoreResult<()> {
     for_each_preset_path(preset, |entry| {
         let trimmed = entry.path.trim();
         if !trimmed.is_empty() && is_unc_or_device_path(Path::new(trimmed)) {
-            return Err(format!(
-                "UNC network or device path is not allowed in preset: '{trimmed}'"
-            ));
+            return Err(ApiError::new(
+                ErrorCode::UncPathNotAllowed,
+                format!("UNC network or device path is not allowed in preset: '{trimmed}'"),
+            )
+            .with_param("path", trimmed));
         }
         Ok(())
     })
@@ -565,7 +568,7 @@ pub fn find_missing_preset_paths(preset: &StudioPreset) -> Vec<MissingPresetPath
     missing
 }
 
-fn validate_output_target(raw: &str) -> Result<String, String> {
+fn validate_output_target(raw: &str) -> CoreResult<String> {
     let norm = raw.trim().to_ascii_lowercase();
     let resolved = if norm.is_empty() {
         default_target()
@@ -573,14 +576,14 @@ fn validate_output_target(raw: &str) -> Result<String, String> {
         norm
     };
     if !matches!(resolved.as_str(), "iso" | "image") {
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "Unsupported preset output target '{resolved}'; expected 'iso' or 'image'."
-        ));
+        )));
     }
     Ok(resolved)
 }
 
-fn validate_preset_sections(preset: &StudioPreset) -> Result<(), String> {
+fn validate_preset_sections(preset: &StudioPreset) -> CoreResult<()> {
     let services_plan = ServicesBuildPlan {
         changes: preset
             .services
@@ -609,25 +612,34 @@ fn validate_preset_sections(preset: &StudioPreset) -> Result<(), String> {
 
     for pub_name in &preset.drivers.remove_published_names {
         if !is_valid_published_inf_name(pub_name) {
-            return Err(format!(
-                "Invalid OEM driver published name '{pub_name}'. Expected format like oem12.inf."
-            ));
+            return Err(ApiError::new(
+                ErrorCode::DriverInvalidPublishedName,
+                format!(
+                    "Invalid OEM driver published name '{pub_name}'. Expected format like oem12.inf."
+                ),
+            )
+            .with_param("name", pub_name));
         }
     }
 
     for file_item in &preset.files.items {
         let trimmed_src = file_item.source_path.trim();
         if trimmed_src.is_empty() {
-            return Err("Custom file or folder path must not be empty.".to_string());
+            return Err(ApiError::new(
+                ErrorCode::FilePathEmpty,
+                "Custom file or folder path must not be empty.",
+            ));
         }
         let dest_dir = normalize_destination_dir(&file_item.destination_path)?;
         check_protected_relative_path(&file_item.target, &dest_dir)?;
         if let Some(entry_name) = Path::new(trimmed_src).file_name() {
-            let name_lossy = entry_name.to_string_lossy();
+            let name_lossy = entry_name.to_string_lossy().to_string();
             if is_windows_reserved_name(&name_lossy) {
-                return Err(format!(
-                    "Source entry name '{name_lossy}' is a reserved Windows device name."
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::FileInvalidSegment,
+                    format!("Source entry name '{name_lossy}' is a reserved Windows device name."),
+                )
+                .with_param("segment", name_lossy));
             }
             let full_rel = if dest_dir.as_os_str().is_empty() {
                 PathBuf::from(entry_name)
@@ -646,12 +658,14 @@ fn validate_preset_sections(preset: &StudioPreset) -> Result<(), String> {
     Ok(())
 }
 
-pub fn export_preset_to_file(dest_path: &Path, mut preset: StudioPreset) -> Result<String, String> {
+pub fn export_preset_to_file(dest_path: &Path, mut preset: StudioPreset) -> CoreResult<String> {
+    let dest_str = dest_path.to_string_lossy().to_string();
     if is_unc_or_device_path(dest_path) {
-        return Err(format!(
-            "UNC network or device paths are not allowed for '{}'.",
-            dest_path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("UNC network or device paths are not allowed for '{dest_str}'."),
+        )
+        .with_param("path", dest_str));
     }
 
     preset.schema_version = PRESET_SCHEMA_VERSION.to_string();
@@ -664,34 +678,72 @@ pub fn export_preset_to_file(dest_path: &Path, mut preset: StudioPreset) -> Resu
     preset.output.target = validate_output_target(&preset.output.target)?;
     reject_unc_paths_in_preset(&preset)?;
 
-    let json = serde_json::to_string_pretty(&preset)
-        .map_err(|e| format!("Failed serializing JSON preset: {e}"))?;
-    write_file_atomic(dest_path, json.as_bytes())
-        .map_err(|e| format!("Failed writing preset '{}': {e}", dest_path.display()))?;
+    let json = serde_json::to_string_pretty(&preset).map_err(|e| {
+        ApiError::new(
+            ErrorCode::PresetSerializeFailed,
+            format!("Failed serializing JSON preset: {e}"),
+        )
+        .with_param("details", e.to_string())
+    })?;
+    write_file_atomic(dest_path, json.as_bytes()).map_err(|e| {
+        ApiError::new(
+            ErrorCode::PresetWriteFailed,
+            format!("Failed writing preset '{dest_str}': {e}"),
+        )
+        .with_param("path", &dest_str)
+        .with_param("details", e.to_string())
+    })?;
 
-    Ok(dest_path.to_string_lossy().to_string())
+    Ok(dest_str)
 }
 
-pub fn import_preset_from_file(src_path: &Path) -> Result<PresetImportResult, String> {
+pub fn import_preset_from_file(src_path: &Path) -> CoreResult<PresetImportResult> {
+    let src_str = src_path.to_string_lossy().to_string();
     if is_unc_or_device_path(src_path) {
-        return Err(format!(
-            "UNC network or device paths are not allowed for '{}'.",
-            src_path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("UNC network or device paths are not allowed for '{src_str}'."),
+        )
+        .with_param("path", src_str));
     }
-    let bytes = read_file_bounded(src_path, 16 * 1024 * 1024, true)?;
-    let raw = String::from_utf8(bytes)
-        .map_err(|e| format!("Preset '{}' is not valid UTF-8: {e}", src_path.display()))?;
+    let bytes = read_file_bounded(src_path, 16 * 1024 * 1024, true).map_err(|e| {
+        if e.code == ErrorCode::Unknown {
+            ApiError::new(ErrorCode::PresetReadFailed, e.raw.clone())
+                .with_param("path", &src_str)
+                .with_param("details", e.raw)
+        } else {
+            e
+        }
+    })?;
+    let raw = String::from_utf8(bytes).map_err(|e| {
+        ApiError::new(
+            ErrorCode::PresetInvalidJson,
+            format!("Preset '{src_str}' is not valid UTF-8: {e}"),
+        )
+        .with_param("path", &src_str)
+        .with_param("details", e.to_string())
+    })?;
     let clean = raw.trim_start_matches('\u{feff}').trim();
 
-    let mut preset: StudioPreset = serde_json::from_str(clean)
-        .map_err(|e| format!("Invalid preset JSON '{}': {e}", src_path.display()))?;
+    let mut preset: StudioPreset = serde_json::from_str(clean).map_err(|e| {
+        ApiError::new(
+            ErrorCode::PresetInvalidJson,
+            format!("Invalid preset JSON '{src_str}': {e}"),
+        )
+        .with_param("path", &src_str)
+        .with_param("details", e.to_string())
+    })?;
 
     if preset.schema_version.trim() != PRESET_SCHEMA_VERSION {
-        return Err(format!(
-            "Unsupported preset schemaVersion '{}'; expected '{}'.",
-            preset.schema_version, PRESET_SCHEMA_VERSION
-        ));
+        let ver = preset.schema_version.clone();
+        return Err(ApiError::new(
+            ErrorCode::PresetUnsupportedSchema,
+            format!(
+                "Unsupported preset schemaVersion '{ver}'; expected '{PRESET_SCHEMA_VERSION}'."
+            ),
+        )
+        .with_param("actual", ver)
+        .with_param("expected", PRESET_SCHEMA_VERSION));
     }
 
     preset.output.target = validate_output_target(&preset.output.target)?;
@@ -951,7 +1003,7 @@ mod tests {
         .unwrap();
 
         let err = import_preset_from_file(&preset_file).unwrap_err();
-        assert!(err.contains("swm"));
+        assert_eq!(err.code, ErrorCode::PresetInvalidJson);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -963,8 +1015,8 @@ mod tests {
         fs::write(&preset_file, r#"{ "schemaVersion": "2.0" }"#).unwrap();
 
         let err = import_preset_from_file(&preset_file).unwrap_err();
-        assert!(err.contains("schemaVersion"));
-        assert!(err.contains("2.0"));
+        assert_eq!(err.code, ErrorCode::PresetUnsupportedSchema);
+        assert!(err.raw.contains("2.0"));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1108,7 +1160,7 @@ mod tests {
         fs::write(&preset_file, raw_json).unwrap();
 
         let err = import_preset_from_file(&preset_file).unwrap_err();
-        assert!(err.contains("UNC network or device path is not allowed"));
+        assert_eq!(err.code, ErrorCode::UncPathNotAllowed);
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1128,7 +1180,7 @@ mod tests {
         fs::write(&preset_file, raw_json).unwrap();
 
         let err = import_preset_from_file(&preset_file).unwrap_err();
-        assert!(err.contains("cannot be disabled"));
+        assert_eq!(err.code, ErrorCode::ServiceCriticalLocked);
 
         let _ = fs::remove_dir_all(&base);
     }

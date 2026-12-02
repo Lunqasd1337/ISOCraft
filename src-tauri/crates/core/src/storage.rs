@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::is_symlink_or_reparse;
 use crate::settings::validate_workspace_dir;
 use serde::{Deserialize, Serialize};
@@ -62,33 +63,57 @@ pub fn compute_workspace_storage_stats(workspace_dir: &Path) -> WorkspaceStorage
 }
 
 #[allow(clippy::permissions_set_readonly_false)]
-fn clear_readonly_if_needed(path: &Path, meta: &fs::Metadata) -> Result<(), String> {
+fn clear_readonly_if_needed(path: &Path, meta: &fs::Metadata) -> CoreResult<()> {
     let mut perms = meta.permissions();
     if perms.readonly() {
         perms.set_readonly(false);
-        fs::set_permissions(path, perms)
-            .map_err(|e| format!("Failed clearing ReadOnly on '{}': {e}", path.display()))?;
+        fs::set_permissions(path, perms).map_err(|e| {
+            ApiError::unknown(format!(
+                "Failed clearing ReadOnly on '{}': {e}",
+                path.display()
+            ))
+        })?;
     }
     Ok(())
 }
 
 /// Recursively deletes regular files and subdirectories inside `dir`, skipping symlinks/reparse
 /// points at every depth, clearing `ReadOnly` before removal, and returning `(freed_bytes, kept_reparse)`.
-fn remove_dir_contents_safe(dir: &Path) -> Result<(u64, bool), String> {
+fn remove_dir_contents_safe(dir: &Path) -> CoreResult<(u64, bool)> {
     let mut freed_bytes = 0u64;
     let mut kept_reparse = false;
 
-    let entries =
-        fs::read_dir(dir).map_err(|e| format!("Failed reading folder '{}': {e}", dir.display()))?;
+    let entries = fs::read_dir(dir).map_err(|e| {
+        let path_str = dir.to_string_lossy().to_string();
+        ApiError::new(
+            ErrorCode::FileReadFolderFailed,
+            format!("Failed reading folder '{path_str}': {e}"),
+        )
+        .with_param("path", path_str)
+        .with_param("details", e.to_string())
+    })?;
     for entry in entries {
-        let entry =
-            entry.map_err(|e| format!("Failed reading entry in '{}': {e}", dir.display()))?;
+        let entry = entry.map_err(|e| {
+            let path_str = dir.to_string_lossy().to_string();
+            ApiError::new(
+                ErrorCode::FileReadFolderFailed,
+                format!("Failed reading entry in '{path_str}': {e}"),
+            )
+            .with_param("path", path_str)
+            .with_param("details", e.to_string())
+        })?;
         let child = entry.path();
         let meta = match fs::symlink_metadata(&child) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                return Err(format!("Failed inspecting '{}': {e}", child.display()));
+                let path_str = child.to_string_lossy().to_string();
+                return Err(ApiError::new(
+                    ErrorCode::FileInspectFailed,
+                    format!("Failed inspecting '{path_str}': {e}"),
+                )
+                .with_param("path", path_str)
+                .with_param("details", e.to_string()));
             }
         };
 
@@ -104,14 +129,16 @@ fn remove_dir_contents_safe(dir: &Path) -> Result<(u64, bool), String> {
             if sub_kept_reparse {
                 kept_reparse = true;
             } else {
-                fs::remove_dir(&child)
-                    .map_err(|e| format!("Failed cleaning '{}': {e}", child.display()))?;
+                fs::remove_dir(&child).map_err(|e| {
+                    ApiError::unknown(format!("Failed cleaning '{}': {e}", child.display()))
+                })?;
             }
         } else if meta.is_file() {
             let file_len = meta.len();
             clear_readonly_if_needed(&child, &meta)?;
-            fs::remove_file(&child)
-                .map_err(|e| format!("Failed removing '{}': {e}", child.display()))?;
+            fs::remove_file(&child).map_err(|e| {
+                ApiError::unknown(format!("Failed removing '{}': {e}", child.display()))
+            })?;
             freed_bytes = freed_bytes.saturating_add(file_len);
         }
     }
@@ -119,15 +146,15 @@ fn remove_dir_contents_safe(dir: &Path) -> Result<(u64, bool), String> {
     Ok((freed_bytes, kept_reparse))
 }
 
-pub fn clear_workspace_storage(workspace_dir: &Path, target: &str) -> Result<u64, String> {
+pub fn clear_workspace_storage(workspace_dir: &Path, target: &str) -> CoreResult<u64> {
     validate_workspace_dir(workspace_dir)?;
 
     let (ws, is_corrupted) = crate::workspace_state::read_workspace_state_status(workspace_dir);
     if is_corrupted || !ws.active_mounts.is_empty() || !ws.loaded_hives.is_empty() {
-        return Err(
-            "Cannot clear workspace storage while mounts or registry hives are active. Run workspace recovery first."
-                .to_string(),
-        );
+        return Err(ApiError::new(
+            ErrorCode::CannotClearStorageDirtyWorkspace,
+            "Cannot clear workspace storage while mounts or registry hives are active. Run workspace recovery first.",
+        ));
     }
 
     let target_dir = match target {
@@ -141,7 +168,7 @@ pub fn clear_workspace_storage(workspace_dir: &Path, target: &str) -> Result<u64
             }
             dl_root.join("updates")
         }
-        _ => return Err("Unsupported cache target.".to_string()),
+        _ => return Err(ApiError::unknown("Unsupported cache target.")),
     };
     let Ok(top_meta) = fs::symlink_metadata(&target_dir) else {
         return Ok(0);

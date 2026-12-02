@@ -1,4 +1,5 @@
 use crate::dism::{JSON_BEGIN_MARKER, JSON_END_MARKER, extract_framed_json, run_dism_step};
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{
     is_path_overlapping_dir, is_symlink_or_reparse, is_unc_or_device_path,
     normalize_path_for_prefix, system_windows_dir,
@@ -169,12 +170,16 @@ pub fn is_valid_published_inf_name(name: &str) -> bool {
     !middle.is_empty() && middle.len() <= 6 && middle.bytes().all(|b| b.is_ascii_digit())
 }
 
-pub(crate) fn published_inf_subdir_name(pub_name: &str) -> Result<String, String> {
+pub(crate) fn published_inf_subdir_name(pub_name: &str) -> CoreResult<String> {
     let trimmed = pub_name.trim();
     if !is_valid_published_inf_name(trimmed) {
-        return Err(format!(
-            "Invalid OEM driver published name '{pub_name}'. Expected format like oem12.inf."
-        ));
+        return Err(ApiError::new(
+            ErrorCode::DriverInvalidPublishedName,
+            format!(
+                "Invalid OEM driver published name '{pub_name}'. Expected format like oem12.inf."
+            ),
+        )
+        .with_param("name", pub_name));
     }
     let stem = &trimmed[..trimmed.len() - 4];
     Ok(stem.to_ascii_lowercase())
@@ -232,19 +237,19 @@ pub(crate) fn map_raw_drivers(raw: Vec<RawPsDriver>) -> Vec<InstalledDriverInfo>
     out
 }
 
-pub fn parse_ps_drivers_json(json_str: &str) -> Result<Vec<InstalledDriverInfo>, String> {
+pub fn parse_ps_drivers_json(json_str: &str) -> CoreResult<Vec<InstalledDriverInfo>> {
     let trimmed = json_str.trim();
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(Vec::new());
     }
     let raw: Vec<RawPsDriver> = serde_json::from_str(trimmed)
-        .map_err(|e| format!("Failed parsing DISM Drivers JSON: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed parsing DISM Drivers JSON: {e}")))?;
     Ok(map_raw_drivers(raw))
 }
 
 pub async fn list_host_drivers(
     guard: Option<&ProcessGuard>,
-) -> Result<Vec<InstalledDriverInfo>, String> {
+) -> CoreResult<Vec<InstalledDriverInfo>> {
     let script = format!(
         "$ErrorActionPreference = 'Stop'; Import-Module Dism -ErrorAction Stop; \
          $items = @(Get-WindowsDriver -Online -ErrorAction Stop | Select-Object \
@@ -264,51 +269,67 @@ pub async fn list_host_drivers(
     parse_ps_drivers_json(json)
 }
 
-pub fn validate_driver_export_dir(path: &Path, session_dir: Option<&Path>) -> Result<(), String> {
+pub fn validate_driver_export_dir(path: &Path, session_dir: Option<&Path>) -> CoreResult<()> {
     let raw = path.to_string_lossy();
+    let path_str = raw.to_string();
     if raw.trim().is_empty() {
-        return Err("Driver export destination path must not be empty.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::DriverExportDestEmpty,
+            "Driver export destination path must not be empty.",
+        ));
     }
     if is_unc_or_device_path(path) {
-        return Err(format!(
-            "Network/UNC or Windows device paths are not allowed for driver export destination: '{}'",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::DriverExportUncNotAllowed,
+            format!(
+                "Network/UNC or Windows device paths are not allowed for driver export destination: '{path_str}'"
+            ),
+        )
+        .with_param("path", &path_str));
     }
     if !path.is_absolute() {
-        return Err(format!(
-            "Driver export destination must be an absolute path: '{}'",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::DriverExportNotAbsolute,
+            format!("Driver export destination must be an absolute path: '{path_str}'"),
+        )
+        .with_param("path", &path_str));
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if is_symlink_or_reparse(&meta) {
-            return Err(format!(
-                "Symbolic links and junctions are not supported for driver export destination: '{}'",
-                path.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::DriverExportSymlinkUnsupported,
+                format!(
+                    "Symbolic links and junctions are not supported for driver export destination: '{path_str}'"
+                ),
+            )
+            .with_param("path", &path_str));
         }
         if !meta.is_dir() {
-            return Err(format!(
-                "Driver export destination '{}' points to an existing file.",
-                path.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::DriverExportIsFile,
+                format!("Driver export destination '{path_str}' points to an existing file."),
+            )
+            .with_param("path", &path_str));
         }
     }
     if let Some(sess) = session_dir
         && is_path_overlapping_dir(path, sess)
     {
-        return Err(format!(
-            "Driver export destination cannot reside inside temporary workspace session_current: '{}'",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::DriverExportInsideSession,
+            format!(
+                "Driver export destination cannot reside inside temporary workspace session_current: '{path_str}'"
+            ),
+        )
+        .with_param("path", &path_str));
     }
     let normalized = normalize_path_for_prefix(path);
     if normalized.parent().is_none() {
-        return Err(format!(
-            "Drive root cannot be used as driver export destination: '{}'",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::DriverExportDriveRoot,
+            format!("Drive root cannot be used as driver export destination: '{path_str}'"),
+        )
+        .with_param("path", &path_str));
     }
     for ancestor in normalized.ancestors() {
         if ancestor.parent().is_none() {
@@ -316,33 +337,41 @@ pub fn validate_driver_export_dir(path: &Path, session_dir: Option<&Path>) -> Re
         }
         if let Ok(meta) = fs::symlink_metadata(ancestor) {
             if is_symlink_or_reparse(&meta) {
-                return Err(format!(
-                    "Symbolic links and junctions are not supported for driver export destination: '{}'",
-                    path.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::DriverExportSymlinkUnsupported,
+                    format!(
+                        "Symbolic links and junctions are not supported for driver export destination: '{path_str}'"
+                    ),
+                )
+                .with_param("path", &path_str));
             }
             if !meta.is_dir() {
-                return Err(format!(
-                    "Driver export destination '{}' points to an existing file.",
-                    path.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::DriverExportIsFile,
+                    format!("Driver export destination '{path_str}' points to an existing file."),
+                )
+                .with_param("path", &path_str));
             }
         }
     }
     if is_path_overlapping_dir(path, &system_windows_dir()) {
-        return Err(format!(
-            "Windows directory cannot be used as driver export destination: '{}'",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::DriverExportWindowsDir,
+            format!("Windows directory cannot be used as driver export destination: '{path_str}'"),
+        )
+        .with_param("path", &path_str));
     }
     for sys_env in ["SystemRoot", "WINDIR"] {
         if let Some(val) = std::env::var_os(sys_env) {
             let sys_path = PathBuf::from(val);
             if is_path_overlapping_dir(path, &sys_path) {
-                return Err(format!(
-                    "Windows directory cannot be used as driver export destination: '{}'",
-                    path.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::DriverExportWindowsDir,
+                    format!(
+                        "Windows directory cannot be used as driver export destination: '{path_str}'"
+                    ),
+                )
+                .with_param("path", &path_str));
             }
         }
     }
@@ -356,28 +385,37 @@ fn is_inf_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn scan_driver_path(path: &Path) -> Result<DriverScanResult, String> {
+pub fn scan_driver_path(path: &Path) -> CoreResult<DriverScanResult> {
+    let path_str = path.to_string_lossy().to_string();
     if is_unc_or_device_path(path) {
-        return Err(format!(
-            "UNC network or device paths are not allowed for '{}'.",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("UNC network or device paths are not allowed for '{path_str}'."),
+        )
+        .with_param("path", path_str));
     }
-    let top_meta = fs::symlink_metadata(path)
-        .map_err(|_| format!("Driver path does not exist: {}", path.display()))?;
+    let top_meta = fs::symlink_metadata(path).map_err(|_| {
+        ApiError::new(
+            ErrorCode::DriverPathNotFound,
+            format!("Driver path does not exist: {path_str}"),
+        )
+        .with_param("path", &path_str)
+    })?;
     if is_symlink_or_reparse(&top_meta) {
-        return Err(format!(
-            "Symbolic links and junctions are not supported for driver paths: {}",
-            path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::DriverSymlinkUnsupported,
+            format!("Symbolic links and junctions are not supported for driver paths: {path_str}"),
+        )
+        .with_param("path", path_str));
     }
 
     if top_meta.is_file() {
         if !is_inf_file(path) {
-            return Err(format!(
-                "Unsupported driver file '{}'. Expected .inf file.",
-                path.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::DriverUnsupportedFile,
+                format!("Unsupported driver file '{path_str}'. Expected .inf file."),
+            )
+            .with_param("path", &path_str));
         }
         let total_bytes = top_meta.len();
         let name = path
@@ -386,7 +424,7 @@ pub fn scan_driver_path(path: &Path) -> Result<DriverScanResult, String> {
             .unwrap_or("driver.inf")
             .to_string();
         return Ok(DriverScanResult {
-            path: path.to_string_lossy().to_string(),
+            path: path_str,
             is_directory: false,
             inf_count: 1,
             sample_infs: vec![name],
@@ -400,8 +438,14 @@ pub fn scan_driver_path(path: &Path) -> Result<DriverScanResult, String> {
         let mut stack: Vec<PathBuf> = vec![path.to_path_buf()];
 
         while let Some(dir) = stack.pop() {
-            let entries = fs::read_dir(&dir)
-                .map_err(|e| format!("Failed reading driver folder '{}': {e}", dir.display()))?;
+            let entries = fs::read_dir(&dir).map_err(|e| {
+                ApiError::new(
+                    ErrorCode::DriverReadFolderFailed,
+                    format!("Failed reading driver folder '{}': {e}", dir.display()),
+                )
+                .with_param("path", dir.to_string_lossy().to_string())
+                .with_param("details", e.to_string())
+            })?;
             for entry in entries.flatten() {
                 let child = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&child) else {
@@ -424,7 +468,10 @@ pub fn scan_driver_path(path: &Path) -> Result<DriverScanResult, String> {
         }
 
         if inf_names.is_empty() {
-            return Err("No .inf driver files found in the selected folder.".to_string());
+            return Err(ApiError::new(
+                ErrorCode::DriverNoInfFound,
+                "No .inf driver files found in the selected folder.",
+            ));
         }
 
         inf_names.sort();
@@ -432,7 +479,7 @@ pub fn scan_driver_path(path: &Path) -> Result<DriverScanResult, String> {
         let sample_infs = inf_names.into_iter().take(5).collect();
 
         return Ok(DriverScanResult {
-            path: path.to_string_lossy().to_string(),
+            path: path_str,
             is_directory: true,
             inf_count,
             sample_infs,
@@ -440,7 +487,9 @@ pub fn scan_driver_path(path: &Path) -> Result<DriverScanResult, String> {
         });
     }
 
-    Err(format!("Invalid driver path: {}", path.display()))
+    Err(ApiError::unknown(format!(
+        "Invalid driver path: {path_str}"
+    )))
 }
 
 pub fn build_add_driver_args(
@@ -476,7 +525,7 @@ pub async fn inject_driver<F>(
     target_label: &str,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -500,12 +549,16 @@ pub fn build_remove_driver_args(
     mount_dir: &Path,
     log_path: &Path,
     published_name: &str,
-) -> Result<Vec<String>, String> {
+) -> CoreResult<Vec<String>> {
     let trimmed = published_name.trim();
     if !is_valid_published_inf_name(trimmed) {
-        return Err(format!(
-            "Invalid OEM driver published name '{published_name}'. Expected format like oem12.inf."
-        ));
+        return Err(ApiError::new(
+            ErrorCode::DriverInvalidPublishedName,
+            format!(
+                "Invalid OEM driver published name '{published_name}'. Expected format like oem12.inf."
+            ),
+        )
+        .with_param("name", published_name));
     }
     Ok(vec![
         "/English".to_string(),
@@ -523,7 +576,7 @@ pub async fn remove_driver<F>(
     published_name: &str,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -541,20 +594,25 @@ where
     .await
 }
 
-pub(crate) fn ensure_safe_export_subdir(dir: &Path) -> Result<bool, String> {
+pub(crate) fn ensure_safe_export_subdir(dir: &Path) -> CoreResult<bool> {
+    let path_str = dir.to_string_lossy().to_string();
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
-                return Err(format!(
-                    "Symbolic links and junctions are not supported for driver export destination: '{}'",
-                    dir.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::DriverExportSymlinkUnsupported,
+                    format!(
+                        "Symbolic links and junctions are not supported for driver export destination: '{path_str}'"
+                    ),
+                )
+                .with_param("path", path_str));
             }
             if !meta.is_dir() {
-                return Err(format!(
-                    "Driver export destination '{}' points to an existing file.",
-                    dir.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::DriverExportIsFile,
+                    format!("Driver export destination '{path_str}' points to an existing file."),
+                )
+                .with_param("path", path_str));
             }
             Ok(false)
         }
@@ -562,34 +620,37 @@ pub(crate) fn ensure_safe_export_subdir(dir: &Path) -> Result<bool, String> {
             Ok(()) => Ok(true),
             Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {
                 let meta = fs::symlink_metadata(dir).map_err(|me| {
-                    format!(
-                        "Failed inspecting driver export folder '{}': {me}",
-                        dir.display()
-                    )
+                    ApiError::unknown(format!(
+                        "Failed inspecting driver export folder '{path_str}': {me}"
+                    ))
                 })?;
                 if is_symlink_or_reparse(&meta) {
-                    return Err(format!(
-                        "Symbolic links and junctions are not supported for driver export destination: '{}'",
-                        dir.display()
-                    ));
+                    return Err(ApiError::new(
+                        ErrorCode::DriverExportSymlinkUnsupported,
+                        format!(
+                            "Symbolic links and junctions are not supported for driver export destination: '{path_str}'"
+                        ),
+                    )
+                    .with_param("path", path_str));
                 }
                 if !meta.is_dir() {
-                    return Err(format!(
-                        "Driver export destination '{}' points to an existing file.",
-                        dir.display()
-                    ));
+                    return Err(ApiError::new(
+                        ErrorCode::DriverExportIsFile,
+                        format!(
+                            "Driver export destination '{path_str}' points to an existing file."
+                        ),
+                    )
+                    .with_param("path", path_str));
                 }
                 Ok(false)
             }
-            Err(ce) => Err(format!(
-                "Failed creating driver export folder '{}': {ce}",
-                dir.display()
-            )),
+            Err(ce) => Err(ApiError::unknown(format!(
+                "Failed creating driver export folder '{path_str}': {ce}"
+            ))),
         },
-        Err(e) => Err(format!(
-            "Failed inspecting driver export folder '{}': {e}",
-            dir.display()
-        )),
+        Err(e) => Err(ApiError::unknown(format!(
+            "Failed inspecting driver export folder '{path_str}': {e}"
+        ))),
     }
 }
 
@@ -607,13 +668,17 @@ pub async fn export_host_drivers<F, P>(
     guard: Option<&ProcessGuard>,
     mut on_log: F,
     mut on_progress: P,
-) -> Result<HostDriverExportResult, String>
+) -> CoreResult<HostDriverExportResult>
 where
     F: FnMut(&str) + Send,
     P: FnMut(DriverExportProgress) + Send,
 {
     let dest_root = PathBuf::from(req.destination_dir.trim());
-    validate_driver_export_dir(&dest_root, session_dir)?;
+    let dest_val = dest_root.clone();
+    let sess_val = session_dir.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || validate_driver_export_dir(&dest_val, sess_val.as_deref()))
+        .await
+        .map_err(|e| ApiError::unknown(format!("Driver export validation task failed: {e}")))??;
 
     let mut category_by_pub: HashMap<String, String> = HashMap::new();
     for d in host_drivers {
@@ -644,14 +709,17 @@ where
     }
 
     if selected_entries.is_empty() {
-        return Err("No host drivers selected for export.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::DriverExportNoneSelected,
+            "No host drivers selected for export.",
+        ));
     }
 
     tokio::fs::create_dir_all(&dest_root).await.map_err(|e| {
-        format!(
+        ApiError::unknown(format!(
             "Failed creating driver export folder '{}': {e}",
             dest_root.display()
-        )
+        ))
     })?;
 
     if req.export_all && !req.auto_split_storage {
@@ -682,7 +750,7 @@ where
         let scan_path_clone = dest_root.clone();
         let combined_scan = tokio::task::spawn_blocking(move || scan_driver_path(&scan_path_clone))
             .await
-            .map_err(|e| format!("Driver scan task failed: {e}"))??;
+            .map_err(|e| ApiError::unknown(format!("Driver scan task failed: {e}")))??;
         on_progress(DriverExportProgress {
             current: selected_entries.len(),
             total: selected_entries.len(),
@@ -711,7 +779,7 @@ where
         if let Some(g) = guard
             && g.is_cancel_requested()
         {
-            return Err("Operation cancelled by user.".to_string());
+            return Err(ApiError::cancelled());
         }
 
         on_progress(DriverExportProgress {
@@ -739,7 +807,9 @@ where
             let base_clone = target_base.clone();
             tokio::task::spawn_blocking(move || ensure_safe_export_subdir(&base_clone))
                 .await
-                .map_err(|e| format!("Driver export folder task failed: {e}"))??;
+                .map_err(|e| {
+                    ApiError::unknown(format!("Driver export folder task failed: {e}"))
+                })??;
         }
 
         let driver_dest = target_base.join(sub_name);
@@ -747,7 +817,9 @@ where
         let created_by_us =
             tokio::task::spawn_blocking(move || ensure_safe_export_subdir(&driver_dest_clone))
                 .await
-                .map_err(|e| format!("Driver export folder task failed: {e}"))??;
+                .map_err(|e| {
+                    ApiError::unknown(format!("Driver export folder task failed: {e}"))
+                })??;
 
         on_log(&format!(
             "Exporting host driver {pub_name} ({cat}) -> {}",
@@ -785,32 +857,47 @@ where
     }
 
     if exported_count == 0 {
-        return Err("Failed exporting any selected host drivers.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::DriverExportAllFailed,
+            "Failed exporting any selected host drivers.",
+        ));
     }
 
-    let storage_scan = if storage_used && is_non_symlink_dir(&storage_root) {
+    let storage_scan = if storage_used {
         let p = storage_root.clone();
-        tokio::task::spawn_blocking(move || scan_driver_path(&p).ok())
-            .await
-            .unwrap_or(None)
+        tokio::task::spawn_blocking(move || {
+            is_non_symlink_dir(&p)
+                .then(|| scan_driver_path(&p).ok())
+                .flatten()
+        })
+        .await
+        .unwrap_or(None)
     } else {
         None
     };
 
-    let other_scan = if other_used && is_non_symlink_dir(&other_root) {
+    let other_scan = if other_used {
         let p = other_root.clone();
-        tokio::task::spawn_blocking(move || scan_driver_path(&p).ok())
-            .await
-            .unwrap_or(None)
+        tokio::task::spawn_blocking(move || {
+            is_non_symlink_dir(&p)
+                .then(|| scan_driver_path(&p).ok())
+                .flatten()
+        })
+        .await
+        .unwrap_or(None)
     } else {
         None
     };
 
-    let combined_scan = if !req.auto_split_storage && is_non_symlink_dir(&dest_root) {
+    let combined_scan = if !req.auto_split_storage {
         let p = dest_root.clone();
-        tokio::task::spawn_blocking(move || scan_driver_path(&p).ok())
-            .await
-            .unwrap_or(None)
+        tokio::task::spawn_blocking(move || {
+            is_non_symlink_dir(&p)
+                .then(|| scan_driver_path(&p).ok())
+                .flatten()
+        })
+        .await
+        .unwrap_or(None)
     } else {
         None
     };
@@ -855,7 +942,7 @@ mod tests {
         assert_eq!(file_res.inf_count, 1);
 
         let empty_err = scan_driver_path(&empty).unwrap_err();
-        assert!(empty_err.contains("No .inf"));
+        assert_eq!(empty_err.code, ErrorCode::DriverNoInfFound);
 
         let _ = fs::remove_dir_all(&base);
     }

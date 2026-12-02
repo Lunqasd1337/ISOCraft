@@ -13,8 +13,9 @@ import {
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal } from "../FluentMotion";
-import { localizeBackendError } from "../../utils/backendErrors";
+import { localizeApiError } from "../../utils/backendErrors";
 import type {
+  BackendErrorValue,
   EnvironmentStatus,
   ImageCatalog,
   ImageInspectionResult,
@@ -24,11 +25,11 @@ interface ImageScreenProps {
   selectedImagePath: string | null;
   inspection: ImageInspectionResult | null;
   inspecting: boolean;
-  inspectError: string | null;
+  inspectError: BackendErrorValue | null;
   selectedIndex: number | null;
   catalog: ImageCatalog | null;
   catalogLoading: boolean;
-  catalogError: string | null;
+  catalogError: BackendErrorValue | null;
   envStatus: EnvironmentStatus | null;
   onSelectImagePath: (path: string) => void;
   onSelectEditionIndex: (index: number) => void;
@@ -203,7 +204,7 @@ export function ImageScreen({
               {t("screens.image.blockedTitle")}
             </div>
             <div className="text-[12.5px] text-text-primary break-words">
-              {localizeBackendError(inspectError)}
+              {localizeApiError(inspectError)}
             </div>
           </div>
         </FluentReveal>
@@ -372,7 +373,7 @@ export function ImageScreen({
                   <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                   <span>
                     {t("screens.image.catalogError", {
-                      error: localizeBackendError(catalogError),
+                      error: localizeApiError(catalogError),
                     })}
                   </span>
                 </div>

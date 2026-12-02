@@ -1,5 +1,5 @@
 use isocraft_core::apps::AddAppxRequest;
-use isocraft_core::drivers::DriversBuildPlan;
+use isocraft_core::drivers::{DriversBuildPlan, InstalledDriverInfo};
 use isocraft_core::features::{CapabilityAddItem, FeatureEnableItem};
 use isocraft_core::files::FilesBuildPlan;
 use isocraft_core::image::{SourceKind, clear_readonly_recursive};
@@ -23,6 +23,8 @@ pub struct AppState {
     pub process_guard: ProcessGuard,
     pub background_process_guard: ProcessGuard,
     pub winget_index_lock: std::sync::Arc<tokio::sync::RwLock<()>>,
+    pub cached_host_drivers: Mutex<Option<Vec<InstalledDriverInfo>>>,
+    pub settings_io_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,33 +155,38 @@ pub(crate) async fn cleanup_session_dir_if_clean(
     workspace_dir: &Path,
     session_dir: &Path,
 ) {
-    let (ws, is_corrupted) = read_workspace_state_status(workspace_dir);
-    if is_corrupted || ws.is_dirty() {
-        log_and_emit(
+    let ws_dir_clone = workspace_dir.to_path_buf();
+    let dir_clone = session_dir.to_path_buf();
+    let res = tokio::task::spawn_blocking(move || -> Option<std::io::Result<()>> {
+        let (ws, is_corrupted) = read_workspace_state_status(&ws_dir_clone);
+        if is_corrupted || ws.is_dirty() {
+            return None;
+        }
+        if !dir_clone.exists() {
+            return Some(Ok(()));
+        }
+        let _ = clear_readonly_recursive(&dir_clone);
+        Some(std::fs::remove_dir_all(&dir_clone))
+    })
+    .await;
+    match res {
+        Ok(None) => log_and_emit(
             state,
             app,
             "warn",
             "Skipping session_current cleanup because active WIM mounts or registry hives remain.",
-        );
-        return;
-    }
-    if !session_dir.exists() {
-        return;
-    }
-    let dir_clone = session_dir.to_path_buf();
-    let res = tokio::task::spawn_blocking(move || {
-        let _ = clear_readonly_recursive(&dir_clone);
-        std::fs::remove_dir_all(&dir_clone)
-    })
-    .await;
-    match res {
-        Ok(Ok(())) => log_and_emit(
-            state,
-            app,
-            "info",
-            "Cleaned up temporary session_current workspace.",
         ),
-        Ok(Err(e)) => log_and_emit(
+        Ok(Some(Ok(()))) => {
+            if !session_dir.exists() {
+                log_and_emit(
+                    state,
+                    app,
+                    "info",
+                    "Cleaned up temporary session_current workspace.",
+                );
+            }
+        }
+        Ok(Some(Err(e))) => log_and_emit(
             state,
             app,
             "warn",

@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -167,45 +168,47 @@ pub fn load_settings() -> AppSettings {
 }
 
 /// Validates that `workspace_dir` is a safe, absolute directory suitable for destructive workspace operations.
-pub fn validate_workspace_dir(workspace: &Path) -> Result<(), String> {
-    let raw = workspace.to_string_lossy();
+pub fn validate_workspace_dir(workspace: &Path) -> CoreResult<()> {
+    let raw = workspace.to_string_lossy().to_string();
     if raw.trim().is_empty() {
-        return Err("Invalid workspace directory: path cannot be empty.".to_string());
-    }
-    if is_unc_or_device_path(workspace) {
-        return Err(format!(
-            "Invalid workspace directory '{}': UNC network and device paths are not allowed.",
-            workspace.display()
+        return Err(ApiError::new(
+            ErrorCode::WorkspaceDirEmpty,
+            "Invalid workspace directory: path cannot be empty.",
         ));
+    }
+    let ws_err = |details: &str| {
+        ApiError::new(
+            ErrorCode::WorkspaceDirInvalid,
+            format!("Invalid workspace directory '{raw}': {details}"),
+        )
+        .with_param("path", &raw)
+        .with_param("details", details)
+    };
+    if is_unc_or_device_path(workspace) {
+        return Err(ws_err("UNC network and device paths are not allowed."));
     }
     if !workspace.is_absolute() {
-        return Err(format!(
-            "Invalid workspace directory '{}': path must be absolute.",
-            workspace.display()
-        ));
+        return Err(ws_err("path must be absolute."));
     }
 
     if let Ok(meta) = fs::symlink_metadata(workspace) {
         if is_symlink_or_reparse(&meta) {
-            return Err(format!(
-                "Invalid workspace directory '{}': symbolic links and reparse points are not allowed.",
-                workspace.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::WorkspaceSymlinkNotAllowed,
+                format!(
+                    "Invalid workspace directory '{raw}': symbolic links and reparse points are not allowed."
+                ),
+            )
+            .with_param("path", &raw));
         }
         if !meta.is_dir() {
-            return Err(format!(
-                "Invalid workspace directory '{}': path exists and is not a directory.",
-                workspace.display()
-            ));
+            return Err(ws_err("path exists and is not a directory."));
         }
     }
 
     let normalized = normalize_path_for_prefix(workspace);
     if normalized.parent().is_none() {
-        return Err(format!(
-            "Invalid workspace directory '{}': drive or share root cannot be used as a workspace.",
-            workspace.display()
-        ));
+        return Err(ws_err("drive or share root cannot be used as a workspace."));
     }
 
     for ancestor in normalized.ancestors() {
@@ -214,16 +217,16 @@ pub fn validate_workspace_dir(workspace: &Path) -> Result<(), String> {
         }
         if let Ok(meta) = fs::symlink_metadata(ancestor) {
             if is_symlink_or_reparse(&meta) {
-                return Err(format!(
-                    "Invalid workspace directory '{}': symbolic links and reparse points are not allowed.",
-                    workspace.display()
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::WorkspaceSymlinkNotAllowed,
+                    format!(
+                        "Invalid workspace directory '{raw}': symbolic links and reparse points are not allowed."
+                    ),
+                )
+                .with_param("path", &raw));
             }
             if !meta.is_dir() {
-                return Err(format!(
-                    "Invalid workspace directory '{}': path exists and is not a directory.",
-                    workspace.display()
-                ));
+                return Err(ws_err("path exists and is not a directory."));
             }
         }
     }
@@ -234,9 +237,8 @@ pub fn validate_workspace_dir(workspace: &Path) -> Result<(), String> {
             .to_lowercase();
         let norm_lower = normalized.to_string_lossy().to_lowercase();
         if !env_norm.is_empty() && norm_lower == env_norm {
-            return Err(format!(
-                "Invalid workspace directory '{}': system or user profile root cannot be used as a workspace.",
-                workspace.display()
+            return Err(ws_err(
+                "system or user profile root cannot be used as a workspace.",
             ));
         }
     }
@@ -252,9 +254,8 @@ pub fn validate_workspace_dir(workspace: &Path) -> Result<(), String> {
         {
             let env_path = PathBuf::from(val);
             if is_path_overlapping_dir(workspace, &env_path) {
-                return Err(format!(
-                    "Invalid workspace directory '{}': system or program directory cannot be used as a workspace.",
-                    workspace.display()
+                return Err(ws_err(
+                    "system or program directory cannot be used as a workspace.",
                 ));
             }
         }
@@ -262,10 +263,7 @@ pub fn validate_workspace_dir(workspace: &Path) -> Result<(), String> {
 
     let sys_win = system_windows_dir();
     if is_path_overlapping_dir(workspace, &sys_win) {
-        return Err(format!(
-            "Invalid workspace directory '{}': Windows directory cannot be used as a workspace.",
-            workspace.display()
-        ));
+        return Err(ws_err("Windows directory cannot be used as a workspace."));
     }
 
     for sys_env in ["SystemRoot", "WINDIR"] {
@@ -274,10 +272,7 @@ pub fn validate_workspace_dir(workspace: &Path) -> Result<(), String> {
         {
             let sys_path = PathBuf::from(val);
             if is_path_overlapping_dir(workspace, &sys_path) {
-                return Err(format!(
-                    "Invalid workspace directory '{}': Windows directory cannot be used as a workspace.",
-                    workspace.display()
-                ));
+                return Err(ws_err("Windows directory cannot be used as a workspace."));
             }
         }
     }
@@ -285,7 +280,7 @@ pub fn validate_workspace_dir(workspace: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn save_settings_to_disk(settings: &AppSettings) -> Result<(), String> {
+pub fn save_settings_to_disk(settings: &AppSettings) -> CoreResult<()> {
     let _lock = SETTINGS_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let workspace = PathBuf::from(&settings.workspace_dir);
     validate_workspace_dir(&workspace)?;
@@ -294,24 +289,49 @@ pub fn save_settings_to_disk(settings: &AppSettings) -> Result<(), String> {
     if let Ok(root_meta) = fs::symlink_metadata(&root)
         && is_symlink_or_reparse(&root_meta)
     {
-        return Err(format!(
-            "Failed to create settings directory: '{}' must not be a symlink or reparse point.",
+        let details = format!(
+            "'{}' must not be a symlink or reparse point.",
             root.display()
-        ));
+        );
+        return Err(ApiError::new(
+            ErrorCode::SettingsCreateDirFailed,
+            format!("Failed to create settings directory: {details}"),
+        )
+        .with_param("details", details));
     }
 
     let path = settings_file_path();
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create settings directory: {e}"))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            ApiError::new(
+                ErrorCode::SettingsCreateDirFailed,
+                format!("Failed to create settings directory: {e}"),
+            )
+            .with_param("details", e.to_string())
+        })?;
     }
-    fs::create_dir_all(&workspace)
-        .map_err(|e| format!("Failed to initialize workspace directory: {e}"))?;
+    fs::create_dir_all(&workspace).map_err(|e| {
+        ApiError::new(
+            ErrorCode::SettingsInitWorkspaceFailed,
+            format!("Failed to initialize workspace directory: {e}"),
+        )
+        .with_param("details", e.to_string())
+    })?;
 
-    let json = serde_json::to_string_pretty(settings)
-        .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    write_file_atomic(&path, json.as_bytes())
-        .map_err(|e| format!("Failed to write settings file: {e}"))?;
+    let json = serde_json::to_string_pretty(settings).map_err(|e| {
+        ApiError::new(
+            ErrorCode::SettingsSerializeFailed,
+            format!("Failed to serialize settings: {e}"),
+        )
+        .with_param("details", e.to_string())
+    })?;
+    write_file_atomic(&path, json.as_bytes()).map_err(|e| {
+        ApiError::new(
+            ErrorCode::SettingsWriteFailed,
+            format!("Failed to write settings file: {e}"),
+        )
+        .with_param("details", e.raw)
+    })?;
     Ok(())
 }
 
@@ -431,7 +451,7 @@ mod tests {
 
         if mklink_ok {
             let err = validate_workspace_dir(&junction.join("nested").join("work")).unwrap_err();
-            assert!(err.contains("symbolic links and reparse points are not allowed"));
+            assert_eq!(err.code, ErrorCode::WorkspaceSymlinkNotAllowed);
             let _ = fs::remove_dir(&junction);
         }
 

@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, Download, RefreshCw } from "lucide-react";
 import i18n from "../i18n";
-import { localizeBackendError } from "../utils/backendErrors";
+import type { BackendErrorValue } from "../types/studio";
+import { localizeApiError, toBackendError } from "../utils/backendErrors";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -14,7 +15,7 @@ interface ErrorBoundaryState {
   exporting: boolean;
   diagStatus:
     | { ok: true; path: string }
-    | { ok: false; error: string }
+    | { ok: false; error: BackendErrorValue }
     | null;
 }
 
@@ -34,6 +35,10 @@ export class ErrorBoundary extends Component<
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("ISOCraft UI error boundary caught:", error, info);
+    invoke("log_frontend_error", {
+      message: error.message || String(error),
+      componentStack: info.componentStack || null,
+    }).catch(() => {});
   }
 
   private handleReload = () => {
@@ -54,7 +59,7 @@ export class ErrorBoundary extends Component<
       });
       this.setState({ diagStatus: { ok: true, path: savedPath } });
     } catch (err) {
-      this.setState({ diagStatus: { ok: false, error: String(err) } });
+      this.setState({ diagStatus: { ok: false, error: toBackendError(err) } });
     } finally {
       this.setState({ exporting: false });
     }
@@ -98,7 +103,7 @@ export class ErrorBoundary extends Component<
               {diagStatus.ok
                 ? i18n.t("errorBoundary.exportSuccess", { path: diagStatus.path })
                 : i18n.t("errorBoundary.exportError", {
-                    error: localizeBackendError(diagStatus.error),
+                    error: localizeApiError(diagStatus.error),
                   })}
             </div>
           )}

@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -59,53 +60,83 @@ pub fn is_windows_reserved_name(segment: &str) -> bool {
 }
 
 /// Reads a file up to `max_bytes` using a streaming `Take` bound to avoid OOM on oversized files.
-pub fn read_file_bounded(
-    path: &Path,
-    max_bytes: u64,
-    reject_symlink: bool,
-) -> Result<Vec<u8>, String> {
+pub fn read_file_bounded(path: &Path, max_bytes: u64, reject_symlink: bool) -> CoreResult<Vec<u8>> {
+    let path_str = path.to_string_lossy().to_string();
     let meta = if reject_symlink {
-        let sym_meta = fs::symlink_metadata(path)
-            .map_err(|e| format!("Failed inspecting file '{}': {e}", path.display()))?;
+        let sym_meta = fs::symlink_metadata(path).map_err(|e| {
+            ApiError::new(
+                ErrorCode::RegFailedReadFile,
+                format!("Failed inspecting file '{path_str}': {e}"),
+            )
+            .with_param("path", &path_str)
+            .with_param("details", e.to_string())
+        })?;
         if is_symlink_or_reparse(&sym_meta) {
-            return Err(format!(
-                "Symbolic links and reparse points are not allowed for '{}'.",
-                path.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!("Symbolic links and reparse points are not allowed for '{path_str}'."),
+            )
+            .with_param("path", &path_str));
         }
         sym_meta
     } else {
-        fs::metadata(path)
-            .map_err(|e| format!("Failed inspecting file '{}': {e}", path.display()))?
+        fs::metadata(path).map_err(|e| {
+            ApiError::new(
+                ErrorCode::RegFailedReadFile,
+                format!("Failed inspecting file '{path_str}': {e}"),
+            )
+            .with_param("path", &path_str)
+            .with_param("details", e.to_string())
+        })?
     };
 
     if !meta.is_file() {
-        return Err(format!("Path '{}' is not a regular file.", path.display()));
+        return Err(ApiError::new(
+            ErrorCode::FileInspectFailed,
+            format!("Path '{path_str}' is not a regular file."),
+        )
+        .with_param("path", &path_str)
+        .with_param("details", "Path is not a regular file."));
     }
 
     if meta.len() > max_bytes {
-        return Err(format!(
-            "File '{}' ({} bytes) exceeds maximum allowed size of {} bytes.",
-            path.display(),
-            meta.len(),
-            max_bytes
-        ));
+        return Err(ApiError::new(
+            ErrorCode::FileTooLarge,
+            format!(
+                "File '{path_str}' ({} bytes) exceeds maximum allowed size of {max_bytes} bytes.",
+                meta.len()
+            ),
+        )
+        .with_param("path", &path_str)
+        .with_param("maxBytes", max_bytes));
     }
 
-    let file =
-        File::open(path).map_err(|e| format!("Failed opening file '{}': {e}", path.display()))?;
+    let file = File::open(path).map_err(|e| {
+        ApiError::new(
+            ErrorCode::RegFailedReadFile,
+            format!("Failed reading '{path_str}': {e}"),
+        )
+        .with_param("path", &path_str)
+        .with_param("details", e.to_string())
+    })?;
     let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
     let mut limited = file.take(max_bytes.saturating_add(1));
-    limited
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("Failed reading file '{}': {e}", path.display()))?;
+    limited.read_to_end(&mut buf).map_err(|e| {
+        ApiError::new(
+            ErrorCode::RegFailedReadFile,
+            format!("Failed reading '{path_str}': {e}"),
+        )
+        .with_param("path", &path_str)
+        .with_param("details", e.to_string())
+    })?;
 
     if buf.len() as u64 > max_bytes {
-        return Err(format!(
-            "File '{}' exceeds maximum allowed size of {} bytes.",
-            path.display(),
-            max_bytes
-        ));
+        return Err(ApiError::new(
+            ErrorCode::FileTooLarge,
+            format!("File '{path_str}' exceeds maximum allowed size of {max_bytes} bytes."),
+        )
+        .with_param("path", &path_str)
+        .with_param("maxBytes", max_bytes));
     }
 
     Ok(buf)
@@ -119,27 +150,37 @@ pub fn copy_file_cancellable_with_buf<F>(
     dst: &Path,
     buf: &mut [u8],
     is_cancelled: F,
-) -> Result<u64, String>
+) -> CoreResult<u64>
 where
     F: Fn() -> bool,
 {
     if is_cancelled() {
-        return Err("Operation cancelled by user.".to_string());
+        return Err(ApiError::cancelled());
     }
 
     if let Ok(dst_meta) = fs::symlink_metadata(dst)
         && is_symlink_or_reparse(&dst_meta)
     {
-        return Err(format!(
-            "Refusing to overwrite symlink or reparse point at '{}'.",
-            dst.display()
-        ));
+        let dst_str = dst.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::SymlinkOverwriteBlocked,
+            format!("Refusing to overwrite symlink or reparse point at '{dst_str}'."),
+        )
+        .with_param("path", dst_str));
     }
 
-    let mut reader = File::open(src)
-        .map_err(|e| format!("Failed opening source file '{}': {e}", src.display()))?;
-    let mut writer = File::create(dst)
-        .map_err(|e| format!("Failed creating destination file '{}': {e}", dst.display()))?;
+    let mut reader = File::open(src).map_err(|e| {
+        ApiError::unknown(format!(
+            "Failed opening source file '{}': {e}",
+            src.display()
+        ))
+    })?;
+    let mut writer = File::create(dst).map_err(|e| {
+        ApiError::unknown(format!(
+            "Failed creating destination file '{}': {e}",
+            dst.display()
+        ))
+    })?;
 
     let mut fallback = Vec::new();
     let chunk_buf: &mut [u8] = if buf.is_empty() {
@@ -154,7 +195,7 @@ where
         if is_cancelled() {
             drop(writer);
             let _ = fs::remove_file(dst);
-            return Err("Operation cancelled by user.".to_string());
+            return Err(ApiError::cancelled());
         }
 
         let n = match reader.read(chunk_buf) {
@@ -163,14 +204,20 @@ where
             Err(e) => {
                 drop(writer);
                 let _ = fs::remove_file(dst);
-                return Err(format!("Failed reading '{}': {e}", src.display()));
+                return Err(ApiError::unknown(format!(
+                    "Failed reading '{}': {e}",
+                    src.display()
+                )));
             }
         };
 
         if let Err(e) = writer.write_all(&chunk_buf[..n]) {
             drop(writer);
             let _ = fs::remove_file(dst);
-            return Err(format!("Failed writing '{}': {e}", dst.display()));
+            return Err(ApiError::unknown(format!(
+                "Failed writing '{}': {e}",
+                dst.display()
+            )));
         }
         total_written += n as u64;
     }
@@ -178,7 +225,10 @@ where
     if let Err(e) = writer.flush() {
         drop(writer);
         let _ = fs::remove_file(dst);
-        return Err(format!("Failed flushing '{}': {e}", dst.display()));
+        return Err(ApiError::unknown(format!(
+            "Failed flushing '{}': {e}",
+            dst.display()
+        )));
     }
 
     Ok(total_written)
@@ -186,7 +236,7 @@ where
 
 /// Copies a regular file in chunks, aborting promptly when `is_cancelled()` returns true
 /// and removing any incomplete destination file on cancellation or write failure.
-pub fn copy_file_cancellable<F>(src: &Path, dst: &Path, is_cancelled: F) -> Result<u64, String>
+pub fn copy_file_cancellable<F>(src: &Path, dst: &Path, is_cancelled: F) -> CoreResult<u64>
 where
     F: Fn() -> bool,
 {
@@ -437,33 +487,43 @@ pub fn is_unc_or_device_path(path: &Path) -> bool {
 /// Atomically replaces `dst` with regular file `src` (`MoveFileExW` with
 /// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` and sharing-violation retries on Windows),
 /// rejecting UNC/device paths and symbolic links / reparse points on `src`, `dst`, and `dst.parent()`.
-pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+pub fn replace_file_atomic(src: &Path, dst: &Path) -> CoreResult<()> {
     if is_unc_or_device_path(src) {
-        return Err(format!(
-            "Refusing atomic replace from UNC or device path '{}'.",
-            src.display()
-        ));
+        let src_str = src.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("Refusing atomic replace from UNC or device path '{src_str}'."),
+        )
+        .with_param("path", src_str));
     }
     if is_unc_or_device_path(dst) {
-        return Err(format!(
-            "Refusing atomic replace to UNC or device path '{}'.",
-            dst.display()
-        ));
+        let dst_str = dst.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("Refusing atomic replace to UNC or device path '{dst_str}'."),
+        )
+        .with_param("path", dst_str));
     }
 
-    let src_meta = fs::symlink_metadata(src)
-        .map_err(|e| format!("Failed inspecting source file '{}': {e}", src.display()))?;
-    if is_symlink_or_reparse(&src_meta) {
-        return Err(format!(
-            "Refusing atomic replace from symlink or reparse point '{}'.",
+    let src_meta = fs::symlink_metadata(src).map_err(|e| {
+        ApiError::unknown(format!(
+            "Failed inspecting source file '{}': {e}",
             src.display()
-        ));
+        ))
+    })?;
+    if is_symlink_or_reparse(&src_meta) {
+        let src_str = src.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::SymlinkNotAllowed,
+            format!("Refusing atomic replace from symlink or reparse point '{src_str}'."),
+        )
+        .with_param("path", src_str));
     }
     if !src_meta.is_file() {
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "Atomic replace source '{}' is not a regular file.",
             src.display()
-        ));
+        )));
     }
 
     let parent = dst
@@ -472,31 +532,35 @@ pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
         .unwrap_or_else(|| Path::new("."));
     if let Ok(pmeta) = fs::symlink_metadata(parent) {
         if is_symlink_or_reparse(&pmeta) {
-            return Err(format!(
-                "Refusing to write inside symlink or reparse directory '{}'.",
-                parent.display()
-            ));
+            let parent_str = parent.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkNotAllowed,
+                format!("Refusing to write inside symlink or reparse directory '{parent_str}'."),
+            )
+            .with_param("path", parent_str));
         }
         if !pmeta.is_dir() {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Destination parent '{}' is not a directory.",
                 parent.display()
-            ));
+            )));
         }
     }
 
     if let Ok(dst_meta) = fs::symlink_metadata(dst) {
         if is_symlink_or_reparse(&dst_meta) {
-            return Err(format!(
-                "Refusing to overwrite symlink or reparse point at '{}'.",
-                dst.display()
-            ));
+            let dst_str = dst.to_string_lossy().to_string();
+            return Err(ApiError::new(
+                ErrorCode::SymlinkOverwriteBlocked,
+                format!("Refusing to overwrite symlink or reparse point at '{dst_str}'."),
+            )
+            .with_param("path", dst_str));
         }
         if !dst_meta.is_file() {
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Refusing to overwrite non-file destination '{}'.",
                 dst.display()
-            ));
+            )));
         }
     }
 
@@ -543,7 +607,10 @@ pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
                         attempt += 1;
                         continue;
                     }
-                    return Err(format!("Failed replacing '{}': {e}", dst.display()));
+                    return Err(ApiError::unknown(format!(
+                        "Failed replacing '{}': {e}",
+                        dst.display()
+                    )));
                 }
             }
         }
@@ -551,7 +618,8 @@ pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
 
     #[cfg(not(windows))]
     {
-        fs::rename(src, dst).map_err(|e| format!("Failed replacing '{}': {e}", dst.display()))?;
+        fs::rename(src, dst)
+            .map_err(|e| ApiError::unknown(format!("Failed replacing '{}': {e}", dst.display())))?;
     }
 
     Ok(())
@@ -559,21 +627,25 @@ pub fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
 
 /// Atomically writes `data` to `path` via a sibling temporary file, fsync, and atomic replace,
 /// rejecting symbolic links / reparse points on both the destination and its parent directory.
-pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
+pub fn write_file_atomic(path: &Path, data: &[u8]) -> CoreResult<()> {
     if is_unc_or_device_path(path) {
-        return Err(format!(
-            "Refusing atomic write to UNC or device path '{}'.",
-            path.display()
-        ));
+        let path_str = path.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("Refusing atomic write to UNC or device path '{path_str}'."),
+        )
+        .with_param("path", path_str));
     }
 
     if let Ok(meta) = fs::symlink_metadata(path)
         && is_symlink_or_reparse(&meta)
     {
-        return Err(format!(
-            "Refusing to overwrite symlink or reparse point at '{}'.",
-            path.display()
-        ));
+        let path_str = path.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::SymlinkOverwriteBlocked,
+            format!("Refusing to overwrite symlink or reparse point at '{path_str}'."),
+        )
+        .with_param("path", path_str));
     }
 
     let parent = path
@@ -583,16 +655,18 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Ok(pmeta) = fs::symlink_metadata(parent)
         && is_symlink_or_reparse(&pmeta)
     {
-        return Err(format!(
-            "Refusing to write inside symlink or reparse directory '{}'.",
-            parent.display()
-        ));
+        let parent_str = parent.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::SymlinkNotAllowed,
+            format!("Refusing to write inside symlink or reparse directory '{parent_str}'."),
+        )
+        .with_param("path", parent_str));
     }
     fs::create_dir_all(parent).map_err(|e| {
-        format!(
+        ApiError::unknown(format!(
             "Failed creating parent directory '{}': {e}",
             parent.display()
-        )
+        ))
     })?;
 
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
@@ -612,18 +686,18 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
             .create_new(true)
             .open(&tmp_path)
             .map_err(|e| {
-                format!(
+                ApiError::unknown(format!(
                     "Failed creating temporary file '{}': {e}",
                     tmp_path.display()
-                )
+                ))
             })?;
         if let Err(e) = file.write_all(data).and_then(|_| file.sync_all()) {
             drop(file);
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!(
+            return Err(ApiError::unknown(format!(
                 "Failed writing temporary file '{}': {e}",
                 tmp_path.display()
-            ));
+            )));
         }
     }
 
@@ -638,24 +712,31 @@ pub fn write_file_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
 /// Validates that `path` (if it exists) is a regular file and not a symlink/reparse point or
 /// directory, and clears `ReadOnly`, `Hidden`, and `System` attributes so it can be overwritten.
 #[allow(clippy::permissions_set_readonly_false)]
-pub fn prepare_file_for_overwrite(path: &Path) -> Result<(), String> {
+pub fn prepare_file_for_overwrite(path: &Path) -> CoreResult<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("Failed inspecting '{}': {e}", path.display())),
+        Err(e) => {
+            return Err(ApiError::unknown(format!(
+                "Failed inspecting '{}': {e}",
+                path.display()
+            )));
+        }
     };
 
     if is_symlink_or_reparse(&meta) {
-        return Err(format!(
-            "Refusing to overwrite symlink or reparse point at '{}'.",
-            path.display()
-        ));
+        let path_str = path.to_string_lossy().to_string();
+        return Err(ApiError::new(
+            ErrorCode::SymlinkOverwriteBlocked,
+            format!("Refusing to overwrite symlink or reparse point at '{path_str}'."),
+        )
+        .with_param("path", path_str));
     }
     if !meta.is_file() {
-        return Err(format!(
+        return Err(ApiError::unknown(format!(
             "Target path collides with existing directory: '{}'",
             path.display()
-        ));
+        )));
     }
 
     #[cfg(windows)]
@@ -687,10 +768,10 @@ pub fn prepare_file_for_overwrite(path: &Path) -> Result<(), String> {
                 SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(new_attrs))
             }
             .map_err(|e| {
-                format!(
+                ApiError::unknown(format!(
                     "Failed clearing file attributes on '{}': {e}",
                     path.display()
-                )
+                ))
             })?;
         }
     }
@@ -700,8 +781,12 @@ pub fn prepare_file_for_overwrite(path: &Path) -> Result<(), String> {
         let mut perms = meta.permissions();
         if perms.readonly() {
             perms.set_readonly(false);
-            fs::set_permissions(path, perms)
-                .map_err(|e| format!("Failed clearing readonly on '{}': {e}", path.display()))?;
+            fs::set_permissions(path, perms).map_err(|e| {
+                ApiError::unknown(format!(
+                    "Failed clearing readonly on '{}': {e}",
+                    path.display()
+                ))
+            })?;
         }
     }
 
@@ -772,7 +857,7 @@ mod tests {
 
         assert!(read_file_bounded(&file, 64, true).is_ok());
         let err = read_file_bounded(&file, 63, true).unwrap_err();
-        assert!(err.contains("exceeds maximum"));
+        assert_eq!(err.code, ErrorCode::FileTooLarge);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -790,11 +875,14 @@ mod tests {
         let created = std::os::unix::fs::symlink(&target, &link).is_ok();
 
         if created {
-            assert!(read_file_bounded(&link, 64, true).is_err());
+            assert_eq!(
+                read_file_bounded(&link, 64, true).unwrap_err().code,
+                ErrorCode::SymlinkNotAllowed
+            );
             let data = read_file_bounded(&link, 32, false).unwrap();
             assert_eq!(data, vec![7u8; 32]);
             let err = read_file_bounded(&link, 31, false).unwrap_err();
-            assert!(err.contains("exceeds maximum"));
+            assert_eq!(err.code, ErrorCode::FileTooLarge);
         }
 
         let _ = fs::remove_dir_all(&dir);
@@ -810,7 +898,7 @@ mod tests {
         let cancelled = AtomicBool::new(true);
         let err =
             copy_file_cancellable(&src, &dst, || cancelled.load(Ordering::Relaxed)).unwrap_err();
-        assert!(err.contains("cancelled"));
+        assert_eq!(err.code, ErrorCode::OperationCancelled);
         assert!(!dst.exists());
 
         let _ = fs::remove_dir_all(&dir);
@@ -863,7 +951,7 @@ mod tests {
             if mklink_ok {
                 let err = copy_file_cancellable_with_buf(&src1, &dst_junction, &mut buf, || false)
                     .unwrap_err();
-                assert!(err.contains("symlink or reparse point"));
+                assert_eq!(err.code, ErrorCode::SymlinkOverwriteBlocked);
                 let _ = fs::remove_dir(&dst_junction);
             }
         }
@@ -1188,7 +1276,7 @@ mod tests {
                 .unwrap_or(false);
             if mklink_ok {
                 let err = replace_file_atomic(&src, &dst_junction).unwrap_err();
-                assert!(err.contains("symlink or reparse point"));
+                assert_eq!(err.code, ErrorCode::SymlinkOverwriteBlocked);
                 let _ = fs::remove_dir(&dst_junction);
             }
         }

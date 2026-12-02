@@ -5,7 +5,8 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { Check, Copy, Download, Search, X } from "lucide-react";
 import { FluentSegmentedControl } from "./FluentMotion";
 import { prefersReducedMotion } from "../utils/motion";
-import { localizeBackendError } from "../utils/backendErrors";
+import type { BackendErrorValue } from "../types/studio";
+import { localizeApiError, toBackendError } from "../utils/backendErrors";
 import { useLogs } from "../hooks/useLogStore";
 
 const LOG_ROW_HEIGHT = 24;
@@ -27,7 +28,7 @@ export function LogDrawer({ isOpen, onClose }: LogDrawerProps) {
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(320);
   const [exportMsg, setExportMsg] = useState<
-    { ok: true; path: string } | { ok: false; error: string } | null
+    { ok: true; path: string } | { ok: false; error: BackendErrorValue } | null
   >(null);
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>("all");
   const [search, setSearch] = useState("");
@@ -215,7 +216,7 @@ export function LogDrawer({ isOpen, onClose }: LogDrawerProps) {
         setExportMsg(null);
       }, 4000);
     } catch (err) {
-      setExportMsg({ ok: false, error: String(err) });
+      setExportMsg({ ok: false, error: toBackendError(err) });
     }
   };
 
@@ -249,7 +250,7 @@ export function LogDrawer({ isOpen, onClose }: LogDrawerProps) {
               >
                 {exportMsg.ok
                   ? t("logDrawer.exported", { path: exportMsg.path })
-                  : localizeBackendError(exportMsg.error)}
+                  : localizeApiError(exportMsg.error)}
               </span>
             )}
           </div>

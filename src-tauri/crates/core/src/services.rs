@@ -1,3 +1,4 @@
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::is_windows_reserved_name;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1013,28 +1014,37 @@ pub fn is_valid_service_name(name: &str) -> bool {
         .any(|c| c == '\\' || c == '/' || c == '\0' || c.is_control())
 }
 
-pub fn validate_services_plan(plan: &ServicesBuildPlan) -> Result<(), String> {
+pub fn validate_services_plan(plan: &ServicesBuildPlan) -> CoreResult<()> {
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     for item in &plan.changes {
         if !is_valid_service_name(&item.name) {
-            return Err(format!("Invalid service name '{}'.", item.name));
+            return Err(ApiError::new(
+                ErrorCode::ServiceInvalidName,
+                format!("Invalid service name '{}'.", item.name),
+            )
+            .with_param("name", &item.name));
         }
         let low = item.name.to_ascii_lowercase();
         if seen.contains_key(&low) {
-            return Err(format!(
-                "Duplicate service entry '{}' in services plan.",
-                item.name
-            ));
+            return Err(ApiError::new(
+                ErrorCode::ServiceDuplicateEntry,
+                format!("Duplicate service entry '{}' in services plan.", item.name),
+            )
+            .with_param("name", &item.name));
         }
         seen.insert(low, item.name.clone());
 
         if item.start_type == ServiceStartType::Disabled {
             let rule = classify_service_base(&item.name);
             if rule.is_locked_critical {
-                return Err(format!(
-                    "Critical system service '{}' cannot be disabled.",
-                    item.name
-                ));
+                return Err(ApiError::new(
+                    ErrorCode::ServiceCriticalLocked,
+                    format!(
+                        "Critical system service '{}' cannot be disabled.",
+                        item.name
+                    ),
+                )
+                .with_param("name", &item.name));
             }
         }
     }
@@ -1639,7 +1649,7 @@ mod tests {
             }],
         })
         .unwrap_err();
-        assert!(locked_err.contains("cannot be disabled"));
+        assert_eq!(locked_err.code, ErrorCode::ServiceCriticalLocked);
 
         let dup_err = validate_services_plan(&ServicesBuildPlan {
             changes: vec![
@@ -1654,7 +1664,7 @@ mod tests {
             ],
         })
         .unwrap_err();
-        assert!(dup_err.contains("Duplicate service entry"));
+        assert_eq!(dup_err.code, ErrorCode::ServiceDuplicateEntry);
 
         for bad in ["", "..", "a\\b", "a/b", " spaced "] {
             let err = validate_services_plan(&ServicesBuildPlan {
@@ -1664,7 +1674,7 @@ mod tests {
                 }],
             })
             .unwrap_err();
-            assert!(err.contains("Invalid service name"));
+            assert_eq!(err.code, ErrorCode::ServiceInvalidName);
         }
     }
 }

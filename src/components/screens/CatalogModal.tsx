@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { FluentModal, useAnimatedModalClose } from "../FluentModal";
 import { prefersReducedMotion } from "../../utils/motion";
 import { formatBytes } from "../../utils/format";
-import { localizeBackendError } from "../../utils/backendErrors";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import { WIN11_VERSIONS, resolveWin11Version } from "../../utils/win11Version";
 import {
   AlertTriangle,
@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  BackendErrorValue,
   CatalogDownloadProgress,
   CatalogDownloadResult,
   CatalogUpdateEntry,
@@ -52,14 +53,14 @@ export function CatalogModal({
   const [query, setQuery] = useState(initialQueryRef.current);
   const [onlyWin11X64, setOnlyWin11X64] = useState(true);
   const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchError, setSearchError] = useState<BackendErrorValue | null>(null);
   const [results, setResults] = useState<CatalogUpdateEntry[]>([]);
   const [hasSearched, setHasSearched] = useState(false);
 
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [progress, setProgress] = useState<CatalogDownloadProgress | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<BackendErrorValue | null>(null);
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
   const [downloadedByUpdate, setDownloadedByUpdate] = useState<Record<string, string[]>>({});
   const [isVersionMenuOpen, setIsVersionMenuOpen] = useState(false);
@@ -166,7 +167,7 @@ export function CatalogModal({
         setHasSearched(true);
       } catch (err) {
         if (searchSeqRef.current !== reqId) return;
-        setSearchError(String(err));
+        setSearchError(toBackendError(err));
         setResults([]);
         setHasSearched(true);
       } finally {
@@ -250,7 +251,7 @@ export function CatalogModal({
       );
     } catch (err) {
       if (!mountedRef.current) return;
-      setDownloadError(String(err));
+      setDownloadError(toBackendError(err));
     } finally {
       if (downloadingIdRef.current === entry.updateId) {
         downloadingIdRef.current = null;
@@ -560,7 +561,7 @@ export function CatalogModal({
               <div className="animate-fluent-item flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px]">
                 <div className="flex items-center gap-2 min-w-0">
                   <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                  <span className="break-words">{localizeBackendError(searchError)}</span>
+                  <span className="break-words">{localizeApiError(searchError)}</span>
                 </div>
                 <button
                   type="button"
@@ -575,7 +576,7 @@ export function CatalogModal({
               <div className="animate-fluent-item flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px]">
                 <div className="flex items-center gap-2 min-w-0">
                   <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                  <span className="break-words">{localizeBackendError(downloadError)}</span>
+                  <span className="break-words">{localizeApiError(downloadError)}</span>
                 </div>
                 <button
                   type="button"

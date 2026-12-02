@@ -13,6 +13,7 @@ use isocraft_core::env::{
     EnvironmentStatus, check_environment_status, find_bundled_or_path, find_curl, find_dism,
     find_explorer, find_pnputil, find_tar, find_winsqlite3, strip_windows_verbatim_prefix,
 };
+use isocraft_core::error::{ApiError, CoreResult, ErrorCode};
 use isocraft_core::files::{FileScanResult, scan_custom_file_path as core_scan_custom_file_path};
 use isocraft_core::fs_utils::is_unc_or_device_path;
 use isocraft_core::image::{
@@ -21,7 +22,7 @@ use isocraft_core::image::{
 use isocraft_core::iso::{
     AutounattendValidation, validate_autounattend as core_validate_autounattend,
 };
-use isocraft_core::logger::{LogEntry, SessionLogger};
+use isocraft_core::logger::{LogEntry, SessionLogger, sanitize_frontend_error_log};
 use isocraft_core::post_setup::{
     PostSetupBuildPlan, PostSetupFileScanResult, PostSetupPreview, WingetSource,
     preview_post_setup_scripts as core_preview_post_setup,
@@ -75,18 +76,26 @@ pub struct AppUpdateProgress {
     pub percent: Option<u8>,
 }
 
+fn settings_poison_err() -> ApiError {
+    ApiError::new(ErrorCode::SettingsLockPoisoned, "Settings lock poisoned")
+}
+
 #[tauri::command]
-pub(crate) fn check_environment(
+pub(crate) async fn check_environment(
     app: AppHandle,
-    state: State<AppState>,
-) -> Result<EnvironmentStatus, String> {
+    state: State<'_, AppState>,
+) -> CoreResult<EnvironmentStatus> {
     let settings = state
         .settings
         .lock()
-        .map_err(|_| "Settings lock poisoned".to_string())?
+        .map_err(|_| settings_poison_err())?
         .clone();
     let res_dir = app.path().resource_dir().ok();
-    let status = check_environment_status(res_dir.as_deref(), &settings);
+    let status = tokio::task::spawn_blocking(move || {
+        check_environment_status(res_dir.as_deref(), &settings)
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Environment check task failed: {e}")))?;
     log_and_emit(
         &state,
         &app,
@@ -105,31 +114,33 @@ pub(crate) fn check_environment(
 }
 
 #[tauri::command]
-pub(crate) fn get_settings(state: State<AppState>) -> Result<AppSettings, String> {
+pub(crate) fn get_settings(state: State<AppState>) -> CoreResult<AppSettings> {
     state
         .settings
         .lock()
         .map(|g| g.clone())
-        .map_err(|_| "Settings lock poisoned".to_string())
+        .map_err(|_| settings_poison_err())
 }
 
 #[tauri::command]
-pub(crate) fn save_settings(
+pub(crate) async fn save_settings(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     mut new_settings: AppSettings,
-) -> Result<AppSettings, String> {
-    if let Ok(guard) = state.settings.lock() {
-        if state.process_guard.is_busy()
-            && !guard
-                .workspace_dir
-                .trim()
-                .eq_ignore_ascii_case(new_settings.workspace_dir.trim())
-        {
-            return Err(
-                "Cannot change workspace directory while an image operation is running."
-                    .to_string(),
-            );
+) -> CoreResult<AppSettings> {
+    let _io_guard = state.settings_io_lock.lock().await;
+
+    let workspace_changed = {
+        let guard = state.settings.lock().map_err(|_| settings_poison_err())?;
+        let changed = !guard
+            .workspace_dir
+            .trim()
+            .eq_ignore_ascii_case(new_settings.workspace_dir.trim());
+        if state.process_guard.is_busy() && changed {
+            return Err(ApiError::new(
+                ErrorCode::CannotChangeWorkspaceWhileBusy,
+                "Cannot change workspace directory while an image operation is running.",
+            ));
         }
         if new_settings.window_width.is_none() {
             new_settings.window_width = guard.window_width;
@@ -140,19 +151,42 @@ pub(crate) fn save_settings(
         if new_settings.window_maximized.is_none() {
             new_settings.window_maximized = guard.window_maximized;
         }
-    }
-    if let Some(ref oscdimg) = new_settings.oscdimg_path {
-        let trimmed = oscdimg.trim();
-        if !trimmed.is_empty() && !is_trusted_oscdimg_path(Path::new(trimmed)) {
-            return Err(
-                "Selected oscdimg.exe must be a valid Microsoft-signed binary inside a protected Program Files directory."
-                    .to_string(),
-            );
+        changed
+    };
+
+    let oscdimg_opt = new_settings.oscdimg_path.clone();
+    let workspace_raw = new_settings.workspace_dir.clone();
+    tokio::task::spawn_blocking(move || -> CoreResult<()> {
+        if let Some(ref oscdimg) = oscdimg_opt {
+            let trimmed = oscdimg.trim();
+            if !trimmed.is_empty() && !is_trusted_oscdimg_path(Path::new(trimmed)) {
+                return Err(ApiError::new(
+                    ErrorCode::OscdimgUntrusted,
+                    "Selected oscdimg.exe must be a valid Microsoft-signed binary inside a protected Program Files directory.",
+                ));
+            }
         }
+        validate_workspace_dir(&PathBuf::from(&workspace_raw))
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Settings validation task failed: {e}")))??;
+
+    // Re-check busy status right before committing to disk to prevent a TOCTOU race
+    // if an image operation started while validation was running.
+    if workspace_changed && state.process_guard.is_busy() {
+        return Err(ApiError::new(
+            ErrorCode::CannotChangeWorkspaceWhileBusy,
+            "Cannot change workspace directory while an image operation is running.",
+        ));
     }
-    validate_workspace_dir(&PathBuf::from(&new_settings.workspace_dir))?;
-    save_settings_to_disk(&new_settings)?;
-    if let Ok(mut guard) = state.settings.lock() {
+
+    let settings_to_write = new_settings.clone();
+    tokio::task::spawn_blocking(move || save_settings_to_disk(&settings_to_write))
+        .await
+        .map_err(|e| ApiError::unknown(format!("Settings write task failed: {e}")))??;
+
+    {
+        let mut guard = state.settings.lock().map_err(|_| settings_poison_err())?;
         *guard = new_settings.clone();
     }
     apply_window_theme(&app, &new_settings.theme);
@@ -169,16 +203,19 @@ pub(crate) fn save_settings(
 }
 
 #[tauri::command]
-pub(crate) fn set_app_theme(
+pub(crate) async fn set_app_theme(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     theme: String,
-) -> Result<(), String> {
+) -> CoreResult<()> {
     apply_window_theme(&app, &theme);
-    if let Ok(mut guard) = state.settings.lock() {
+    let _io_guard = state.settings_io_lock.lock().await;
+    let updated = {
+        let mut guard = state.settings.lock().map_err(|_| settings_poison_err())?;
         guard.theme = theme;
-        let _ = save_settings_to_disk(&guard);
-    }
+        guard.clone()
+    };
+    let _ = tokio::task::spawn_blocking(move || save_settings_to_disk(&updated)).await;
     Ok(())
 }
 
@@ -188,10 +225,21 @@ pub(crate) fn get_logs(state: State<AppState>) -> Vec<LogEntry> {
 }
 
 #[tauri::command]
+pub(crate) fn log_frontend_error(
+    app: AppHandle,
+    state: State<AppState>,
+    message: String,
+    component_stack: Option<String>,
+) {
+    let sanitized = sanitize_frontend_error_log(&message, component_stack.as_deref());
+    log_and_emit(&state, &app, "error", sanitized);
+}
+
+#[tauri::command]
 pub(crate) async fn export_diagnostics(
     state: State<'_, AppState>,
     dest_path: String,
-) -> Result<String, String> {
+) -> CoreResult<String> {
     let workspace_dir = state
         .settings
         .lock()
@@ -206,7 +254,7 @@ pub(crate) async fn export_diagnostics(
         )
     })
     .await
-    .map_err(|e| format!("Diagnostics export task failed: {e}"))?
+    .map_err(|e| ApiError::unknown(format!("Diagnostics export task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -214,24 +262,35 @@ pub(crate) async fn inspect_image(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
-) -> Result<ImageInspectionResult, String> {
+) -> CoreResult<ImageInspectionResult> {
     let Some(_busy) = state
         .process_guard
         .try_enter_busy_for(OperationKind::ImageInspect)
     else {
-        return Err("Another image operation is currently running.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::AnotherImageOpRunning,
+            "Another image operation is currently running.",
+        ));
     };
 
     let res_dir = app.path().resource_dir().ok();
-    let wimlib = find_bundled_or_path(
-        res_dir.as_deref(),
-        &["wimlib/wimlib-imagex.exe", "wimlib-imagex.exe"],
-        "wimlib-imagex.exe",
-    );
-    let wimlib_path = wimlib
+    let wimlib_path = tokio::task::spawn_blocking(move || {
+        find_bundled_or_path(
+            res_dir.as_deref(),
+            &["wimlib/wimlib-imagex.exe", "wimlib-imagex.exe"],
+            "wimlib-imagex.exe",
+        )
         .path
         .map(PathBuf::from)
-        .ok_or_else(|| "wimlib-imagex.exe not found. Run scripts/fetch-tools.ps1.".to_string())?;
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::WimlibMissing,
+                "wimlib-imagex.exe not found. Run scripts/fetch-tools.ps1.",
+            )
+        })
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Tool lookup task failed: {e}")))??;
 
     let trimmed_path = path.trim().to_string();
     log_and_emit(
@@ -273,35 +332,45 @@ pub(crate) async fn load_image_catalog(
     source_kind: SourceKind,
     index: u32,
     force_refresh: Option<bool>,
-) -> Result<ImageCatalog, String> {
+) -> CoreResult<ImageCatalog> {
     let Some(_busy) = state
         .process_guard
         .try_enter_busy_for(OperationKind::CatalogLoad)
     else {
-        return Err("Another image operation is currently running.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::AnotherImageOpRunning,
+            "Another image operation is currently running.",
+        ));
     };
 
     let settings = state
         .settings
         .lock()
-        .map_err(|_| "Settings lock poisoned".to_string())?
+        .map_err(|_| settings_poison_err())?
         .clone();
     let workspace_dir = PathBuf::from(&settings.workspace_dir);
 
-    let dism_path = find_dism()
-        .path
-        .map(PathBuf::from)
-        .ok_or_else(|| "dism.exe not found.".to_string())?;
-
     let res_dir = app.path().resource_dir().ok();
-    let wimlib_path = find_bundled_or_path(
-        res_dir.as_deref(),
-        &["wimlib/wimlib-imagex.exe", "wimlib-imagex.exe"],
-        "wimlib-imagex.exe",
-    )
-    .path
-    .map(PathBuf::from)
-    .ok_or_else(|| "wimlib-imagex.exe not found.".to_string())?;
+    let (dism_path, wimlib_path) =
+        tokio::task::spawn_blocking(move || -> CoreResult<(PathBuf, PathBuf)> {
+            let dism = find_dism()
+                .path
+                .map(PathBuf::from)
+                .ok_or_else(|| ApiError::new(ErrorCode::DismNotFound, "dism.exe not found."))?;
+            let wimlib = find_bundled_or_path(
+                res_dir.as_deref(),
+                &["wimlib/wimlib-imagex.exe", "wimlib-imagex.exe"],
+                "wimlib-imagex.exe",
+            )
+            .path
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                ApiError::new(ErrorCode::WimlibMissing, "wimlib-imagex.exe not found.")
+            })?;
+            Ok((dism, wimlib))
+        })
+        .await
+        .map_err(|e| ApiError::unknown(format!("Tool lookup task failed: {e}")))??;
 
     let preferred_lang = match settings.language.trim().to_ascii_lowercase().as_str() {
         "ru" => Some("ru-RU"),
@@ -331,27 +400,27 @@ pub(crate) async fn load_image_catalog(
 }
 
 #[tauri::command]
-pub(crate) async fn scan_appx_dependencies(
-    paths: Vec<String>,
-) -> Result<DependencyScanResult, String> {
+pub(crate) async fn scan_appx_dependencies(paths: Vec<String>) -> CoreResult<DependencyScanResult> {
     for raw in &paths {
         let trimmed = raw.trim();
         if !trimmed.is_empty() && is_unc_or_device_path(Path::new(trimmed)) {
-            return Err(format!(
-                "UNC network or device paths are not allowed for '{trimmed}'."
-            ));
+            return Err(ApiError::new(
+                ErrorCode::UncPathNotAllowed,
+                format!("UNC network or device paths are not allowed for '{trimmed}'."),
+            )
+            .with_param("path", trimmed));
         }
     }
     tokio::task::spawn_blocking(move || core_scan_deps(&paths))
         .await
-        .map_err(|e| format!("Dependency scan task failed: {e}"))
+        .map_err(|e| ApiError::unknown(format!("Dependency scan task failed: {e}")))
 }
 
 #[tauri::command]
-pub(crate) async fn scan_update_path(path: String) -> Result<UpdateScanInfo, String> {
+pub(crate) async fn scan_update_path(path: String) -> CoreResult<UpdateScanInfo> {
     tokio::task::spawn_blocking(move || core_inspect_update_path(&PathBuf::from(path.trim())))
         .await
-        .map_err(|e| format!("Update scan task failed: {e}"))?
+        .map_err(|e| ApiError::unknown(format!("Update scan task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -360,11 +429,17 @@ pub(crate) async fn search_update_catalog(
     state: State<'_, AppState>,
     query: String,
     only_win11_x64: Option<bool>,
-) -> Result<Vec<CatalogUpdateEntry>, String> {
-    let curl_path = find_curl()
-        .path
-        .map(PathBuf::from)
-        .ok_or_else(|| "curl.exe not found on this Windows installation.".to_string())?;
+) -> CoreResult<Vec<CatalogUpdateEntry>> {
+    let curl_path = tokio::task::spawn_blocking(|| {
+        find_curl().path.map(PathBuf::from).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::CurlNotFound,
+                "curl.exe not found on this Windows installation.",
+            )
+        })
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Tool lookup task failed: {e}")))??;
     let filter = only_win11_x64.unwrap_or(true);
     log_and_emit(
         &state,
@@ -407,23 +482,32 @@ pub(crate) async fn download_catalog_update(
     update_id: String,
     title: String,
     expected_size_bytes: Option<u64>,
-) -> Result<CatalogDownloadResult, String> {
+) -> CoreResult<CatalogDownloadResult> {
     let Some(_busy) = state
         .process_guard
         .try_enter_busy_for(OperationKind::CatalogDownload)
     else {
-        return Err("Another image or download operation is currently running.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::AnotherImageOrDownloadRunning,
+            "Another image or download operation is currently running.",
+        ));
     };
 
-    let curl_path = find_curl()
-        .path
-        .map(PathBuf::from)
-        .ok_or_else(|| "curl.exe not found on this Windows installation.".to_string())?;
+    let curl_path = tokio::task::spawn_blocking(|| {
+        find_curl().path.map(PathBuf::from).ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::CurlNotFound,
+                "curl.exe not found on this Windows installation.",
+            )
+        })
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Tool lookup task failed: {e}")))??;
 
     let workspace_dir = state
         .settings
         .lock()
-        .map_err(|_| "Settings lock poisoned".to_string())?
+        .map_err(|_| settings_poison_err())?
         .workspace_dir
         .clone();
     let workspace_path = PathBuf::from(workspace_dir);
@@ -451,11 +535,7 @@ pub(crate) async fn download_catalog_update(
     drop(_busy);
 
     if let Err(ref e) = res {
-        let level = if e.to_ascii_lowercase().contains("cancelled") {
-            "warn"
-        } else {
-            "error"
-        };
+        let level = if e.is_cancelled() { "warn" } else { "error" };
         log_and_emit(
             &state,
             &app,
@@ -471,7 +551,7 @@ pub(crate) async fn download_catalog_update(
 pub(crate) async fn cancel_catalog_download(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> CoreResult<()> {
     if state
         .process_guard
         .cancel_operation_kind(OperationKind::CatalogDownload)
@@ -492,22 +572,25 @@ pub(crate) async fn cancel_catalog_download(
 }
 
 #[tauri::command]
-pub(crate) async fn scan_driver_folder(path: String) -> Result<DriverScanResult, String> {
+pub(crate) async fn scan_driver_folder(path: String) -> CoreResult<DriverScanResult> {
     tokio::task::spawn_blocking(move || core_scan_driver_path(&PathBuf::from(path.trim())))
         .await
-        .map_err(|e| format!("Driver scan task failed: {e}"))?
+        .map_err(|e| ApiError::unknown(format!("Driver scan task failed: {e}")))?
 }
 
 #[tauri::command]
 pub(crate) async fn list_host_drivers(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<Vec<InstalledDriverInfo>, String> {
+) -> CoreResult<Vec<InstalledDriverInfo>> {
     let Some(_busy) = state
         .process_guard
         .try_enter_busy_for(OperationKind::DriverExport)
     else {
-        return Err("Another image operation is currently running.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::AnotherImageOpRunning,
+            "Another image operation is currently running.",
+        ));
     };
 
     log_and_emit(
@@ -519,12 +602,17 @@ pub(crate) async fn list_host_drivers(
     let res = core_list_host_drivers(Some(&state.process_guard)).await;
     drop(_busy);
     match &res {
-        Ok(items) => log_and_emit(
-            &state,
-            &app,
-            "info",
-            format!("Found {} third-party driver(s) on this PC.", items.len()),
-        ),
+        Ok(items) => {
+            if let Ok(mut cache) = state.cached_host_drivers.lock() {
+                *cache = Some(items.clone());
+            }
+            log_and_emit(
+                &state,
+                &app,
+                "info",
+                format!("Found {} third-party driver(s) on this PC.", items.len()),
+            );
+        }
         Err(e) => log_and_emit(
             &state,
             &app,
@@ -540,32 +628,59 @@ pub(crate) async fn export_host_drivers(
     app: AppHandle,
     state: State<'_, AppState>,
     request: HostDriverExportRequest,
-) -> Result<HostDriverExportResult, String> {
+) -> CoreResult<HostDriverExportResult> {
     let Some(_busy) = state
         .process_guard
         .try_enter_busy_for(OperationKind::DriverExport)
     else {
-        return Err("Another image operation is currently running.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::AnotherImageOpRunning,
+            "Another image operation is currently running.",
+        ));
     };
 
-    let dism_path = find_dism()
-        .path
-        .map(PathBuf::from)
-        .ok_or_else(|| "dism.exe not found.".to_string())?;
-    let pnputil_path = find_pnputil()
-        .path
-        .map(PathBuf::from)
-        .ok_or_else(|| "pnputil.exe not found in Windows directory.".to_string())?;
+    let (dism_path, pnputil_path) =
+        tokio::task::spawn_blocking(|| -> CoreResult<(PathBuf, PathBuf)> {
+            let dism = find_dism()
+                .path
+                .map(PathBuf::from)
+                .ok_or_else(|| ApiError::new(ErrorCode::DismNotFound, "dism.exe not found."))?;
+            let pnputil = find_pnputil().path.map(PathBuf::from).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::PnputilNotFound,
+                    "pnputil.exe not found in Windows directory.",
+                )
+            })?;
+            Ok((dism, pnputil))
+        })
+        .await
+        .map_err(|e| ApiError::unknown(format!("Tool lookup task failed: {e}")))??;
 
     let workspace_dir = state
         .settings
         .lock()
-        .map_err(|_| "Settings lock poisoned".to_string())?
+        .map_err(|_| settings_poison_err())?
         .workspace_dir
         .clone();
     let session_dir = PathBuf::from(&workspace_dir).join("session_current");
 
-    let host_drivers = core_list_host_drivers(Some(&state.process_guard)).await?;
+    let cached_drivers = state
+        .cached_host_drivers
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let host_drivers = if !request.export_all && !request.auto_split_storage {
+        Vec::new()
+    } else if let Some(cached) = cached_drivers {
+        cached
+    } else {
+        let fresh = core_list_host_drivers(Some(&state.process_guard)).await?;
+        if let Ok(mut cache) = state.cached_host_drivers.lock() {
+            *cache = Some(fresh.clone());
+        }
+        fresh
+    };
+
     let res = core_export_host_drivers(
         &dism_path,
         &pnputil_path,
@@ -594,11 +709,7 @@ pub(crate) async fn export_host_drivers(
             ),
         ),
         Err(e) => {
-            let level = if e.to_ascii_lowercase().contains("cancelled") {
-                "warn"
-            } else {
-                "error"
-            };
+            let level = if e.is_cancelled() { "warn" } else { "error" };
             log_and_emit(
                 &state,
                 &app,
@@ -614,7 +725,7 @@ pub(crate) async fn export_host_drivers(
 pub(crate) async fn cancel_driver_export(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> CoreResult<()> {
     if state
         .process_guard
         .cancel_operation_kind(OperationKind::DriverExport)
@@ -635,17 +746,17 @@ pub(crate) async fn cancel_driver_export(
 }
 
 #[tauri::command]
-pub(crate) async fn scan_custom_file_path(path: String) -> Result<FileScanResult, String> {
+pub(crate) async fn scan_custom_file_path(path: String) -> CoreResult<FileScanResult> {
     tokio::task::spawn_blocking(move || core_scan_custom_file_path(&PathBuf::from(path.trim())))
         .await
-        .map_err(|e| format!("File scan task failed: {e}"))?
+        .map_err(|e| ApiError::unknown(format!("File scan task failed: {e}")))?
 }
 
 #[tauri::command]
-pub(crate) async fn scan_post_setup_file(path: String) -> Result<PostSetupFileScanResult, String> {
+pub(crate) async fn scan_post_setup_file(path: String) -> CoreResult<PostSetupFileScanResult> {
     tokio::task::spawn_blocking(move || core_scan_post_setup_file(&PathBuf::from(path.trim())))
         .await
-        .map_err(|e| format!("Post-Setup file scan task failed: {e}"))?
+        .map_err(|e| ApiError::unknown(format!("Post-Setup file scan task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -653,7 +764,7 @@ pub(crate) async fn preview_post_setup(
     plan: PostSetupBuildPlan,
     autounattend_path: Option<String>,
     target: Option<String>,
-) -> Result<PostSetupPreview, String> {
+) -> CoreResult<PostSetupPreview> {
     tokio::task::spawn_blocking(move || {
         let xml_path = autounattend_path
             .as_deref()
@@ -664,7 +775,7 @@ pub(crate) async fn preview_post_setup(
         core_preview_post_setup(&plan, xml_path.as_deref(), &tgt)
     })
     .await
-    .map_err(|e| format!("Post-Setup preview task failed: {e}"))?
+    .map_err(|e| ApiError::unknown(format!("Post-Setup preview task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -675,24 +786,36 @@ pub(crate) async fn search_winget_packages(
     source: WingetSource,
     force_refresh: Option<bool>,
     limit: Option<usize>,
-) -> Result<WingetSearchResponse, String> {
-    let curl_path = find_curl()
-        .path
-        .map(PathBuf::from)
-        .ok_or_else(|| "curl.exe not found on this Windows installation.".to_string())?;
-    let tar_path = find_tar()
-        .path
-        .map(PathBuf::from)
-        .ok_or_else(|| "tar.exe not found on this Windows installation.".to_string())?;
-    let winsqlite_path = find_winsqlite3()
-        .path
-        .map(PathBuf::from)
-        .ok_or_else(|| "winsqlite3.dll not found on this Windows installation.".to_string())?;
+) -> CoreResult<WingetSearchResponse> {
+    let (curl_path, tar_path, winsqlite_path) =
+        tokio::task::spawn_blocking(|| -> CoreResult<(PathBuf, PathBuf, PathBuf)> {
+            let curl = find_curl().path.map(PathBuf::from).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::CurlNotFound,
+                    "curl.exe not found on this Windows installation.",
+                )
+            })?;
+            let tar = find_tar().path.map(PathBuf::from).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::TarNotFound,
+                    "tar.exe not found on this Windows installation.",
+                )
+            })?;
+            let winsqlite = find_winsqlite3().path.map(PathBuf::from).ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::WinsqliteNotFound,
+                    "winsqlite3.dll not found on this Windows installation.",
+                )
+            })?;
+            Ok((curl, tar, winsqlite))
+        })
+        .await
+        .map_err(|e| ApiError::unknown(format!("Tool lookup task failed: {e}")))??;
 
     let workspace_dir = state
         .settings
         .lock()
-        .map_err(|_| "Settings lock poisoned".to_string())?
+        .map_err(|_| settings_poison_err())?
         .workspace_dir
         .clone();
     let workspace_path = PathBuf::from(workspace_dir);
@@ -724,17 +847,17 @@ pub(crate) async fn search_winget_packages(
 }
 
 #[tauri::command]
-pub(crate) async fn preview_reg_file(path: String) -> Result<RegFilePreview, String> {
+pub(crate) async fn preview_reg_file(path: String) -> CoreResult<RegFilePreview> {
     tokio::task::spawn_blocking(move || core_preview_reg_file(&PathBuf::from(path.trim())))
         .await
-        .map_err(|e| format!("Registry preview task failed: {e}"))?
+        .map_err(|e| ApiError::unknown(format!("Registry preview task failed: {e}")))?
 }
 
 #[tauri::command]
-pub(crate) async fn validate_autounattend(path: String) -> Result<AutounattendValidation, String> {
+pub(crate) async fn validate_autounattend(path: String) -> CoreResult<AutounattendValidation> {
     tokio::task::spawn_blocking(move || core_validate_autounattend(&PathBuf::from(path.trim())))
         .await
-        .map_err(|e| format!("Autounattend validation task failed: {e}"))
+        .map_err(|e| ApiError::unknown(format!("Autounattend validation task failed: {e}")))
 }
 
 #[tauri::command]
@@ -743,13 +866,13 @@ pub(crate) async fn export_preset(
     state: State<'_, AppState>,
     path: String,
     preset: StudioPreset,
-) -> Result<String, String> {
+) -> CoreResult<String> {
     let path_clone = path.trim().to_string();
     let saved = tokio::task::spawn_blocking(move || {
         export_preset_to_file(&PathBuf::from(&path_clone), preset)
     })
     .await
-    .map_err(|e| format!("Preset export task failed: {e}"))??;
+    .map_err(|e| ApiError::unknown(format!("Preset export task failed: {e}")))??;
     log_and_emit(&state, &app, "info", format!("Preset exported: {saved}"));
     Ok(saved)
 }
@@ -759,12 +882,12 @@ pub(crate) async fn import_preset(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
-) -> Result<PresetImportResult, String> {
+) -> CoreResult<PresetImportResult> {
     let path_clone = path.trim().to_string();
     let res =
         tokio::task::spawn_blocking(move || import_preset_from_file(&PathBuf::from(&path_clone)))
             .await
-            .map_err(|e| format!("Preset import task failed: {e}"))??;
+            .map_err(|e| ApiError::unknown(format!("Preset import task failed: {e}")))??;
     if res.missing_paths.is_empty() {
         log_and_emit(
             &state,
@@ -787,7 +910,7 @@ pub(crate) async fn import_preset(
 }
 
 #[tauri::command]
-pub(crate) fn open_external_url(url: String) -> Result<(), String> {
+pub(crate) async fn open_external_url(url: String) -> CoreResult<()> {
     const ALLOWED_URLS: [&str; 5] = [
         "https://www.microsoft.com/software-download/windows11",
         "https://uupdump.net/",
@@ -796,66 +919,112 @@ pub(crate) fn open_external_url(url: String) -> Result<(), String> {
         "https://github.com/Lunqasd1337/ISOCraft/releases",
     ];
     if !ALLOWED_URLS.contains(&url.as_str()) {
-        return Err("Unsupported external URL.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::UnsupportedExternalUrl,
+            "Unsupported external URL.",
+        ));
     }
-    #[cfg(windows)]
-    {
-        let explorer = find_explorer()
-            .path
-            .ok_or_else(|| "explorer.exe not found in Windows directory.".to_string())?;
-        std::process::Command::new(explorer)
-            .arg(&url)
-            .spawn()
-            .map_err(|e| format!("Failed to open browser: {e}"))?;
-    }
-    Ok(())
+    tokio::task::spawn_blocking(move || -> CoreResult<()> {
+        #[cfg(windows)]
+        {
+            let explorer = find_explorer().path.ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ExplorerNotFound,
+                    "explorer.exe not found in Windows directory.",
+                )
+            })?;
+            std::process::Command::new(explorer)
+                .arg(&url)
+                .spawn()
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::FailedOpenBrowser,
+                        format!("Failed to open browser: {e}"),
+                    )
+                    .with_param("details", e.to_string())
+                })?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Open URL task failed: {e}")))?
 }
 
 #[tauri::command]
-pub(crate) fn reveal_in_explorer(path: String) -> Result<(), String> {
-    let trimmed = path.trim();
+pub(crate) async fn reveal_in_explorer(path: String) -> CoreResult<()> {
+    let trimmed = path.trim().to_string();
     if trimmed.is_empty()
         || trimmed.contains('"')
         || trimmed.contains('\r')
         || trimmed.contains('\n')
         || trimmed.contains('\0')
     {
-        return Err(format!("Path does not exist: {trimmed}"));
+        return Err(ApiError::new(
+            ErrorCode::FilePathNotFound,
+            format!("Path does not exist: {trimmed}"),
+        )
+        .with_param("path", trimmed));
     }
-    let target = std::path::Path::new(trimmed);
-    if !target.exists() {
-        return Err(format!("Path does not exist: {trimmed}"));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let explorer = find_explorer()
-            .path
-            .ok_or_else(|| "explorer.exe not found in Windows directory.".to_string())?;
-        let canonical = std::fs::canonicalize(target)
-            .map(|p| strip_windows_verbatim_prefix(&p))
-            .unwrap_or_else(|_| target.to_path_buf());
-        let display_path = canonical.to_string_lossy().replace('"', "");
-        std::process::Command::new(explorer)
-            .raw_arg(format!("/select,\"{display_path}\""))
-            .spawn()
-            .map_err(|e| format!("Failed to open Explorer: {e}"))?;
-    }
-    Ok(())
+    tokio::task::spawn_blocking(move || -> CoreResult<()> {
+        let target = Path::new(&trimmed);
+        if !target.exists() {
+            return Err(ApiError::new(
+                ErrorCode::FilePathNotFound,
+                format!("Path does not exist: {trimmed}"),
+            )
+            .with_param("path", trimmed));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let explorer = find_explorer().path.ok_or_else(|| {
+                ApiError::new(
+                    ErrorCode::ExplorerNotFound,
+                    "explorer.exe not found in Windows directory.",
+                )
+            })?;
+            let canonical = std::fs::canonicalize(target)
+                .map(|p| strip_windows_verbatim_prefix(&p))
+                .unwrap_or_else(|_| target.to_path_buf());
+            let display_path = canonical.to_string_lossy().replace('"', "");
+            std::process::Command::new(explorer)
+                .raw_arg(format!("/select,\"{display_path}\""))
+                .spawn()
+                .map_err(|e| {
+                    ApiError::new(
+                        ErrorCode::FailedOpenBrowser,
+                        format!("Failed to open Explorer: {e}"),
+                    )
+                    .with_param("details", e.to_string())
+                })?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Reveal in Explorer task failed: {e}")))?
 }
 
 #[tauri::command]
-pub(crate) async fn check_app_update(app: AppHandle) -> Result<Option<AppUpdateInfo>, String> {
+pub(crate) async fn check_app_update(app: AppHandle) -> CoreResult<Option<AppUpdateInfo>> {
     let updater = app
         .updater_builder()
         .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|e| format!("Failed initializing updater: {e}"))?;
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::UpdaterInitFailed,
+                format!("Failed initializing updater: {e}"),
+            )
+            .with_param("details", e.to_string())
+        })?;
 
-    let update = updater
-        .check()
-        .await
-        .map_err(|e| format!("Failed checking for updates: {e}"))?;
+    let update = updater.check().await.map_err(|e| {
+        ApiError::new(
+            ErrorCode::UpdaterCheckFailed,
+            format!("Failed checking for updates: {e}"),
+        )
+        .with_param("details", e.to_string())
+    })?;
 
     Ok(update.map(|u| AppUpdateInfo {
         version: u.version,
@@ -870,12 +1039,15 @@ pub(crate) async fn check_app_update(app: AppHandle) -> Result<Option<AppUpdateI
 pub(crate) async fn install_app_update(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> CoreResult<()> {
     let Some(_busy) = state
         .process_guard
         .try_enter_busy_for(OperationKind::AppUpdate)
     else {
-        return Err("Another build or image operation is currently running.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::AnotherBuildRunning,
+            "Another build or image operation is currently running.",
+        ));
     };
 
     let workspace_dir = state
@@ -883,12 +1055,15 @@ pub(crate) async fn install_app_update(
         .lock()
         .map(|s| PathBuf::from(&s.workspace_dir))
         .unwrap_or_else(|_| default_workspace_dir());
-    let (ws, ws_corrupted) = read_workspace_state_status(&workspace_dir);
+    let (ws, ws_corrupted) =
+        tokio::task::spawn_blocking(move || read_workspace_state_status(&workspace_dir))
+            .await
+            .map_err(|e| ApiError::unknown(format!("Workspace state task failed: {e}")))?;
     if ws_corrupted || !ws.active_mounts.is_empty() || !ws.loaded_hives.is_empty() {
-        return Err(
-            "Cannot install application update while mounts or registry hives are active. Run workspace recovery first."
-                .to_string(),
-        );
+        return Err(ApiError::new(
+            ErrorCode::CannotUpdateDirtyWorkspace,
+            "Cannot install application update while mounts or registry hives are active. Run workspace recovery first.",
+        ));
     }
 
     log_and_emit(&state, &app, "info", "Checking for application updates...");
@@ -896,13 +1071,30 @@ pub(crate) async fn install_app_update(
         .updater_builder()
         .timeout(Duration::from_secs(30))
         .build()
-        .map_err(|e| format!("Failed initializing updater: {e}"))?;
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::UpdaterInitFailed,
+                format!("Failed initializing updater: {e}"),
+            )
+            .with_param("details", e.to_string())
+        })?;
 
     let update = updater
         .check()
         .await
-        .map_err(|e| format!("Failed checking for updates: {e}"))?
-        .ok_or_else(|| "No application update is currently available.".to_string())?;
+        .map_err(|e| {
+            ApiError::new(
+                ErrorCode::UpdaterCheckFailed,
+                format!("Failed checking for updates: {e}"),
+            )
+            .with_param("details", e.to_string())
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                ErrorCode::NoAppUpdateAvailable,
+                "No application update is currently available.",
+            )
+        })?;
 
     log_and_emit(
         &state,
@@ -986,7 +1178,7 @@ pub(crate) async fn install_app_update(
             },
         )
         .await
-        .map_err(|e| format!("Failed downloading or installing update: {e}"))?;
+        .map_err(|e| ApiError::unknown(format!("Failed downloading or installing update: {e}")))?;
 
     drop(_busy);
     log_and_emit(
@@ -1001,15 +1193,15 @@ pub(crate) async fn install_app_update(
 #[tauri::command]
 pub(crate) async fn get_workspace_storage_stats(
     state: State<'_, AppState>,
-) -> Result<WorkspaceStorageStats, String> {
+) -> CoreResult<WorkspaceStorageStats> {
     let workspace_dir = state
         .settings
         .lock()
         .map(|s| PathBuf::from(&s.workspace_dir))
-        .map_err(|_| "Settings lock poisoned".to_string())?;
+        .map_err(|_| settings_poison_err())?;
     tokio::task::spawn_blocking(move || compute_workspace_storage_stats(&workspace_dir))
         .await
-        .map_err(|e| format!("Storage stats task failed: {e}"))
+        .map_err(|e| ApiError::unknown(format!("Storage stats task failed: {e}")))
 }
 
 #[tauri::command]
@@ -1017,20 +1209,21 @@ pub(crate) async fn clear_workspace_storage(
     app: AppHandle,
     state: State<'_, AppState>,
     target: String,
-) -> Result<WorkspaceStorageStats, String> {
+) -> CoreResult<WorkspaceStorageStats> {
     let Some(_busy) = state
         .process_guard
         .try_enter_busy_for(OperationKind::StorageClear)
     else {
-        return Err(
-            "Cannot clear workspace cache while an image operation is running.".to_string(),
-        );
+        return Err(ApiError::new(
+            ErrorCode::CannotClearCacheWhileBusy,
+            "Cannot clear workspace cache while an image operation is running.",
+        ));
     };
     let workspace_dir = state
         .settings
         .lock()
         .map(|s| PathBuf::from(&s.workspace_dir))
-        .map_err(|_| "Settings lock poisoned".to_string())?;
+        .map_err(|_| settings_poison_err())?;
     let target_trimmed = target.trim().to_string();
     let cache_write_guard = if target_trimmed == "cache" {
         Some(Arc::clone(&state.winget_index_lock).write_owned().await)
@@ -1039,14 +1232,14 @@ pub(crate) async fn clear_workspace_storage(
     };
     let ws_clone = workspace_dir.clone();
     let (freed, stats) =
-        tokio::task::spawn_blocking(move || -> Result<(u64, WorkspaceStorageStats), String> {
+        tokio::task::spawn_blocking(move || -> CoreResult<(u64, WorkspaceStorageStats)> {
             let _hold = cache_write_guard;
             let freed = core_clear_workspace_storage(&ws_clone, &target_trimmed)?;
             let stats = compute_workspace_storage_stats(&ws_clone);
             Ok((freed, stats))
         })
         .await
-        .map_err(|e| format!("Storage clear task failed: {e}"))??;
+        .map_err(|e| ApiError::unknown(format!("Storage clear task failed: {e}")))??;
     log_and_emit(
         &state,
         &app,
@@ -1061,12 +1254,12 @@ pub(crate) async fn start_build(
     app: AppHandle,
     state: State<'_, AppState>,
     config: BuildConfig,
-) -> Result<String, String> {
+) -> CoreResult<String> {
     crate::pipeline::run_build_pipeline(app, state, config).await
 }
 
 #[tauri::command]
-pub(crate) async fn cancel_build(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub(crate) async fn cancel_build(app: AppHandle, state: State<'_, AppState>) -> CoreResult<()> {
     log_and_emit(
         &state,
         &app,
@@ -1089,10 +1282,10 @@ pub(crate) async fn cancel_build(app: AppHandle, state: State<'_, AppState>) -> 
             "error",
             "Timed out waiting for active operation to stop cleanly.",
         );
-        return Err(
-            "Timed out waiting for active operation to stop; retry cancellation or workspace recovery."
-                .to_string(),
-        );
+        return Err(ApiError::new(
+            ErrorCode::CancelTimeout,
+            "Timed out waiting for active operation to stop; retry cancellation or workspace recovery.",
+        ));
     }
 
     let workspace_dir = state
@@ -1100,7 +1293,10 @@ pub(crate) async fn cancel_build(app: AppHandle, state: State<'_, AppState>) -> 
         .lock()
         .map(|s| PathBuf::from(&s.workspace_dir))
         .unwrap_or_else(|_| default_workspace_dir());
-    let (ws, ws_corrupted) = read_workspace_state_status(&workspace_dir);
+    let (ws, ws_corrupted) =
+        tokio::task::spawn_blocking(move || read_workspace_state_status(&workspace_dir))
+            .await
+            .map_err(|e| ApiError::unknown(format!("Workspace state task failed: {e}")))?;
     if ws_corrupted || !ws.active_mounts.is_empty() || !ws.loaded_hives.is_empty() {
         recover_workspace(app, state).await?;
     }
@@ -1111,12 +1307,15 @@ pub(crate) async fn cancel_build(app: AppHandle, state: State<'_, AppState>) -> 
 pub(crate) async fn recover_workspace(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<String, String> {
+) -> CoreResult<String> {
     let Some(_busy) = state
         .process_guard
         .try_enter_busy_for(OperationKind::Recovery)
     else {
-        return Err("Cannot recover workspace while an image operation is running.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::CannotRecoverWhileBusy,
+            "Cannot recover workspace while an image operation is running.",
+        ));
     };
 
     let workspace_dir = state
@@ -1125,10 +1324,14 @@ pub(crate) async fn recover_workspace(
         .map(|s| PathBuf::from(&s.workspace_dir))
         .unwrap_or_else(|_| default_workspace_dir());
 
-    let dism_path = find_dism()
-        .path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("dism.exe"));
+    let dism_path = tokio::task::spawn_blocking(|| {
+        find_dism()
+            .path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("dism.exe"))
+    })
+    .await
+    .map_err(|e| ApiError::unknown(format!("Tool lookup task failed: {e}")))?;
 
     log_and_emit(
         &state,
@@ -1153,7 +1356,7 @@ pub(crate) async fn recover_workspace(
 pub(crate) async fn force_cancel_and_close(
     app: AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> CoreResult<()> {
     log_and_emit(
         &state,
         &app,
@@ -1174,7 +1377,10 @@ pub(crate) async fn force_cancel_and_close(
             .lock()
             .map(|s| PathBuf::from(&s.workspace_dir))
             .unwrap_or_else(|_| default_workspace_dir());
-        let (ws, ws_corrupted) = read_workspace_state_status(&workspace_dir);
+        let (ws, ws_corrupted) =
+            tokio::task::spawn_blocking(move || read_workspace_state_status(&workspace_dir))
+                .await
+                .map_err(|e| ApiError::unknown(format!("Workspace state task failed: {e}")))?;
         if ws_corrupted || !ws.active_mounts.is_empty() || !ws.loaded_hives.is_empty() {
             let _ = recover_workspace(app.clone(), state).await;
         }

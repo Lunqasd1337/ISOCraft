@@ -21,8 +21,9 @@ import {
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal } from "../FluentMotion";
 import { prefersReducedMotion } from "../../utils/motion";
-import { localizeBackendError, localizeRegMessage } from "../../utils/backendErrors";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import type {
+  BackendErrorValue,
   RegFilePreview,
   RegQueueItem,
   RegistryQueueState,
@@ -43,7 +44,7 @@ export function RegistryScreen({
 }: RegistryScreenProps) {
   const { t } = useTranslation();
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevTopsRef = useRef<Map<string, number>>(new Map());
 
@@ -57,7 +58,7 @@ export function RegistryScreen({
         filters: [{ name: t("dialogs.registryFiles"), extensions: ["reg"] }],
       });
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
       return;
     }
     if (!Array.isArray(selected) || selected.length === 0) return;
@@ -75,7 +76,7 @@ export function RegistryScreen({
           preview,
         });
       } catch (err) {
-        setScanError(String(err));
+        setScanError(toBackendError(err));
       }
     }
 
@@ -248,7 +249,7 @@ export function RegistryScreen({
                 <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                 <span className="break-words">
                   {t("screens.registry.scanError", {
-                    error: localizeBackendError(scanError),
+                    error: localizeApiError(scanError),
                   })}
                 </span>
               </div>
@@ -422,7 +423,7 @@ export function RegistryScreen({
                             <li>{t("screens.registry.fileNotFound")}</li>
                           )}
                           {activeItem.preview.errors.map((err, i) => (
-                            <li key={i}>{localizeRegMessage(err)}</li>
+                            <li key={i}>{localizeApiError(err)}</li>
                           ))}
                         </ul>
                       </div>
@@ -439,7 +440,7 @@ export function RegistryScreen({
                         </div>
                         <ul className="list-disc pl-5 space-y-0.5 font-mono">
                           {activeItem.preview.warnings.map((w, i) => (
-                            <li key={i}>{localizeRegMessage(w)}</li>
+                            <li key={i}>{localizeApiError(w)}</li>
                           ))}
                         </ul>
                       </div>

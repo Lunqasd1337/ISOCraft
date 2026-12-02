@@ -1,4 +1,5 @@
 use crate::dism::run_dism_step;
+use crate::error::{ApiError, CoreResult, ErrorCode};
 use crate::fs_utils::{is_symlink_or_reparse, is_unc_or_device_path};
 use crate::process::ProcessGuard;
 use serde::{Deserialize, Serialize};
@@ -214,25 +215,35 @@ fn is_appx_package_file(path: &Path) -> bool {
 
 /// Validates that an `AddAppxRequest` references existing regular non-symlink package,
 /// dependency, and license files with expected extensions before DISM runs.
-pub fn validate_appx_request_paths(req: &AddAppxRequest) -> Result<(), String> {
+pub fn validate_appx_request_paths(req: &AddAppxRequest) -> CoreResult<()> {
     let pkg_raw = req.package_path.trim();
     if pkg_raw.is_empty() {
-        return Err("Appx package path cannot be empty.".to_string());
+        return Err(ApiError::new(
+            ErrorCode::AppxPathEmpty,
+            "Appx package path cannot be empty.",
+        ));
     }
     let pkg_path = Path::new(pkg_raw);
     if is_unc_or_device_path(pkg_path) {
-        return Err(format!(
-            "UNC network or device paths are not allowed for '{}'.",
-            pkg_path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::UncPathNotAllowed,
+            format!("UNC network or device paths are not allowed for '{pkg_raw}'."),
+        )
+        .with_param("path", pkg_raw));
     }
-    let pkg_meta = fs::symlink_metadata(pkg_path)
-        .map_err(|_| format!("Appx package file does not exist: '{}'", pkg_path.display()))?;
+    let pkg_meta = fs::symlink_metadata(pkg_path).map_err(|_| {
+        ApiError::new(
+            ErrorCode::AppxPackageNotFound,
+            format!("Appx package file does not exist: '{pkg_raw}'"),
+        )
+        .with_param("path", pkg_raw)
+    })?;
     if is_symlink_or_reparse(&pkg_meta) || !pkg_meta.is_file() || !is_appx_package_file(pkg_path) {
-        return Err(format!(
-            "Invalid Appx/MSIX package file: '{}'",
-            pkg_path.display()
-        ));
+        return Err(ApiError::new(
+            ErrorCode::AppxPackageInvalid,
+            format!("Invalid Appx/MSIX package file: '{pkg_raw}'"),
+        )
+        .with_param("path", pkg_raw));
     }
 
     for dep in &req.dependency_paths {
@@ -242,25 +253,28 @@ pub fn validate_appx_request_paths(req: &AddAppxRequest) -> Result<(), String> {
         }
         let dep_path = Path::new(dep_trimmed);
         if is_unc_or_device_path(dep_path) {
-            return Err(format!(
-                "UNC network or device paths are not allowed for '{}'.",
-                dep_path.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::UncPathNotAllowed,
+                format!("UNC network or device paths are not allowed for '{dep_trimmed}'."),
+            )
+            .with_param("path", dep_trimmed));
         }
         let dep_meta = fs::symlink_metadata(dep_path).map_err(|_| {
-            format!(
-                "Appx dependency file does not exist: '{}'",
-                dep_path.display()
+            ApiError::new(
+                ErrorCode::AppxDependencyNotFound,
+                format!("Appx dependency file does not exist: '{dep_trimmed}'"),
             )
+            .with_param("path", dep_trimmed)
         })?;
         if is_symlink_or_reparse(&dep_meta)
             || !dep_meta.is_file()
             || !is_appx_package_file(dep_path)
         {
-            return Err(format!(
-                "Invalid Appx dependency file: '{}'",
-                dep_path.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::AppxDependencyInvalid,
+                format!("Invalid Appx dependency file: '{dep_trimmed}'"),
+            )
+            .with_param("path", dep_trimmed));
         }
     }
 
@@ -273,23 +287,30 @@ pub fn validate_appx_request_paths(req: &AddAppxRequest) -> Result<(), String> {
     {
         let lic_path = Path::new(lic);
         if is_unc_or_device_path(lic_path) {
-            return Err(format!(
-                "UNC network or device paths are not allowed for '{}'.",
-                lic_path.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::UncPathNotAllowed,
+                format!("UNC network or device paths are not allowed for '{lic}'."),
+            )
+            .with_param("path", lic));
         }
-        let lic_meta = fs::symlink_metadata(lic_path)
-            .map_err(|_| format!("Appx license file does not exist: '{}'", lic_path.display()))?;
+        let lic_meta = fs::symlink_metadata(lic_path).map_err(|_| {
+            ApiError::new(
+                ErrorCode::AppxLicenseNotFound,
+                format!("Appx license file does not exist: '{lic}'"),
+            )
+            .with_param("path", lic)
+        })?;
         let is_xml = lic_path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("xml"))
             .unwrap_or(false);
         if is_symlink_or_reparse(&lic_meta) || !lic_meta.is_file() || !is_xml {
-            return Err(format!(
-                "Invalid Appx XML license file: '{}'",
-                lic_path.display()
-            ));
+            return Err(ApiError::new(
+                ErrorCode::AppxLicenseInvalid,
+                format!("Invalid Appx XML license file: '{lic}'"),
+            )
+            .with_param("path", lic));
         }
     }
 
@@ -382,7 +403,7 @@ pub async fn remove_provisioned_appx<F>(
     package_name: &str,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -406,7 +427,7 @@ pub async fn add_provisioned_appx<F>(
     req: &AddAppxRequest,
     guard: Option<&ProcessGuard>,
     mut on_log: F,
-) -> Result<(), String>
+) -> CoreResult<()>
 where
     F: FnMut(&str) + Send,
 {
@@ -673,10 +694,9 @@ mod tests {
             region_all: true,
             stub_option: StubOption::None,
         };
-        assert!(
-            validate_appx_request_paths(&unc_lic_req)
-                .unwrap_err()
-                .contains("UNC")
+        assert_eq!(
+            validate_appx_request_paths(&unc_lic_req).unwrap_err().code,
+            ErrorCode::UncPathNotAllowed
         );
 
         let _ = fs::remove_dir_all(&dir);

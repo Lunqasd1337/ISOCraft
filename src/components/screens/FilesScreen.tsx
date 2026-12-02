@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
-import { localizeBackendError } from "../../utils/backendErrors";
+import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import {
   INSTALL_PRESETS,
   ISO_PRESETS,
@@ -23,6 +23,7 @@ import {
   validateDestinationClient,
 } from "../../utils/destinationValidation";
 import type {
+  BackendErrorValue,
   ConflictPolicy,
   FileQueueItem,
   FileScanResult,
@@ -46,7 +47,7 @@ export function FilesScreen({
   onChangeFilesQueue,
 }: FilesScreenProps) {
   const { t } = useTranslation();
-  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
 
   const scanAndAddPaths = async (paths: string[]) => {
     if (isBuilding) return;
@@ -71,7 +72,7 @@ export function FilesScreen({
           conflictPolicy: "overwrite",
         });
       } catch (err) {
-        setScanError(String(err));
+        setScanError(toBackendError(err));
       }
     }
 
@@ -92,7 +93,7 @@ export function FilesScreen({
         await scanAndAddPaths(selected);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -107,7 +108,7 @@ export function FilesScreen({
         await scanAndAddPaths([selected]);
       }
     } catch (err) {
-      setScanError(String(err));
+      setScanError(toBackendError(err));
     }
   };
 
@@ -183,7 +184,7 @@ export function FilesScreen({
                 <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
                 <span className="break-words">
                   {t("screens.files.scanError", {
-                    error: localizeBackendError(scanError),
+                    error: localizeApiError(scanError),
                   })}
                 </span>
               </div>
