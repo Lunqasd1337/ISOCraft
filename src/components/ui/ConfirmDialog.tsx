@@ -12,6 +12,7 @@ interface ConfirmDialogProps {
   icon?: LucideIcon;
   tone?: "warning" | "danger";
   locked?: boolean;
+  animateConfirmClose?: boolean;
   confirmDisabled?: boolean;
   cancelDisabled?: boolean;
   maxWidthClass?: string;
@@ -29,6 +30,7 @@ export function ConfirmDialog({
   icon: Icon = AlertTriangle,
   tone = "warning",
   locked = false,
+  animateConfirmClose = true,
   confirmDisabled = false,
   cancelDisabled = false,
   maxWidthClass = "max-w-[440px]",
@@ -85,7 +87,13 @@ export function ConfirmDialog({
           variant={confirmVariant}
           size="sm"
           disabled={confirmDisabled || locked}
-          onClick={onConfirm}
+          onClick={() => {
+            if (animateConfirmClose) {
+              requestClose({ afterClose: onConfirm });
+            } else {
+              onConfirm();
+            }
+          }}
         >
           {confirmLabel}
         </FluentButton>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { SectionId } from "../types/studio";
+import { prefersReducedMotion } from "../utils/motion";
 import { SidebarCategoryIcon } from "./SidebarIcons";
 
 interface SidebarProps {
@@ -47,13 +48,13 @@ export function Sidebar({ activeSection, onSelectSection, badges = {} }: Sidebar
   const [hoverRect, setHoverRect] = useState<IndicatorRect>({ top: 0, height: 0 });
   const [hoverVisible, setHoverVisible] = useState(false);
   const [hoverCanSlide, setHoverCanSlide] = useState(false);
-  const [hoveredId, setHoveredId] = useState<SectionId | null>(null);
   const hoverVisibleRef = useRef(false);
   const hoveredIdRef = useRef<SectionId | null>(null);
   const pointerInsideRef = useRef(false);
   const lastIconAnimAtRef = useRef<Partial<Record<SectionId, number>>>({});
 
   const triggerIconAnimation = useCallback((id: SectionId) => {
+    if (prefersReducedMotion()) return;
     const now = performance.now();
     const prev = lastIconAnimAtRef.current[id] ?? 0;
     if (now - prev < 420) return;
@@ -120,7 +121,6 @@ export function Sidebar({ activeSection, onSelectSection, badges = {} }: Sidebar
       if (!rect) return;
       const changedTarget = hoveredIdRef.current !== id;
       hoveredIdRef.current = id;
-      setHoveredId(id);
       if (changedTarget) {
         triggerIconAnimation(id);
       }
@@ -139,7 +139,6 @@ export function Sidebar({ activeSection, onSelectSection, badges = {} }: Sidebar
 
   const hideHover = useCallback(() => {
     hoveredIdRef.current = null;
-    setHoveredId(null);
     hoverVisibleRef.current = false;
     setHoverVisible(false);
     setHoverCanSlide(false);
@@ -216,6 +215,7 @@ export function Sidebar({ activeSection, onSelectSection, badges = {} }: Sidebar
                   buttonRefs.current[item.id] = el;
                 }}
                 type="button"
+                aria-current={active ? "page" : undefined}
                 onClick={() => handleItemClick(item.id)}
                 onMouseEnter={() => showHoverFor(item.id)}
                 onFocus={(e) => {
@@ -232,7 +232,6 @@ export function Sidebar({ activeSection, onSelectSection, badges = {} }: Sidebar
                 <span className="flex items-center gap-3 min-w-0">
                   <SidebarCategoryIcon
                     id={item.id}
-                    isHovered={hoveredId === item.id}
                     playTick={tick}
                     className={`w-[18px] h-[18px] shrink-0 transition-colors duration-150 ${
                       active ? "text-accent" : "text-text-secondary group-hover:text-text-primary"
@@ -242,7 +241,7 @@ export function Sidebar({ activeSection, onSelectSection, badges = {} }: Sidebar
                 </span>
                 {badge && (
                   <span
-                    className={`px-1.5 py-0.5 text-[11px] font-medium rounded shrink-0 transition-all duration-150 ${
+                    className={`px-1.5 py-0.5 text-[11px] font-medium rounded shrink-0 transition-colors duration-150 ${
                       item.id === "build" && !active
                         ? "bg-accent text-accent-fg font-semibold"
                         : item.id === "build" && active

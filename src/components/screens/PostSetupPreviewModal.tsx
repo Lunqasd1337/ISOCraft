@@ -188,7 +188,7 @@ export function PostSetupPreviewModal({
           type="button"
           onClick={requestClose}
           aria-label={t("modals.closeAria")}
-          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.95] shrink-0"
+          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:active:scale-100 shrink-0"
         >
           <X className="w-4 h-4" strokeWidth={1.75} />
         </button>
@@ -216,6 +216,7 @@ export function PostSetupPreviewModal({
                 <FluentSegmentedControl<PreviewTabId>
                   value={currentTab?.value ?? tabs[0].value}
                   onChange={handleTabChange}
+                  ariaLabel={t("screens.postSetup.previewModal.title")}
                   variant="accent"
                   size="sm"
                   options={tabs.map((tb) => ({
@@ -228,7 +229,7 @@ export function PostSetupPreviewModal({
                 <button
                   type="button"
                   onClick={() => void handleCopy()}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] shrink-0"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100 shrink-0"
                 >
                   {copied ? (
                     <Check

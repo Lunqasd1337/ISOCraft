@@ -16,7 +16,7 @@ import {
   resolveInitialLanguage,
 } from "../i18n";
 import { toBackendError } from "../utils/backendErrors";
-import { prefersReducedMotion } from "../utils/motion";
+import { MOTION_DURATION_MS, prefersReducedMotion } from "../utils/motion";
 import type {
   AppLanguage,
   AppSettings,
@@ -87,7 +87,7 @@ export function StudioSettingsProvider({ children }: { children: ReactNode }) {
       themeTransitionTimerRef.current = window.setTimeout(() => {
         themeTransitionTimerRef.current = null;
         root.classList.remove("theme-transitioning");
-      }, 200);
+      }, MOTION_DURATION_MS.themeTransition);
     }
 
     root.classList.toggle("dark", shouldDark);

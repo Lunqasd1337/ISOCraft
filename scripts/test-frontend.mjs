@@ -45,6 +45,7 @@ async function loadFrontendModules() {
         export * as virtualList from "./src/hooks/useVariableVirtualList";
         export * as buildProgressStore from "./src/stores/buildProgressStore";
         export * as appUpdaterStore from "./src/stores/appUpdaterStore";
+        export * as motion from "./src/utils/motion";
         export { default as i18n } from "./src/i18n";
       `,
       resolveDir: rootDir,
@@ -120,6 +121,7 @@ const {
   virtualList,
   buildProgressStore,
   appUpdaterStore,
+  motion,
   i18n,
 } = mod;
 
@@ -1428,6 +1430,69 @@ test("Phase 5 utility edge cases (formatBytes, win11Version, driverCategories, d
   const idA = idUtils.makeItemId("seed");
   const idB = idUtils.makeItemId("seed");
   assert.ok(idA.length > 0 && idB.length > 0 && idA !== idB);
+});
+
+function walkSourceFiles(dirPath) {
+  const out = [];
+  for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkSourceFiles(full));
+    } else if (/\.(ts|tsx|css)$/.test(entry.name)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+test("Phase 6 CSS contrast, motion tokens, reduced-motion, and frontend invariants", () => {
+  const cssPath = path.join(rootDir, "src", "index.css");
+  const css = fs.readFileSync(cssPath, "utf8");
+
+  // Danger foreground contrast tokens
+  assert.match(css, /--color-status-danger-fg:\s*rgb\(var\(--status-danger-fg-rgb\)\)/);
+  assert.match(css, /:root\s*\{[\s\S]*--status-danger-fg-rgb:\s*255\s+255\s+255;/);
+  assert.match(css, /html\.dark\s*\{[\s\S]*--status-danger-fg-rgb:\s*0\s+0\s+0;/);
+
+  // Motion tokens synchronized with MOTION_DURATION_MS
+  const d = motion.MOTION_DURATION_MS;
+  assert.match(css, new RegExp(`--motion-duration-modal-exit:\\s*${d.modalExit}ms;`));
+  assert.match(css, new RegExp(`--motion-duration-drawer-close:\\s*${d.drawerClose}ms;`));
+  assert.match(css, new RegExp(`--motion-duration-menu-exit:\\s*${d.menuExit}ms;`));
+  assert.match(css, new RegExp(`--motion-duration-normal:\\s*${d.flipReorder}ms;`));
+  assert.match(css, new RegExp(`--motion-duration-theme:\\s*${d.themeTransition}ms;`));
+  assert.match(css, new RegExp(`--motion-duration-spin:\\s*${d.spin}ms;`));
+
+  // Keyframes end with transform: none to avoid stuck stacking contexts
+  for (const kf of ["fluent-modal-enter", "fluent-menu-enter", "fluent-item-enter"]) {
+    const match = css.match(new RegExp(`@keyframes\\s+${kf}\\s*\\{[\\s\\S]*?to\\s*\\{([^}]*)\\}`));
+    assert.ok(match, `Missing keyframe ${kf}`);
+    assert.match(match[1], /transform:\s*none;/, `${kf} must end with transform: none`);
+  }
+
+  // No global theme-transitioning * selector, no will-change, no stroke-dashoffset
+  assert.ok(!/html\.theme-transitioning\s*\*/.test(css), "html.theme-transitioning * must not exist");
+  assert.ok(!css.includes("will-change:"), "Permanent will-change must not exist in index.css");
+  assert.ok(!css.includes("stroke-dashoffset"), "Non-composited stroke-dashoffset must not exist");
+
+  // Reduced motion block suppresses .animate-spin and resets delays
+  const rmIdx = css.indexOf("@media (prefers-reduced-motion: reduce)");
+  assert.ok(rmIdx !== -1, "Missing prefers-reduced-motion block");
+  const rmBlock = css.slice(rmIdx);
+  assert.ok(rmBlock.includes(".animate-spin"), "prefers-reduced-motion must suppress .animate-spin");
+  assert.ok(rmBlock.includes("transition-delay: 0ms !important"), "prefers-reduced-motion must reset transition-delay");
+  assert.ok(rmBlock.includes("animation-delay: 0ms !important"), "prefers-reduced-motion must reset animation-delay");
+
+  // Across all src/ files: no transition-all, no bg-status-danger text-white, no onAnimationIteration
+  const srcFiles = walkSourceFiles(path.join(rootDir, "src"));
+  assert.ok(srcFiles.length > 0);
+  for (const file of srcFiles) {
+    const rel = path.relative(rootDir, file);
+    const content = fs.readFileSync(file, "utf8");
+    assert.ok(!content.includes("transition-all"), `Unexpected transition-all in ${rel}`);
+    assert.ok(!/bg-status-danger[^\n"]*text-white/.test(content), `Unexpected bg-status-danger text-white in ${rel}`);
+    assert.ok(!content.includes("onAnimationIteration"), `Unexpected onAnimationIteration in ${rel}`);
+  }
 });
 
 console.log(`Frontend unit tests passed: ${passed} suites.`);

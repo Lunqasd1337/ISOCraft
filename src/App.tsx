@@ -381,7 +381,7 @@ function AppShell({
         onOpenSettings={() => setIsSettingsOpen(true)}
       />
 
-      <div className="flex flex-1 min-h-0">
+      <div className="relative flex flex-1 min-h-0">
         <Sidebar
           activeSection={activeSection}
           onSelectSection={onNavigate}
@@ -421,7 +421,7 @@ function AppShell({
                     type="button"
                     onClick={handleRecover}
                     disabled={isGlobalBusy}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-semibold bg-surface text-text-primary border border-border-subtle hover:bg-subtle transition-all duration-150 active:scale-[0.98] disabled:opacity-60 disabled:active:scale-100 shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-semibold bg-surface text-text-primary border border-border-subtle hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-60 disabled:active:scale-100 shrink-0"
                   >
                     <RefreshCw
                       className={`w-3.5 h-3.5 ${recovering ? "animate-spin" : ""}`}
@@ -447,12 +447,12 @@ function AppShell({
             </MainScrollProvider>
           </div>
         </main>
-      </div>
 
-      <LogDrawer
-        isOpen={isLogOpen}
-        onClose={() => setIsLogOpen(false)}
-      />
+        <LogDrawer
+          isOpen={isLogOpen}
+          onClose={() => setIsLogOpen(false)}
+        />
+      </div>
 
       <StatusBar
         activeSection={activeSection}

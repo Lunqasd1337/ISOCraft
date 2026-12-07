@@ -9,6 +9,7 @@ import {
   type MutableRefObject,
   type ReactNode,
 } from "react";
+import { MOTION_DURATION_MS, prefersReducedMotion } from "../utils/motion";
 
 const FALLBACK_READY_REF: MutableRefObject<boolean> = { current: true };
 const ScreenRevealReadyContext =
@@ -116,11 +117,11 @@ interface FluentSegmentedControlProps<T extends string> {
   options: readonly SegmentedOption<T>[];
   value: T;
   onChange: (value: T) => void;
+  ariaLabel: string;
   variant?: "accent" | "surface";
   size?: "xs" | "sm" | "md";
   fullWidth?: boolean;
   disabled?: boolean;
-  ariaLabel?: string;
   className?: string;
 }
 
@@ -133,25 +134,27 @@ export function FluentSegmentedControl<T extends string>({
   options,
   value,
   onChange,
+  ariaLabel,
   variant = "accent",
   size = "sm",
   fullWidth = false,
   disabled = false,
-  ariaLabel,
   className = "",
 }: FluentSegmentedControlProps<T>) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const pillRef = useRef<HTMLSpanElement | null>(null);
   const buttonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const prevValueRef = useRef<T>(value);
+  const prevRectRef = useRef<PillRect | null>(null);
+  const pendingFlipFromRef = useRef<PillRect | null>(null);
 
   const [pillRect, setPillRect] = useState<PillRect | null>(null);
-  const [animated, setAnimated] = useState(false);
 
   const labelsKey = options
     .map((o) => `${o.value}:${o.label}`)
     .join("|");
 
-  const measureActive = () => {
+  const measureActive = (): PillRect | null => {
     const btn = buttonRefs.current[value];
     if (!btn || btn.offsetWidth === 0) return null;
     return {
@@ -161,12 +164,16 @@ export function FluentSegmentedControl<T extends string>({
   };
 
   useLayoutEffect(() => {
-    if (prevValueRef.current !== value) {
+    const valueChanged = prevValueRef.current !== value;
+    if (valueChanged) {
       prevValueRef.current = value;
-      setAnimated(true);
+      if (!prefersReducedMotion() && prevRectRef.current) {
+        pendingFlipFromRef.current = prevRectRef.current;
+      }
     }
     const next = measureActive();
     if (next) {
+      prevRectRef.current = next;
       setPillRect((prev) =>
         prev && prev.left === next.left && prev.width === next.width
           ? prev
@@ -175,6 +182,62 @@ export function FluentSegmentedControl<T extends string>({
     }
   }, [value, fullWidth, labelsKey]);
 
+  useLayoutEffect(() => {
+    const from = pendingFlipFromRef.current;
+    const pill = pillRef.current;
+    if (!from || !pill || !pillRect || prefersReducedMotion()) {
+      pendingFlipFromRef.current = null;
+      return;
+    }
+    pendingFlipFromRef.current = null;
+
+    if (
+      Math.abs(from.left - pillRect.left) < 0.5 &&
+      Math.abs(from.width - pillRect.width) < 0.5
+    ) {
+      return;
+    }
+
+    const scaleX = pillRect.width > 0 ? from.width / pillRect.width : 1;
+    pill.style.transition = "none";
+    pill.style.transform = `translate3d(${from.left}px, 0, 0) scaleX(${scaleX})`;
+
+    void pill.offsetWidth;
+
+    let cleaned = false;
+    let safetyTimer: number | null = null;
+
+    const clearStyles = () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (safetyTimer !== null) {
+        window.clearTimeout(safetyTimer);
+        safetyTimer = null;
+      }
+      pill.removeEventListener("transitionend", onEnd);
+      pill.style.transition = "";
+    };
+
+    const onEnd = (ev: TransitionEvent) => {
+      if (ev.target !== pill || ev.propertyName !== "transform") return;
+      clearStyles();
+    };
+
+    pill.addEventListener("transitionend", onEnd);
+    safetyTimer = window.setTimeout(
+      clearStyles,
+      MOTION_DURATION_MS.flipReorder + 80
+    );
+
+    pill.style.transition =
+      "transform var(--motion-duration-normal) var(--motion-ease-standard)";
+    pill.style.transform = `translate3d(${pillRect.left}px, 0, 0) scaleX(1)`;
+
+    return () => {
+      clearStyles();
+    };
+  }, [pillRect]);
+
   useEffect(() => {
     const container = containerRef.current;
     if (!container || typeof ResizeObserver === "undefined") return;
@@ -182,6 +245,7 @@ export function FluentSegmentedControl<T extends string>({
     const observer = new ResizeObserver(() => {
       const next = measureActive();
       if (next) {
+        prevRectRef.current = next;
         setPillRect((prev) =>
           prev && prev.left === next.left && prev.width === next.width
             ? prev
@@ -227,10 +291,9 @@ export function FluentSegmentedControl<T extends string>({
     >
       {pillRect && (
         <span
+          ref={pillRef}
           aria-hidden="true"
-          className={`pointer-events-none absolute top-0.5 bottom-0.5 left-0 z-0 rounded-[4px] ${pillColors} ${
-            animated ? "segmented-pill-animated" : "segmented-pill"
-          }`}
+          className={`pointer-events-none absolute top-0.5 bottom-0.5 left-0 z-0 origin-left rounded-[4px] ${pillColors}`}
           style={{
             transform: `translate3d(${pillRect.left}px, 0, 0)`,
             width: `${pillRect.width}px`,

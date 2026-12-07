@@ -354,6 +354,7 @@ export function FilesScreen({
                         <FluentSegmentedControl
                           value={item.target}
                           disabled={isBuilding}
+                          ariaLabel={t("screens.files.targetAriaLabel")}
                           onChange={(nextTarget) =>
                             handleTargetChange(item, nextTarget)
                           }
@@ -385,6 +386,7 @@ export function FilesScreen({
                         <FluentSegmentedControl<ConflictPolicy>
                           value={item.conflictPolicy}
                           disabled={isBuilding}
+                          ariaLabel={t("screens.files.conflictLabel")}
                           onChange={(pol) =>
                             updateItem(item.id, { conflictPolicy: pol })
                           }
@@ -412,7 +414,7 @@ export function FilesScreen({
                         <span className="text-[12px] text-text-secondary shrink-0">
                           {t("screens.files.destLabel")}:
                         </span>
-                        <div className="flex-1 flex items-center rounded-md bg-canvas border border-border-subtle transition-colors duration-150 focus-within:border-accent overflow-hidden">
+                        <div className="flex-1 flex items-center rounded-md bg-canvas border border-border-subtle transition-colors duration-150 focus-within:border-accent focus-within:ring-2 focus-within:ring-accent/30 overflow-hidden">
                           <span className="px-2.5 py-1.5 bg-subtle border-r border-border-subtle text-[12px] font-mono text-text-secondary shrink-0">
                             {prefix}
                           </span>
@@ -420,6 +422,7 @@ export function FilesScreen({
                             type="text"
                             disabled={isBuilding}
                             value={item.destinationPath}
+                            aria-label={t("screens.files.destLabel")}
                             onChange={(e) =>
                               updateItem(item.id, {
                                 destinationPath: e.target.value,
@@ -444,7 +447,7 @@ export function FilesScreen({
                             onClick={() =>
                               updateItem(item.id, { destinationPath: preset })
                             }
-                            className="px-2 py-0.5 rounded text-[11px] font-mono bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+                            className="px-2 py-0.5 rounded text-[11px] font-mono bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
                           >
                             {preset}
                           </button>
@@ -455,7 +458,7 @@ export function FilesScreen({
                           onClick={() =>
                             updateItem(item.id, { destinationPath: "" })
                           }
-                          className="px-2 py-0.5 rounded text-[11px] bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+                          className="px-2 py-0.5 rounded text-[11px] bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
                         >
                           {t("screens.files.presetRoot")} ({prefix})
                         </button>
@@ -469,7 +472,7 @@ export function FilesScreen({
                       </div>
 
                       {validation.errorKey && (
-                        <FluentReveal className="flex items-center gap-2 px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px]">
+                        <div className="animate-fluent-item flex items-center gap-2 px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px]">
                           <AlertTriangle
                             className="w-4 h-4 shrink-0"
                             strokeWidth={1.75}
@@ -479,11 +482,11 @@ export function FilesScreen({
                               ? t("screens.files.invalidDestTraversal")
                               : t("screens.files.invalidDestProtected")}
                           </span>
-                        </FluentReveal>
+                        </div>
                       )}
 
                       {item.target === "isoRoot" && !canTargetIso && (
-                        <FluentReveal className="flex items-center gap-2 px-3 py-2 rounded-md bg-status-warning-bg text-status-warning text-[12px]">
+                        <div className="animate-fluent-item flex items-center gap-2 px-3 py-2 rounded-md bg-status-warning-bg text-status-warning text-[12px]">
                           <AlertTriangle
                             className="w-4 h-4 shrink-0"
                             strokeWidth={1.75}
@@ -491,7 +494,7 @@ export function FilesScreen({
                           <span>
                             {t("screens.files.isoRootSkippedWarning")}
                           </span>
-                        </FluentReveal>
+                        </div>
                       )}
                     </div>
                   </FluentReveal>

@@ -3,6 +3,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -135,6 +136,7 @@ export function ExportHostDriversModal({
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const destInputId = useId();
 
   const { isClosing, requestClose } = useAnimatedModalClose(onClose, {
     locked: exporting,
@@ -299,7 +301,7 @@ export function ExportHostDriversModal({
       if (!mountedRef.current) return;
       onExported(res, canInjectBootWim && autoSplitStorage);
       setExporting(false);
-      onClose();
+      requestClose({ force: true });
     } catch (err) {
       if (!mountedRef.current) return;
       setExportError(toBackendError(err));
@@ -357,7 +359,7 @@ export function ExportHostDriversModal({
           disabled={exporting}
           onClick={requestClose}
           aria-label={t("modals.closeAria")}
-          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0"
         >
           <X className="w-4 h-4" strokeWidth={1.75} />
         </button>
@@ -405,9 +407,10 @@ export function ExportHostDriversModal({
               <button
                 key={cat.id}
                 type="button"
+                aria-pressed={active}
                 disabled={loading || exporting}
                 onClick={() => setCategoryFilter(cat.id)}
-                className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium border transition-all duration-150 active:scale-[0.97] disabled:opacity-50 ${
+                className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium border transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:active:scale-100 ${
                   active
                     ? "bg-accent border-accent text-accent-fg"
                     : "bg-surface border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle"
@@ -513,11 +516,18 @@ export function ExportHostDriversModal({
                 </span>
               )}
             </div>
-            <div className="w-full h-1.5 rounded-full bg-subtle overflow-hidden">
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progressPct ?? undefined}
+              aria-label={t("screens.drivers.hostExportModal.progressAriaLabel")}
+              className="w-full h-1.5 rounded-full bg-subtle overflow-hidden"
+            >
               {progressPct !== null ? (
                 <div
-                  className="h-full bg-accent transition-[width] duration-200 ease-out"
-                  style={{ width: `${progressPct}%` }}
+                  className="h-full w-full origin-left bg-accent fluent-progress-fill"
+                  style={{ transform: `scaleX(${Math.min(1, Math.max(0, progressPct / 100))})` }}
                 />
               ) : (
                 <div className="h-full w-2/5 bg-accent animate-fluent-indeterminate rounded-full" />
@@ -539,15 +549,19 @@ export function ExportHostDriversModal({
         ) : (
           <>
             <div className="space-y-1.5">
-              <label className="block text-[12px] font-semibold text-text-primary">
+              <label
+                htmlFor={destInputId}
+                className="block text-[12px] font-semibold text-text-primary"
+              >
                 {t("screens.drivers.hostExportModal.destLabel")}
               </label>
               <div className="flex items-center gap-2">
                 <input
+                  id={destInputId}
                   type="text"
                   value={destinationDir}
                   onChange={(e) => setDestinationDir(e.target.value)}
-                  className="flex-1 px-3 py-1.5 rounded-md bg-surface border border-border-subtle text-[12px] font-mono text-text-primary focus:outline-none focus:border-accent transition-colors duration-150"
+                  className="flex-1 px-3 py-1.5 rounded-md bg-surface border border-border-subtle text-[12px] font-mono text-text-primary focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 transition-colors duration-150"
                 />
                 <FluentButton
                   variant="secondary"

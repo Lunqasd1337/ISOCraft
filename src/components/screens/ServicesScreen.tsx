@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useDeferredValue,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -153,6 +154,7 @@ const ServiceRow = memo(function ServiceRow({
   onRevertService,
 }: ServiceRowProps) {
   const { t } = useTranslation();
+  const detailsId = useId();
 
   const reasonText =
     service.protectionReason && service.protectionReason in PROTECT_REASON_KEYS
@@ -175,6 +177,7 @@ const ServiceRow = memo(function ServiceRow({
           type="button"
           onClick={() => onToggleExpand(service.name)}
           aria-expanded={isExpanded}
+          aria-controls={detailsId}
           className="flex items-start gap-2.5 min-w-0 flex-1 text-left group focus:outline-none focus-visible:ring-1 focus-visible:ring-accent/50 rounded"
         >
           <ChevronDown
@@ -249,7 +252,7 @@ const ServiceRow = memo(function ServiceRow({
               if (active) {
                 if (isChanged && opt === "disabled") {
                   activeClass =
-                    "bg-status-danger text-white shadow-xs font-semibold";
+                    "bg-status-danger text-status-danger-fg shadow-xs font-semibold";
                 } else if (isChanged) {
                   activeClass =
                     "bg-accent text-accent-fg shadow-xs font-semibold";
@@ -271,7 +274,7 @@ const ServiceRow = memo(function ServiceRow({
                       : t(START_FULL_KEYS[opt])
                   }
                   onClick={() => onSelectStartType(service, opt)}
-                  className={`px-2 py-1 rounded-[4px] text-[11px] transition-all duration-150 active:scale-[0.97] whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100 ${activeClass}`}
+                  className={`px-2 py-1 rounded-[4px] text-[11px] transition-fluent motion-safe:active:scale-[0.98] whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100 ${activeClass}`}
                 >
                   {t(START_SHORT_KEYS[opt])}
                 </button>
@@ -286,7 +289,7 @@ const ServiceRow = memo(function ServiceRow({
               onClick={() => onRevertService(service.name)}
               title={t("screens.services.revertOneBtn")}
               aria-label={t("screens.services.revertOneBtn")}
-              className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-surface border border-transparent hover:border-border-subtle transition-all duration-150 active:scale-[0.94] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
+              className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-surface border border-transparent hover:border-border-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
             >
               <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.7} />
             </button>
@@ -295,7 +298,7 @@ const ServiceRow = memo(function ServiceRow({
       </div>
 
       {isExpanded && (
-        <div className="pt-2.5 animate-fluent-item">
+        <div id={detailsId} className="pt-2.5 animate-fluent-item">
           <div className="px-3.5 py-2.5 rounded-md bg-canvas border border-border-subtle space-y-2 text-[12px]">
             <p className="text-text-primary leading-relaxed select-text">
               {service.description || t("screens.services.noDescription")}
@@ -603,6 +606,7 @@ export function ServicesScreen({
               <FluentSegmentedControl<ServicesFilter>
                 value={filter}
                 onChange={setFilter}
+                ariaLabel={t("screens.services.filterAriaLabel")}
                 variant="accent"
                 size="sm"
                 options={[
@@ -625,8 +629,9 @@ export function ServicesScreen({
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
+                aria-pressed={categoryFilter === "all"}
                 onClick={() => setCategoryFilter("all")}
-                className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium border transition-all duration-150 active:scale-[0.98] ${
+                className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium border transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100 ${
                   categoryFilter === "all"
                     ? "bg-accent text-accent-fg border-accent"
                     : "bg-surface border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle"
@@ -640,8 +645,9 @@ export function ServicesScreen({
                   <button
                     key={cat}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => setCategoryFilter(cat)}
-                    className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium border transition-all duration-150 active:scale-[0.98] ${
+                    className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium border transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100 ${
                       active
                         ? "bg-accent text-accent-fg border-accent"
                         : "bg-surface border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle"

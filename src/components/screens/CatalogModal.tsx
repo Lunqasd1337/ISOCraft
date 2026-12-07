@@ -3,15 +3,13 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { FluentModal, useAnimatedModalClose } from "../FluentModal";
-import { prefersReducedMotion } from "../../utils/motion";
+import { AlertBanner } from "../ui/AlertBanner";
+import { FluentSelect } from "../ui/FluentSelect";
 import { formatBytes } from "../../utils/format";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import { WIN11_VERSIONS, resolveWin11Version } from "../../utils/win11Version";
 import {
-  AlertTriangle,
-  Check,
   CheckCircle2,
-  ChevronDown,
   Download,
   ExternalLink,
   FolderOpen,
@@ -64,60 +62,17 @@ export function CatalogModal({
   const [downloadSuccess, setDownloadSuccess] = useState<string | null>(null);
   const [downloadedByUpdate, setDownloadedByUpdate] = useState<Record<string, string[]>>({});
   const [isVersionMenuOpen, setIsVersionMenuOpen] = useState(false);
-  const [isVersionMenuClosing, setIsVersionMenuClosing] = useState(false);
 
   const searchSeqRef = useRef(0);
   const downloadingIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
-  const versionMenuRef = useRef<HTMLDivElement>(null);
-  const versionMenuTimerRef = useRef<number | null>(null);
 
-  const clearVersionMenuTimer = useCallback(() => {
-    if (versionMenuTimerRef.current !== null) {
-      window.clearTimeout(versionMenuTimerRef.current);
-      versionMenuTimerRef.current = null;
-    }
-  }, []);
+  const handleBeforeEscape = useCallback(
+    () => isVersionMenuOpen,
+    [isVersionMenuOpen]
+  );
 
-  const openVersionMenu = useCallback(() => {
-    clearVersionMenuTimer();
-    setIsVersionMenuClosing(false);
-    setIsVersionMenuOpen(true);
-  }, [clearVersionMenuTimer]);
-
-  const closeVersionMenu = useCallback(() => {
-    if (!isVersionMenuOpen || isVersionMenuClosing) return;
-    if (prefersReducedMotion()) {
-      clearVersionMenuTimer();
-      setIsVersionMenuOpen(false);
-      setIsVersionMenuClosing(false);
-      return;
-    }
-    setIsVersionMenuClosing(true);
-    clearVersionMenuTimer();
-    versionMenuTimerRef.current = window.setTimeout(() => {
-      versionMenuTimerRef.current = null;
-      setIsVersionMenuOpen(false);
-      setIsVersionMenuClosing(false);
-    }, 110);
-  }, [clearVersionMenuTimer, isVersionMenuClosing, isVersionMenuOpen]);
-
-  const handleModalClose = useCallback(() => {
-    clearVersionMenuTimer();
-    setIsVersionMenuOpen(false);
-    setIsVersionMenuClosing(false);
-    onClose();
-  }, [clearVersionMenuTimer, onClose]);
-
-  const handleBeforeEscape = useCallback(() => {
-    if (isVersionMenuOpen) {
-      closeVersionMenu();
-      return true;
-    }
-    return false;
-  }, [closeVersionMenu, isVersionMenuOpen]);
-
-  const { isClosing, requestClose } = useAnimatedModalClose(handleModalClose, {
+  const { isClosing, requestClose } = useAnimatedModalClose(onClose, {
     locked: Boolean(downloadingId),
     onBeforeEscape: handleBeforeEscape,
   });
@@ -127,23 +82,8 @@ export function CatalogModal({
     return () => {
       mountedRef.current = false;
       searchSeqRef.current += 1;
-      clearVersionMenuTimer();
     };
-  }, [clearVersionMenuTimer]);
-
-  useEffect(() => {
-    if (!isVersionMenuOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (
-        versionMenuRef.current &&
-        !versionMenuRef.current.contains(e.target as Node)
-      ) {
-        closeVersionMenu();
-      }
-    };
-    document.addEventListener("mousedown", onMouseDown);
-    return () => document.removeEventListener("mousedown", onMouseDown);
-  }, [closeVersionMenu, isVersionMenuOpen]);
+  }, []);
 
   const normalizedWorkspace = workspaceDir.trim().replace(/[\\/]+$/, "");
   const updatesDownloadDir = normalizedWorkspace
@@ -317,6 +257,7 @@ export function CatalogModal({
     <FluentModal
       isClosing={isClosing}
       onRequestClose={requestClose}
+      ariaLabel={t("screens.updates.catalogModal.title")}
       maxWidthClass="max-w-[820px]"
       panelClassName="flex flex-col max-h-[85vh]"
     >
@@ -334,7 +275,7 @@ export function CatalogModal({
             <button
               type="button"
               onClick={handleOpenExternalCatalog}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.98]"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-secondary hover:text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
             >
               <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.6} />
               <span>{t("screens.updates.catalogModal.openCatalogWeb")}</span>
@@ -344,7 +285,7 @@ export function CatalogModal({
               aria-label={t("modals.closeAria")}
               disabled={Boolean(downloadingId)}
               onClick={requestClose}
-              className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.96] disabled:opacity-40 disabled:cursor-not-allowed"
+              className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
             >
               <X className="w-4 h-4" strokeWidth={1.75} />
             </button>
@@ -354,84 +295,23 @@ export function CatalogModal({
         {/* Search & Filters */}
         <div className="px-5 py-3.5 border-b border-border-subtle space-y-2.5 bg-sidebar">
           <form onSubmit={handleSubmitSearch} className="flex items-center gap-2">
-            <div ref={versionMenuRef} className="relative shrink-0">
-              <button
-                type="button"
-                aria-label={t("screens.updates.catalogModal.targetVersionLabel")}
-                aria-haspopup="listbox"
-                aria-expanded={isVersionMenuOpen && !isVersionMenuClosing}
-                disabled={searching || Boolean(downloadingId)}
-                onClick={() => {
-                  if (isVersionMenuOpen && !isVersionMenuClosing) {
-                    closeVersionMenu();
-                  } else {
-                    openVersionMenu();
-                  }
-                }}
-                className={`inline-flex items-center justify-between gap-2 min-w-[82px] px-3 py-1.5 rounded-md bg-canvas border text-[13px] font-semibold text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed disabled:active:scale-100 ${
-                  isVersionMenuOpen && !isVersionMenuClosing
-                    ? "border-accent"
-                    : "border-border-subtle"
-                }`}
-              >
-                <span>{targetVersion}</span>
-                <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform duration-150 ${
-                    isVersionMenuOpen && !isVersionMenuClosing
-                      ? "rotate-180 text-accent"
-                      : "text-text-secondary"
-                  }`}
-                  strokeWidth={1.8}
-                />
-              </button>
-
-              {isVersionMenuOpen && (
-                <div
-                  role="listbox"
-                  aria-label={t("screens.updates.catalogModal.targetVersionLabel")}
-                  className={`${
-                    isVersionMenuClosing ? "animate-fluent-menu-exit" : "animate-fluent-menu"
-                  } absolute left-0 top-full mt-1.5 z-30 min-w-[112px] p-1 rounded-lg bg-surface border border-border-subtle shadow-xl space-y-0.5`}
-                >
-                  {WIN11_VERSIONS.map((ver) => {
-                    const selected = ver === targetVersion;
-                    return (
-                      <button
-                        key={ver}
-                        type="button"
-                        role="option"
-                        aria-selected={selected}
-                        onClick={() => {
-                          closeVersionMenu();
-                          if (ver !== targetVersion) {
-                            handleChangeTargetVersion(ver);
-                          }
-                        }}
-                        className={`relative w-full flex items-center justify-between gap-2 pl-3 pr-2.5 py-1.5 rounded-md text-[12.5px] transition-colors ${
-                          selected
-                            ? "bg-subtle text-text-primary font-semibold"
-                            : "text-text-secondary hover:text-text-primary hover:bg-subtle font-normal"
-                        }`}
-                      >
-                        {selected && (
-                          <span
-                            className="animate-fluent-pill absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[14px] rounded-full bg-accent"
-                            aria-hidden="true"
-                          />
-                        )}
-                        <span>{ver}</span>
-                        {selected && (
-                          <Check
-                            className="w-3.5 h-3.5 text-accent animate-fluent-icon-pop"
-                            strokeWidth={2}
-                          />
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+            <FluentSelect<string>
+              value={targetVersion}
+              ariaLabel={t("screens.updates.catalogModal.targetVersionLabel")}
+              disabled={searching || Boolean(downloadingId)}
+              onOpenChange={setIsVersionMenuOpen}
+              onChange={(ver) => {
+                if (ver !== targetVersion) {
+                  handleChangeTargetVersion(ver);
+                }
+              }}
+              className="min-w-[88px] shrink-0"
+              menuClassName="min-w-[112px]"
+              options={WIN11_VERSIONS.map((ver) => ({
+                value: ver,
+                label: ver,
+              }))}
+            />
             <div className="relative flex-1">
               <Search
                 className="w-4 h-4 text-text-secondary absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -441,15 +321,16 @@ export function CatalogModal({
                 type="text"
                 value={query}
                 disabled={Boolean(downloadingId)}
+                aria-label={t("screens.updates.catalogModal.searchPlaceholder")}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t("screens.updates.catalogModal.searchPlaceholder")}
-                className="w-full pl-9 pr-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[13px] text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-60"
+                className="w-full pl-9 pr-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[13px] text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-60"
               />
             </div>
             <button
               type="submit"
               disabled={searching || Boolean(downloadingId) || !query.trim()}
-              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0"
             >
               {searching ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={1.8} />
@@ -468,9 +349,10 @@ export function CatalogModal({
                   <button
                     key={chip.q}
                     type="button"
+                    aria-pressed={active}
                     disabled={searching || Boolean(downloadingId)}
                     onClick={() => handleQuickPreset(chip.q)}
-                    className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium border transition-all duration-150 active:scale-[0.98] disabled:opacity-50 ${
+                    className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium border transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:active:scale-100 ${
                       active
                         ? "bg-accent text-accent-fg border-accent"
                         : "bg-surface text-text-secondary border-border-subtle hover:bg-subtle hover:text-text-primary"
@@ -531,7 +413,7 @@ export function CatalogModal({
                   type="button"
                   disabled={cancelling}
                   onClick={handleCancelDownload}
-                  className="px-2.5 py-1 rounded-md text-[12px] font-medium bg-status-danger-bg text-status-danger hover:opacity-90 transition-all duration-150 active:scale-[0.98] disabled:opacity-50"
+                  className="px-2.5 py-1 rounded-md text-[12px] font-medium bg-status-danger-bg text-status-danger hover:opacity-90 transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:active:scale-100"
                 >
                   {cancelling
                     ? t("screens.updates.catalogModal.cancelling")
@@ -539,12 +421,23 @@ export function CatalogModal({
                 </button>
               </div>
             </div>
-            <div className="h-1.5 w-full rounded-full bg-subtle overflow-hidden">
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={
+                progress && progress.totalBytes > 0
+                  ? Math.round(Math.min(100, Math.max(0, progress.percent)))
+                  : undefined
+              }
+              aria-label={t("screens.updates.catalogModal.progressAriaLabel")}
+              className="h-1.5 w-full rounded-full bg-subtle overflow-hidden"
+            >
               {progress && progress.totalBytes > 0 ? (
                 <div
-                  className="h-full bg-accent transition-[width] duration-200 ease-out"
+                  className="h-full w-full origin-left bg-accent fluent-progress-fill"
                   style={{
-                    width: `${Math.min(100, Math.max(2, progress.percent))}%`,
+                    transform: `scaleX(${Math.min(1, Math.max(0.02, progress.percent / 100))})`,
                   }}
                 />
               ) : (
@@ -558,49 +451,31 @@ export function CatalogModal({
         {(searchError || downloadError || downloadSuccess) && (
           <div className="px-5 pt-3 space-y-2">
             {searchError && (
-              <div className="animate-fluent-item flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                  <span className="break-words">{localizeApiError(searchError)}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSearchError(null)}
-                  className="p-0.5 rounded hover:bg-subtle shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
+              <AlertBanner
+                variant="danger"
+                onDismiss={() => setSearchError(null)}
+                className="px-3 py-2 text-[12px]"
+              >
+                {localizeApiError(searchError)}
+              </AlertBanner>
             )}
             {downloadError && (
-              <div className="animate-fluent-item flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                  <span className="break-words">{localizeApiError(downloadError)}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setDownloadError(null)}
-                  className="p-0.5 rounded hover:bg-subtle shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
+              <AlertBanner
+                variant="danger"
+                onDismiss={() => setDownloadError(null)}
+                className="px-3 py-2 text-[12px]"
+              >
+                {localizeApiError(downloadError)}
+              </AlertBanner>
             )}
             {downloadSuccess && (
-              <div className="animate-fluent-item flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-status-success-bg text-status-success text-[12px]">
-                <div className="flex items-center gap-2 min-w-0">
-                  <CheckCircle2 className="w-4 h-4 shrink-0 animate-fluent-icon-pop" strokeWidth={1.75} />
-                  <span className="break-words">{downloadSuccess}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setDownloadSuccess(null)}
-                  className="p-0.5 rounded hover:bg-subtle shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
+              <AlertBanner
+                variant="success"
+                onDismiss={() => setDownloadSuccess(null)}
+                className="px-3 py-2 text-[12px]"
+              >
+                {downloadSuccess}
+              </AlertBanner>
             )}
           </div>
         )}
@@ -664,7 +539,7 @@ export function CatalogModal({
                         type="button"
                         disabled={Boolean(downloadingId) || isBuilding}
                         onClick={() => handleDownload(entry)}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
                       >
                         {isThisDownloading ? (
                           <>
@@ -695,7 +570,7 @@ export function CatalogModal({
             type="button"
             disabled={Boolean(downloadingId)}
             onClick={requestClose}
-            className="px-4 py-1.5 rounded-md text-[13px] font-medium bg-surface border border-border-subtle text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
+            className="px-4 py-1.5 rounded-md text-[13px] font-medium bg-surface border border-border-subtle text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
           >
             {t("screens.updates.catalogModal.close")}
           </button>

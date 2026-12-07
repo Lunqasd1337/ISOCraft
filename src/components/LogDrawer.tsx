@@ -13,7 +13,7 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { Check, Copy, Download, X } from "lucide-react";
 import { FluentSegmentedControl } from "./FluentMotion";
 import { SearchInput } from "./ui/SearchInput";
-import { prefersReducedMotion } from "../utils/motion";
+import { MOTION_DURATION_MS, prefersReducedMotion } from "../utils/motion";
 import type { BackendErrorValue } from "../types/studio";
 import { localizeApiError, toBackendError } from "../utils/backendErrors";
 import { useLogs } from "../hooks/useLogStore";
@@ -187,10 +187,12 @@ function LogDrawerContent({
 
   return (
     <section
-      className={`h-[200px] bg-surface border-t border-border-subtle flex flex-col ${
+      id="isocraft-log-drawer"
+      aria-label={t("logDrawer.title")}
+      className={`h-[200px] bg-surface border-t border-border-subtle shadow-lg flex flex-col ${
         expanded
           ? "opacity-100 translate-y-0 fluent-drawer-panel-open"
-          : "opacity-0 translate-y-3 fluent-drawer-panel-close"
+          : "opacity-0 translate-y-full fluent-drawer-panel-close"
       }`}
     >
       <div className="min-h-10 px-4 py-1.5 border-b border-border-subtle flex items-center justify-between gap-3 bg-sidebar shrink-0">
@@ -216,6 +218,7 @@ function LogDrawerContent({
             onChange={onChangeLevelFilter}
             variant="accent"
             size="xs"
+            ariaLabel={t("logDrawer.filterAriaLabel")}
             options={[
               { value: "all", label: t("logDrawer.filterAll") },
               { value: "warn", label: t("logDrawer.filterWarn") },
@@ -234,7 +237,7 @@ function LogDrawerContent({
             type="button"
             onClick={() => void handleCopy()}
             disabled={filteredLogs.length === 0}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium text-text-primary bg-surface border border-border-subtle hover:bg-subtle transition-all duration-150 active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium text-text-primary bg-surface border border-border-subtle hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100"
           >
             {copied ? (
               <Check className="w-3.5 h-3.5 text-status-success" strokeWidth={1.8} />
@@ -247,7 +250,7 @@ function LogDrawerContent({
             type="button"
             disabled={exporting}
             onClick={() => void handleExport()}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium text-text-primary bg-surface border border-border-subtle hover:bg-subtle transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium text-text-primary bg-surface border border-border-subtle hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
           >
             <Download className="w-3.5 h-3.5" strokeWidth={1.6} />
             <span>{t("logDrawer.export")}</span>
@@ -257,7 +260,7 @@ function LogDrawerContent({
             onClick={onClose}
             title={t("logDrawer.close")}
             aria-label={t("logDrawer.close")}
-            className="w-7 h-7 rounded flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.95]"
+            className="w-7 h-7 rounded flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:active:scale-100"
           >
             <X className="w-3.5 h-3.5" strokeWidth={1.75} />
           </button>
@@ -267,6 +270,9 @@ function LogDrawerContent({
       <div
         ref={scrollContainerRef}
         onScroll={handleScroll}
+        role="log"
+        aria-live="polite"
+        aria-label={t("logDrawer.title")}
         className="flex-1 overflow-y-auto px-4 py-2 font-mono text-[12px] leading-relaxed select-text"
       >
         {logs.length === 0 ? (
@@ -358,7 +364,7 @@ export function LogDrawer({ isOpen, onClose }: LogDrawerProps) {
       closeTimerRef.current = window.setTimeout(() => {
         closeTimerRef.current = null;
         setRendered(false);
-      }, 160);
+      }, MOTION_DURATION_MS.drawerClose);
     }
   }, [isOpen, rendered]);
 
@@ -393,10 +399,8 @@ export function LogDrawer({ isOpen, onClose }: LogDrawerProps) {
 
   return (
     <div
-      className={`shrink-0 overflow-hidden ${
-        expanded
-          ? "h-[200px] fluent-drawer-shell-open"
-          : "h-0 fluent-drawer-shell-close"
+      className={`absolute inset-x-0 bottom-0 z-30 h-[200px] overflow-hidden ${
+        expanded ? "" : "pointer-events-none"
       }`}
     >
       <LogDrawerContent

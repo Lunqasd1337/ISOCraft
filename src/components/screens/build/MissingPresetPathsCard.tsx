@@ -49,7 +49,7 @@ export function MissingPresetPathsCard({
               <button
                 type="button"
                 onClick={() => onRelinkMissingPath(missing)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
               >
                 <FolderOpen className="w-3.5 h-3.5" strokeWidth={1.6} />
                 <span>{t("screens.build.relinkBtn")}</span>
@@ -57,7 +57,7 @@ export function MissingPresetPathsCard({
               <button
                 type="button"
                 onClick={() => onRemoveMissingPath(missing)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary transition-all duration-150 active:scale-[0.98]"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
               >
                 <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
                 <span>{t("screens.build.removeMissingBtn")}</span>

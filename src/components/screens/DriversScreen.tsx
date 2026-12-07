@@ -27,7 +27,6 @@ import {
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import {
-  FluentReveal,
   FluentSegmentedControl,
   useScreenActive,
 } from "../FluentMotion";
@@ -107,7 +106,7 @@ const InstalledDriverRow = memo(function InstalledDriverRow({
         type="button"
         disabled={isBuilding}
         onClick={() => onToggleRemove(driver.publishedName)}
-        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[12px] font-medium transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0 ${
+        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[12px] font-medium transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0 ${
           marked
             ? "bg-surface border border-border-subtle text-text-primary hover:bg-subtle"
             : "bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary"
@@ -475,6 +474,7 @@ export function DriversScreen({
             <FluentSegmentedControl<DriversTab>
               value={tab}
               onChange={setTab}
+              ariaLabel={t("screens.drivers.tabAriaLabel")}
               variant="accent"
               size="md"
               options={[
@@ -587,7 +587,7 @@ export function DriversScreen({
                 {driversQueue.items.map((item) => {
                   const baseName = getBaseName(item.path) || item.path;
                   return (
-                    <FluentReveal key={item.path} className="px-4 py-3 space-y-2.5">
+                    <div key={item.path} className="px-4 py-3 space-y-2.5">
                       <div className="flex items-start justify-between gap-4">
                         <div className="flex items-start gap-3 min-w-0">
                           {item.isDirectory ? (
@@ -716,7 +716,7 @@ export function DriversScreen({
                           </label>
                         )}
                       </div>
-                    </FluentReveal>
+                    </div>
                   );
                 })}
               </div>
@@ -766,6 +766,7 @@ export function DriversScreen({
                   <FluentSegmentedControl<InstalledFilter>
                     value={installedFilter}
                     onChange={setInstalledFilter}
+                    ariaLabel={t("screens.drivers.filterAriaLabel")}
                     variant="accent"
                     size="sm"
                     options={[

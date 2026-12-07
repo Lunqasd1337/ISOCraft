@@ -59,7 +59,10 @@ export function StatusBar({
   return (
     <footer className="h-[48px] shrink-0 bg-sidebar border-t border-border-subtle px-4 flex items-center justify-between gap-4 select-none">
       {/* Left: Image & Queue status */}
-      <div className="flex items-center gap-3 min-w-0 text-[12.5px] text-text-secondary">
+      <div
+        aria-live="polite"
+        className="flex items-center gap-3 min-w-0 text-[12.5px] text-text-secondary"
+      >
         <span className="flex items-center gap-2 min-w-0 truncate">
           <Disc className="w-3.5 h-3.5 shrink-0 text-text-secondary" strokeWidth={1.6} />
           <span className="truncate font-medium text-text-primary">{fullLabel}</span>
@@ -87,7 +90,9 @@ export function StatusBar({
         <button
           type="button"
           onClick={onToggleLog}
-          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-medium border transition-all duration-150 active:scale-[0.98] ${
+          aria-expanded={isLogOpen}
+          aria-controls="isocraft-log-drawer"
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-medium border transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100 ${
             isLogOpen
               ? "bg-surface border-accent text-accent"
               : "bg-surface border-border-subtle text-text-primary hover:bg-subtle"
@@ -102,7 +107,7 @@ export function StatusBar({
           onClick={onPrimaryBuildClick}
           disabled={primaryDisabled}
           title={primaryTitle}
-          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md text-[12.5px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+          className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md text-[12.5px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
         >
           {isBuilding ? (
             <>

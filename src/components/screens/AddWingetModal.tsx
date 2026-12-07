@@ -1,4 +1,4 @@
-import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -101,6 +101,9 @@ export function AddWingetModal({
   const mountedRef = useRef(true);
   const skipNextDebounceRef = useRef(false);
   const prevSourceRef = useRef<WingetSource>(wingetSource);
+  const wingetIdInputId = useId();
+  const displayNameInputId = useId();
+  const extraArgsInputId = useId();
 
   const { isClosing, requestClose } = useAnimatedModalClose(onClose);
 
@@ -370,7 +373,7 @@ export function AddWingetModal({
           type="button"
           onClick={requestClose}
           aria-label={t("modals.closeAria")}
-          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.95] shrink-0"
+          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:active:scale-100 shrink-0"
         >
           <X className="w-4 h-4" strokeWidth={1.75} />
         </button>
@@ -397,7 +400,7 @@ export function AddWingetModal({
                 onClick={handleRefreshIndex}
                 disabled={searching || refreshingIndex}
                 title={t("screens.postSetup.wingetModal.refreshIndexTooltip")}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[12px] font-medium bg-canvas border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[12px] font-medium bg-canvas border border-border-subtle hover:bg-subtle text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0"
               >
                 <RefreshCw
                   className={`w-3.5 h-3.5 ${refreshingIndex ? "animate-fluent-spin-loop text-accent" : ""}`}
@@ -431,12 +434,13 @@ export function AddWingetModal({
         {/* Source & Scope */}
         <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,200px)_minmax(0,1fr)] gap-3">
           <div className="space-y-1.5 min-w-0">
-            <label className="block text-[12px] font-semibold text-text-primary">
+            <span className="block text-[12px] font-semibold text-text-primary">
               {t("screens.postSetup.wingetModal.sourceLabel")}
-            </label>
+            </span>
             <FluentSegmentedControl<WingetSource>
               value={wingetSource}
               onChange={setWingetSource}
+              ariaLabel={t("screens.postSetup.wingetModal.sourceLabel")}
               variant="surface"
               size="sm"
               fullWidth
@@ -447,12 +451,13 @@ export function AddWingetModal({
             />
           </div>
           <div className="space-y-1.5 min-w-0">
-            <label className="block text-[12px] font-semibold text-text-primary">
+            <span className="block text-[12px] font-semibold text-text-primary">
               {t("screens.postSetup.wingetModal.scopeLabel")}
-            </label>
+            </span>
             <FluentSegmentedControl<WingetScope>
               value={wingetScope}
               onChange={setWingetScope}
+              ariaLabel={t("screens.postSetup.wingetModal.scopeLabel")}
               variant="surface"
               size="sm"
               fullWidth
@@ -489,7 +494,7 @@ export function AddWingetModal({
                     ? executeSearch(searchQuery, wingetSource, false)
                     : executeSearch("", "winget", true)
                 }
-                className="px-3 py-1 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150"
+                className="px-3 py-1 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
               >
                 {t("screens.postSetup.wingetModal.retryBtn")}
               </button>
@@ -509,7 +514,7 @@ export function AddWingetModal({
                       key={suggestion}
                       type="button"
                       onClick={() => handleQuickChip(suggestion)}
-                      className="px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle hover:border-accent text-text-primary transition-all duration-150 active:scale-[0.97]"
+                      className="px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle hover:border-accent text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
                     >
                       {suggestion}
                     </button>
@@ -541,8 +546,9 @@ export function AddWingetModal({
                   <button
                     key={key}
                     type="button"
+                    aria-pressed={checked}
                     onClick={() => togglePackage(entry)}
-                    className={`flex items-center justify-between gap-2 px-3 py-2 rounded-md border text-left transition-all duration-150 active:scale-[0.99] min-w-0 ${
+                    className={`flex items-center justify-between gap-2 px-3 py-2 rounded-md border text-left transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100 min-w-0 ${
                       checked
                         ? "bg-accent/10 border-accent text-text-primary"
                         : "bg-surface border-border-subtle hover:bg-subtle text-text-primary"
@@ -640,15 +646,19 @@ export function AddWingetModal({
             <div className="px-3 pb-3 pt-2 border-t border-border-subtle space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1.5 min-w-0">
-                  <label className="block text-[12px] font-semibold text-text-primary">
+                  <label
+                    htmlFor={wingetIdInputId}
+                    className="block text-[12px] font-semibold text-text-primary"
+                  >
                     {t("screens.postSetup.wingetModal.idLabel")}
                   </label>
                   <input
+                    id={wingetIdInputId}
                     type="text"
                     value={wingetId}
                     onChange={(e) => setWingetId(e.target.value)}
                     placeholder={t("screens.postSetup.wingetModal.idPlaceholder")}
-                    className={`w-full px-3 py-1.5 rounded-md bg-canvas border text-[12.5px] font-mono text-text-primary focus:outline-none transition-colors duration-150 ${
+                    className={`w-full px-3 py-1.5 rounded-md bg-canvas border text-[12.5px] font-mono text-text-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/30 transition-colors duration-150 ${
                       manualValid
                         ? "border-border-subtle focus:border-accent"
                         : "border-status-danger"
@@ -661,29 +671,37 @@ export function AddWingetModal({
                   )}
                 </div>
                 <div className="space-y-1.5 min-w-0">
-                  <label className="block text-[12px] font-semibold text-text-primary">
+                  <label
+                    htmlFor={displayNameInputId}
+                    className="block text-[12px] font-semibold text-text-primary"
+                  >
                     {t("screens.postSetup.wingetModal.nameLabel")}
                   </label>
                   <input
+                    id={displayNameInputId}
                     type="text"
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
                     placeholder={t("screens.postSetup.wingetModal.namePlaceholder")}
-                    className="w-full px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] text-text-primary focus:outline-none focus:border-accent transition-colors duration-150"
+                    className="w-full px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] text-text-primary focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 transition-colors duration-150"
                   />
                 </div>
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-[12px] font-semibold text-text-primary">
+                <label
+                  htmlFor={extraArgsInputId}
+                  className="block text-[12px] font-semibold text-text-primary"
+                >
                   {t("screens.postSetup.wingetModal.extraArgsLabel")}
                 </label>
                 <input
+                  id={extraArgsInputId}
                   type="text"
                   value={extraArgs}
                   onChange={(e) => setExtraArgs(e.target.value)}
                   placeholder={t("screens.postSetup.wingetModal.extraArgsPlaceholder")}
-                  className="w-full px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary focus:outline-none focus:border-accent transition-colors duration-150"
+                  className="w-full px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 transition-colors duration-150"
                 />
               </div>
             </div>

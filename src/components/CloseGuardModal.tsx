@@ -37,6 +37,7 @@ export function CloseGuardModal({
       cancelLabel={t("closeGuard.keepRunning")}
       confirmLabel={t("closeGuard.forceStop")}
       locked={stopping}
+      animateConfirmClose={false}
       extraContent={
         closeError ? (
           <AlertBanner variant="danger" animate={false} className="mt-2 px-3 py-2 text-[12px]">
