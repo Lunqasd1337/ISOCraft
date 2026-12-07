@@ -6,7 +6,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { prefersReducedMotion } from "../utils/motion";
+import { MOTION_DURATION_MS, prefersReducedMotion } from "../utils/motion";
 
 const FOCUSABLE_SELECTOR = [
   "a[href]",
@@ -18,11 +18,26 @@ const FOCUSABLE_SELECTOR = [
 ].join(", ");
 
 const modalStack: symbol[] = [];
+const modalPanelStack: HTMLDivElement[] = [];
 
 interface UseAnimatedModalCloseOptions {
   locked?: boolean;
   enabled?: boolean;
   onBeforeEscape?: () => boolean;
+}
+
+export interface RequestCloseOptions {
+  force?: boolean;
+  afterClose?: () => void;
+}
+
+function isRequestCloseOptions(val: unknown): val is RequestCloseOptions {
+  return (
+    typeof val === "object" &&
+    val !== null &&
+    !("nativeEvent" in val) &&
+    !("target" in val)
+  );
 }
 
 export function useAnimatedModalClose(
@@ -34,25 +49,39 @@ export function useAnimatedModalClose(
   const onBeforeEscape = options?.onBeforeEscape;
 
   const [isClosing, setIsClosing] = useState(false);
+  const isClosingRef = useRef(false);
   const closeTimerRef = useRef<number | null>(null);
   const modalIdRef = useRef<symbol>(Symbol("fluent-modal"));
 
-  const requestClose = useCallback(() => {
-    if (isClosing || locked) return;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+  const onBeforeEscapeRef = useRef(onBeforeEscape);
+  onBeforeEscapeRef.current = onBeforeEscape;
+
+  const requestClose = useCallback((optionsOrEvent?: unknown) => {
+    const opts = isRequestCloseOptions(optionsOrEvent) ? optionsOrEvent : {};
+    if (isClosingRef.current || (lockedRef.current && !opts.force)) return;
+    const finish = opts.afterClose ?? onCloseRef.current;
+
     if (prefersReducedMotion()) {
-      onClose();
+      finish();
       return;
     }
+
+    isClosingRef.current = true;
     setIsClosing(true);
     if (closeTimerRef.current !== null) {
       window.clearTimeout(closeTimerRef.current);
     }
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
-      onClose();
+      isClosingRef.current = false;
+      finish();
       setIsClosing(false);
-    }, 150);
-  }, [isClosing, locked, onClose]);
+    }, MOTION_DURATION_MS.modalExit);
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
@@ -61,7 +90,7 @@ export function useAnimatedModalClose(
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (modalStack[modalStack.length - 1] !== modalId) return;
-        if (onBeforeEscape?.()) return;
+        if (onBeforeEscapeRef.current?.()) return;
         requestClose();
       }
     };
@@ -73,7 +102,7 @@ export function useAnimatedModalClose(
         modalStack.splice(idx, 1);
       }
     };
-  }, [enabled, onBeforeEscape, requestClose]);
+  }, [enabled, requestClose]);
 
   useEffect(() => {
     return () => {
@@ -89,7 +118,7 @@ export function useAnimatedModalClose(
 interface FluentModalProps {
   isClosing: boolean;
   onRequestClose: () => void;
-  ariaLabel?: string;
+  ariaLabel: string;
   maxWidthClass?: string;
   backdropClass?: string;
   panelClassName?: string;
@@ -106,6 +135,8 @@ export function FluentModal({
   children,
 }: FluentModalProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const isClosingRef = useRef(isClosing);
+  isClosingRef.current = isClosing;
 
   useEffect(() => {
     const previouslyFocused =
@@ -114,6 +145,8 @@ export function FluentModal({
         : null;
     const panel = panelRef.current;
     if (!panel) return;
+
+    modalPanelStack.push(panel);
 
     const getFocusable = () =>
       Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
@@ -125,6 +158,9 @@ export function FluentModal({
 
     const handleTab = (e: KeyboardEvent) => {
       if (e.key !== "Tab") return;
+      if (modalPanelStack[modalPanelStack.length - 1] !== panel) return;
+      if (isClosingRef.current) return;
+
       const focusables = getFocusable();
       if (focusables.length === 0) {
         e.preventDefault();
@@ -146,9 +182,13 @@ export function FluentModal({
       }
     };
 
-    panel.addEventListener("keydown", handleTab);
+    document.addEventListener("keydown", handleTab);
     return () => {
-      panel.removeEventListener("keydown", handleTab);
+      document.removeEventListener("keydown", handleTab);
+      const idx = modalPanelStack.lastIndexOf(panel);
+      if (idx !== -1) {
+        modalPanelStack.splice(idx, 1);
+      }
       if (previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus({ preventScroll: true });
       }
@@ -158,10 +198,12 @@ export function FluentModal({
   return createPortal(
     <div
       onClick={(e) => {
-        if (e.target === e.currentTarget) onRequestClose();
+        if (e.target === e.currentTarget && !isClosing) onRequestClose();
       }}
       className={`${
-        isClosing ? "animate-fluent-backdrop-exit" : "animate-fluent-backdrop"
+        isClosing
+          ? "animate-fluent-backdrop-exit pointer-events-none"
+          : "animate-fluent-backdrop"
       } fixed inset-0 z-50 flex items-center justify-center ${backdropClass} p-4`}
     >
       <div

@@ -64,7 +64,7 @@ export function SearchInput({
         aria-label={ariaLabel ?? placeholder}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
-        className={`w-full ${bgClass} border border-border-subtle text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-50 ${sizeStyles.input} ${inputClassName}`.trim()}
+        className={`w-full ${bgClass} border border-border-subtle text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-50 ${sizeStyles.input} ${inputClassName}`.trim()}
       />
       {value && !disabled && (
         <button

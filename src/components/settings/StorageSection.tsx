@@ -63,7 +63,7 @@ export function StorageSection({
                 type="button"
                 disabled={disabled || clearingTarget !== null || isEmpty}
                 onClick={() => onClearStorage(row.target)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium bg-surface border border-border-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium bg-surface border border-border-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-45 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0"
               >
                 <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
                 <span>

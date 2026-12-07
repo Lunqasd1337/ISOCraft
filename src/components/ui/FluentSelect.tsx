@@ -1,12 +1,13 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
   type KeyboardEvent,
 } from "react";
 import { Check, ChevronDown } from "lucide-react";
-import { prefersReducedMotion } from "../../utils/motion";
+import { MOTION_DURATION_MS, prefersReducedMotion } from "../../utils/motion";
 
 export interface FluentSelectOption<T extends string> {
   value: T;
@@ -14,6 +15,7 @@ export interface FluentSelectOption<T extends string> {
 }
 
 interface FluentSelectProps<T extends string> {
+  id?: string;
   value: T;
   options: readonly FluentSelectOption<T>[];
   onChange: (value: T) => void;
@@ -25,6 +27,7 @@ interface FluentSelectProps<T extends string> {
 }
 
 export function FluentSelect<T extends string>({
+  id,
   value,
   options,
   onChange,
@@ -34,6 +37,7 @@ export function FluentSelect<T extends string>({
   menuClassName = "",
   onOpenChange,
 }: FluentSelectProps<T>) {
+  const baseId = useId();
   const [isOpen, setIsOpen] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
   const [focusedIndex, setFocusedIndex] = useState<number>(() =>
@@ -82,7 +86,7 @@ export function FluentSelect<T extends string>({
         setIsClosing(false);
         onOpenChange?.(false);
         if (restoreFocus) buttonRef.current?.focus();
-      }, 110);
+      }, MOTION_DURATION_MS.menuExit);
     },
     [clearTimer, isClosing, isOpen, onOpenChange]
   );
@@ -151,21 +155,28 @@ export function FluentSelect<T extends string>({
     }
   };
 
+  const activeOptionId =
+    isOpen && focusedIndex >= 0 && focusedIndex < options.length
+      ? `${baseId}-opt-${focusedIndex}`
+      : undefined;
+
   return (
     <div ref={rootRef} className={`relative ${className}`.trim()}>
       <button
+        id={id}
         ref={buttonRef}
         type="button"
         disabled={disabled}
         aria-label={ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={isOpen && !isClosing}
+        aria-activedescendant={activeOptionId}
         onClick={() => {
           if (isOpen && !isClosing) closeMenu(false);
           else openMenu();
         }}
         onKeyDown={handleKeyDown}
-        className={`w-full inline-flex items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-canvas border text-[12.5px] text-text-primary hover:bg-subtle transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-50 disabled:cursor-not-allowed ${
+        className={`w-full inline-flex items-center justify-between gap-2 px-3 py-1.5 rounded-md bg-canvas border text-[12.5px] text-text-primary hover:bg-subtle transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-50 disabled:cursor-not-allowed ${
           isOpen && !isClosing ? "border-accent" : "border-border-subtle"
         }`}
       >
@@ -192,6 +203,7 @@ export function FluentSelect<T extends string>({
             return (
               <button
                 key={opt.value}
+                id={`${baseId}-opt-${idx}`}
                 type="button"
                 role="option"
                 aria-selected={selected}

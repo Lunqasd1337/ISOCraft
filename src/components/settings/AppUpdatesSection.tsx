@@ -15,7 +15,7 @@ import {
   useAppUpdater,
 } from "../../stores/appUpdaterStore";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
-import { prefersReducedMotion } from "../../utils/motion";
+import { MOTION_DURATION_MS, prefersReducedMotion } from "../../utils/motion";
 import { FluentButton } from "../ui/FluentButton";
 import type { BackendErrorValue } from "../../types/studio";
 
@@ -43,11 +43,17 @@ export function AppUpdatesSection({
   } = useAppUpdater();
   const [updateCheckSpinning, setUpdateCheckSpinning] = useState(false);
   const mountedRef = useRef(true);
+  const spinStartedAtRef = useRef(0);
+  const spinStopTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (spinStopTimerRef.current !== null) {
+        window.clearTimeout(spinStopTimerRef.current);
+        spinStopTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -58,12 +64,32 @@ export function AppUpdatesSection({
 
   const handleCheckUpdates = async () => {
     if (isUpdatingBusy || isClosing) return;
-    setUpdateCheckSpinning(true);
+    if (spinStopTimerRef.current !== null) {
+      window.clearTimeout(spinStopTimerRef.current);
+      spinStopTimerRef.current = null;
+    }
+    spinStartedAtRef.current = performance.now();
+    setUpdateCheckSpinning(!prefersReducedMotion());
     try {
       await checkForAppUpdate({ silent: false });
     } finally {
-      if (mountedRef.current && prefersReducedMotion()) {
-        setUpdateCheckSpinning(false);
+      if (mountedRef.current) {
+        if (prefersReducedMotion()) {
+          setUpdateCheckSpinning(false);
+        } else {
+          const elapsed = performance.now() - spinStartedAtRef.current;
+          const remaining = Math.max(0, MOTION_DURATION_MS.spin - elapsed);
+          if (remaining === 0) {
+            setUpdateCheckSpinning(false);
+          } else {
+            spinStopTimerRef.current = window.setTimeout(() => {
+              spinStopTimerRef.current = null;
+              if (mountedRef.current) {
+                setUpdateCheckSpinning(false);
+              }
+            }, remaining);
+          }
+        }
       }
     }
   };
@@ -92,7 +118,7 @@ export function AppUpdatesSection({
           <button
             type="button"
             onClick={handleOpenReleases}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[12px] font-medium text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.98]"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded text-[12px] font-medium text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
           >
             <ExternalLink className="w-3.5 h-3.5" strokeWidth={1.6} />
             {t("settings.updatesOpenReleases")}
@@ -101,14 +127,9 @@ export function AppUpdatesSection({
             type="button"
             onClick={handleCheckUpdates}
             disabled={isUpdatingBusy || isClosing}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97] disabled:opacity-50 disabled:active:scale-100"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:active:scale-100"
           >
             <RefreshCw
-              onAnimationIteration={() => {
-                if (updateStatus !== "checking") {
-                  setUpdateCheckSpinning(false);
-                }
-              }}
               className={`w-3.5 h-3.5 ${
                 updateCheckSpinning ? "animate-fluent-spin-loop" : ""
               }`}
@@ -190,14 +211,25 @@ export function AppUpdatesSection({
                   })}
             </span>
           </div>
-          <div className="w-full h-1.5 rounded-full bg-canvas overflow-hidden">
+          <div
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={
+              updateStatus !== "installing" && downloadProgress.percent !== null
+                ? Math.round(Math.min(100, Math.max(0, downloadProgress.percent)))
+                : undefined
+            }
+            aria-label={t("settings.updatesProgressAriaLabel")}
+            className="w-full h-1.5 rounded-full bg-canvas overflow-hidden"
+          >
             {updateStatus === "installing" || downloadProgress.percent === null ? (
               <div className="h-full w-2/5 rounded-full bg-accent animate-fluent-indeterminate" />
             ) : (
               <div
-                className="h-full bg-accent transition-[width] duration-150 ease-out"
+                className="h-full w-full origin-left bg-accent fluent-progress-fill"
                 style={{
-                  width: `${Math.min(100, Math.max(2, downloadProgress.percent))}%`,
+                  transform: `scaleX(${Math.min(1, Math.max(0.02, downloadProgress.percent / 100))})`,
                 }}
               />
             )}

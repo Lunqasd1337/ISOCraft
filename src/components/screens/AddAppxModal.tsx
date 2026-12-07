@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -35,6 +35,9 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
   const [regionAll, setRegionAll] = useState(true);
   const [stubMenuOpen, setStubMenuOpen] = useState(false);
   const mountedRef = useRef(true);
+  const packageInputId = useId();
+  const licenseInputId = useId();
+  const stubSelectId = useId();
 
   useEffect(() => {
     mountedRef.current = true;
@@ -193,8 +196,8 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
           type="button"
           disabled={scanningDeps}
           onClick={requestClose}
-          aria-label={t("screens.apps.cancel")}
-          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.95] disabled:opacity-40"
+          aria-label={t("modals.closeAria")}
+          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-40 disabled:active:scale-100"
         >
           <X className="w-4 h-4" strokeWidth={1.75} />
         </button>
@@ -203,16 +206,20 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
       <div className="p-5 space-y-4 overflow-y-auto">
         {/* Package file */}
         <div className="space-y-1.5">
-          <label className="block text-[12.5px] font-semibold text-text-primary">
+          <label
+            htmlFor={packageInputId}
+            className="block text-[12.5px] font-semibold text-text-primary"
+          >
             {t("screens.apps.modal.packageLabel")}
           </label>
           <div className="flex items-center gap-2">
             <input
+              id={packageInputId}
               type="text"
               value={packagePath}
               placeholder={t("screens.apps.modal.packagePlaceholder")}
               onChange={(e) => setPackagePath(e.target.value)}
-              className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent"
+              className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30"
             />
             <FluentButton
               variant="secondary"
@@ -229,9 +236,9 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
         {/* Dependencies */}
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <label className="text-[12.5px] font-semibold text-text-primary">
+            <span className="text-[12.5px] font-semibold text-text-primary">
               {t("screens.apps.modal.depsLabel")}
-            </label>
+            </span>
             <div className="flex items-center gap-1.5">
               <FluentButton
                 variant="secondary"
@@ -314,10 +321,14 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
 
         {/* License */}
         <div className="space-y-2">
-          <label className="block text-[12.5px] font-semibold text-text-primary">
+          <span className="block text-[12.5px] font-semibold text-text-primary">
             {t("screens.apps.modal.licenseLabel")}
-          </label>
-          <div className="flex items-center gap-4 text-[12.5px]">
+          </span>
+          <div
+            role="radiogroup"
+            aria-label={t("screens.apps.modal.licenseLabel")}
+            className="flex items-center gap-4 text-[12.5px]"
+          >
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="radio"
@@ -342,11 +353,13 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
           {!skipLicense && (
             <div className="animate-fluent-item flex items-center gap-2">
               <input
+                id={licenseInputId}
                 type="text"
                 value={licensePath}
+                aria-label={t("screens.apps.modal.licensePlaceholder")}
                 placeholder={t("screens.apps.modal.licensePlaceholder")}
                 onChange={(e) => setLicensePath(e.target.value)}
-                className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent"
+                className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30"
               />
               <FluentButton
                 variant="secondary"
@@ -363,10 +376,14 @@ export function AddAppxModal({ onAdd, onClose }: AddAppxModalProps) {
         {/* Stub & Region */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
           <div className="space-y-1">
-            <label className="block text-[12.5px] font-semibold text-text-primary">
+            <label
+              htmlFor={stubSelectId}
+              className="block text-[12.5px] font-semibold text-text-primary"
+            >
               {t("screens.apps.modal.stubLabel")}
             </label>
             <FluentSelect<StubOption>
+              id={stubSelectId}
               value={stubOption}
               onChange={setStubOption}
               ariaLabel={t("screens.apps.modal.stubLabel")}

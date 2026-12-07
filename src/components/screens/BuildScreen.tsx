@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -20,7 +20,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
-import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
+import { FluentSegmentedControl } from "../FluentMotion";
 import { AlertBanner } from "../ui/AlertBanner";
 import { FluentButton } from "../ui/FluentButton";
 import { MissingPresetPathsCard } from "./build/MissingPresetPathsCard";
@@ -115,6 +115,9 @@ export function BuildScreen({
   const { t } = useTranslation();
   const [xmlStatus, setXmlStatus] = useState<AutounattendValidation | null>(null);
   const [diagStatus, setDiagStatus] = useState<DiagStatus>(null);
+  const outputPathId = useId();
+  const autounattendInputId = useId();
+  const volumeLabelId = useId();
 
   useEffect(() => {
     let active = true;
@@ -565,14 +568,14 @@ export function BuildScreen({
               onCancelBuild={onCancelBuild}
             />
           ) : (
-            <FluentReveal className="bg-surface border border-border-subtle rounded-lg p-5 space-y-4">
+            <div className="bg-surface border border-border-subtle rounded-lg p-5 space-y-4">
               <h2 className="text-[14px] font-semibold text-text-primary">
                 {t("screens.build.outputTitle")}
               </h2>
 
               {buildResultMessage && (
-                <FluentReveal
-                  className={`flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-md text-[12.5px] ${
+                <div
+                  className={`animate-fluent-item flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-md text-[12.5px] ${
                     buildResultMessage.ok
                       ? "bg-status-success-bg text-status-success"
                       : "bg-status-danger-bg text-status-danger"
@@ -598,7 +601,7 @@ export function BuildScreen({
                             setDiagStatus({ ok: false, error: toBackendError(err) })
                           );
                         }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-surface/80 text-text-primary border border-border-subtle text-[11.5px] transition-all duration-150 active:scale-[0.98]"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-surface/80 text-text-primary border border-border-subtle text-[11.5px] transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
                       >
                         <FolderOpen className="w-3 h-3" strokeWidth={1.6} />
                         {t("screens.build.openInExplorer")}
@@ -607,13 +610,13 @@ export function BuildScreen({
                     <button
                       type="button"
                       onClick={handleExportDiagnostics}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-surface/80 text-text-primary border border-border-subtle text-[11.5px] transition-all duration-150 active:scale-[0.98]"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-surface/80 text-text-primary border border-border-subtle text-[11.5px] transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
                     >
                       <Download className="w-3 h-3" strokeWidth={1.6} />
                       {t("screens.build.exportDiagnostics")}
                     </button>
                   </div>
-                </FluentReveal>
+                </div>
               )}
 
               {diagStatus && (
@@ -637,12 +640,13 @@ export function BuildScreen({
               {/* Target container */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                  <label className="block text-[12.5px] font-medium text-text-secondary">
+                  <span className="block text-[12.5px] font-medium text-text-secondary">
                     {t("screens.build.targetLabel")}
-                  </label>
+                  </span>
                   <FluentSegmentedControl<"iso" | "image">
                     value={output.target}
                     disabled={formDisabled}
+                    ariaLabel={t("screens.build.targetLabel")}
                     onChange={handleTargetChange}
                     variant="surface"
                     size="md"
@@ -668,12 +672,13 @@ export function BuildScreen({
 
                 {/* install.* Format */}
                 <div className="space-y-1.5">
-                  <label className="block text-[12.5px] font-medium text-text-secondary">
+                  <span className="block text-[12.5px] font-medium text-text-secondary">
                     {t("screens.build.installFormatLabel")}
-                  </label>
+                  </span>
                   <FluentSegmentedControl<InstallOutputFormat>
                     value={output.installFormat}
                     disabled={formDisabled}
+                    ariaLabel={t("screens.build.installFormatLabel")}
                     onChange={handleFormatChange}
                     variant="surface"
                     size="md"
@@ -688,11 +693,15 @@ export function BuildScreen({
 
               {/* Output Path */}
               <div className="space-y-1.5">
-                <label className="block text-[12.5px] font-medium text-text-secondary">
+                <label
+                  htmlFor={outputPathId}
+                  className="block text-[12.5px] font-medium text-text-secondary"
+                >
                   {t("screens.build.outputPathLabel")}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
+                    id={outputPathId}
                     type="text"
                     disabled={formDisabled}
                     value={output.outputPath}
@@ -700,7 +709,7 @@ export function BuildScreen({
                     onChange={(e) =>
                       onChangeOutput({ ...output, outputPath: e.target.value })
                     }
-                    className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-50"
+                    className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-50"
                   />
                   <FluentButton
                     variant="secondary"
@@ -716,15 +725,18 @@ export function BuildScreen({
 
               {/* ISO-only options */}
               {output.target === "iso" && (
-                <FluentReveal className="pt-3 border-t border-border-subtle space-y-3">
+                <div className="pt-3 border-t border-border-subtle space-y-3">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <label className="text-[12.5px] font-medium text-text-secondary">
+                      <label
+                        htmlFor={autounattendInputId}
+                        className="text-[12.5px] font-medium text-text-secondary"
+                      >
                         {t("screens.build.autounattendLabel")}
                       </label>
                       {xmlStatus && (
-                        <FluentReveal
-                          className={`inline-flex items-center gap-1 text-[11.5px] font-medium ${
+                        <span
+                          className={`animate-fluent-item inline-flex items-center gap-1 text-[11.5px] font-medium ${
                             xmlStatus.valid ? "text-status-success" : "text-status-danger"
                           }`}
                         >
@@ -747,11 +759,12 @@ export function BuildScreen({
                               })}
                             </>
                           )}
-                        </FluentReveal>
+                        </span>
                       )}
                     </div>
                     <div className="flex items-center gap-2">
                       <input
+                        id={autounattendInputId}
                         type="text"
                         disabled={formDisabled}
                         value={output.autounattendPath ?? ""}
@@ -762,7 +775,7 @@ export function BuildScreen({
                             autounattendPath: e.target.value.trim() ? e.target.value : null,
                           })
                         }
-                        className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-50"
+                        className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-50"
                       />
                       <FluentButton
                         variant="secondary"
@@ -789,10 +802,14 @@ export function BuildScreen({
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">
                     <div className="space-y-1">
-                      <label className="block text-[12.5px] font-medium text-text-secondary">
+                      <label
+                        htmlFor={volumeLabelId}
+                        className="block text-[12.5px] font-medium text-text-secondary"
+                      >
                         {t("screens.build.volumeLabel")}
                       </label>
                       <input
+                        id={volumeLabelId}
                         type="text"
                         maxLength={32}
                         disabled={formDisabled}
@@ -800,7 +817,7 @@ export function BuildScreen({
                         onChange={(e) =>
                           onChangeOutput({ ...output, volumeLabel: e.target.value })
                         }
-                        className="w-full px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-50"
+                        className="w-full px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-50"
                       />
                     </div>
 
@@ -831,7 +848,7 @@ export function BuildScreen({
                       </label>
                     </div>
                   </div>
-                </FluentReveal>
+                </div>
               )}
 
               {/* Component cleanup (applies to both ISO and Image targets) */}
@@ -856,7 +873,7 @@ export function BuildScreen({
                 </label>
 
                 {updatesQueue.runComponentCleanup && (
-                  <FluentReveal className="pl-6 space-y-2">
+                  <div className="pl-6 space-y-2">
                     <label className="flex items-center gap-2 text-[12px] text-text-secondary cursor-pointer">
                       <input
                         type="checkbox"
@@ -873,18 +890,18 @@ export function BuildScreen({
                       <span>{t("screens.build.cleanupResetBaseLabel")}</span>
                     </label>
                     {updatesQueue.cleanupResetBase && (
-                      <FluentReveal className="flex items-start gap-2 px-3 py-2 rounded-md bg-status-warning-bg text-status-warning text-[12px]">
+                      <div className="animate-fluent-item flex items-start gap-2 px-3 py-2 rounded-md bg-status-warning-bg text-status-warning text-[12px]">
                         <AlertTriangle
                           className="w-4 h-4 shrink-0 mt-0.5"
                           strokeWidth={1.75}
                         />
                         <span>{t("screens.build.cleanupResetBaseWarning")}</span>
-                      </FluentReveal>
+                      </div>
                     )}
-                  </FluentReveal>
+                  </div>
                 )}
               </div>
-            </FluentReveal>
+            </div>
           )}
         </>
       )}

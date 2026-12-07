@@ -2,7 +2,6 @@ import {
   Suspense,
   lazy,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -29,7 +28,7 @@ import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
 import { FluentSwitch } from "../FluentSwitch";
 import { AlertBanner } from "../ui/AlertBanner";
 import { FluentButton } from "../ui/FluentButton";
-import { prefersReducedMotion } from "../../utils/motion";
+import { useFlipReorder } from "../../hooks/useFlipReorder";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import { getBaseName } from "../../utils/destinationValidation";
 import { makeItemId } from "../../utils/id";
@@ -104,8 +103,6 @@ export function PostSetupScreen({
   const [isWingetOpen, setIsWingetOpen] = useState(false);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
 
-  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const prevTopsRef = useRef<Map<string, number>>(new Map());
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -115,58 +112,12 @@ export function PostSetupScreen({
     };
   }, []);
 
-  const orderKey = postSetupQueue.items.map((i) => i.id).join("|");
-
-  // Match RegistryScreen FLIP reorder animation
-  useLayoutEffect(() => {
-    if (prevTopsRef.current.size === 0 || prefersReducedMotion()) {
-      prevTopsRef.current.clear();
-      return;
-    }
-
-    const prevTops = new Map(prevTopsRef.current);
-    prevTopsRef.current.clear();
-
-    const moved: HTMLDivElement[] = [];
-    for (const item of postSetupQueue.items) {
-      const el = rowRefs.current.get(item.id);
-      const prevTop = prevTops.get(item.id);
-      if (!el || prevTop === undefined) continue;
-      const deltaY = prevTop - el.getBoundingClientRect().top;
-      if (Math.abs(deltaY) < 0.5) continue;
-      el.style.transition = "none";
-      el.style.transform = `translate3d(0, ${deltaY}px, 0)`;
-      moved.push(el);
-    }
-
-    if (moved.length === 0) return;
-    moved[0].getBoundingClientRect();
-
-    const cleanups: Array<{
-      el: HTMLDivElement;
-      onEnd: (ev: TransitionEvent) => void;
-    }> = [];
-    for (const el of moved) {
-      el.style.transition = "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)";
-      el.style.transform = "translate3d(0, 0, 0)";
-      const onEnd = (ev: TransitionEvent) => {
-        if (ev.propertyName !== "transform") return;
-        el.style.transition = "";
-        el.style.transform = "";
-        el.removeEventListener("transitionend", onEnd);
-      };
-      el.addEventListener("transitionend", onEnd);
-      cleanups.push({ el, onEnd });
-    }
-
-    return () => {
-      for (const { el, onEnd } of cleanups) {
-        el.removeEventListener("transitionend", onEnd);
-        el.style.transition = "";
-        el.style.transform = "";
-      }
-    };
-  }, [orderKey]);
+  const rowKeys = useMemo(
+    () => postSetupQueue.items.map((i) => i.id),
+    [postSetupQueue.items]
+  );
+  const orderKey = rowKeys.join("|");
+  const { registerRow, capturePositions } = useFlipReorder(orderKey, rowKeys);
 
   const addLocalFiles = async (paths: string[]) => {
     if (isBuilding || scanning) return;
@@ -295,13 +246,7 @@ export function PostSetupScreen({
     const aId = visibleItems[visibleIndex].id;
     const bId = visibleItems[targetVisibleIndex].id;
 
-    prevTopsRef.current.clear();
-    for (const item of postSetupQueue.items) {
-      const el = rowRefs.current.get(item.id);
-      if (el) {
-        prevTopsRef.current.set(item.id, el.getBoundingClientRect().top);
-      }
-    }
+    capturePositions();
 
     onChangePostSetupQueue((prev) => {
       const idxA = prev.items.findIndex((x) => x.id === aId);
@@ -406,6 +351,7 @@ export function PostSetupScreen({
               <FluentSegmentedControl<FirstLogonMode>
                 value={postSetupQueue.firstLogonMode}
                 disabled={isBuilding}
+                ariaLabel={t("screens.postSetup.deliveryTitle")}
                 onChange={(mode) => {
                   if (isBuilding) return;
                   onChangePostSetupQueue((prev) => ({
@@ -576,6 +522,7 @@ export function PostSetupScreen({
                 <FluentSegmentedControl<PhaseFilter>
                   value={phaseFilter}
                   onChange={setPhaseFilter}
+                  ariaLabel={t("screens.postSetup.phaseFilterAriaLabel")}
                   variant="accent"
                   size="sm"
                   options={[
@@ -628,10 +575,7 @@ export function PostSetupScreen({
                     return (
                       <div
                         key={item.id}
-                        ref={(el) => {
-                          if (el) rowRefs.current.set(item.id, el);
-                          else rowRefs.current.delete(item.id);
-                        }}
+                        ref={registerRow(item.id)}
                       >
                         <FluentReveal
                           className={`px-4 py-3.5 space-y-3 transition-opacity ${
@@ -702,7 +646,8 @@ export function PostSetupScreen({
                                 disabled={isBuilding || idx === 0}
                                 onClick={() => moveVisibleItem(idx, -1)}
                                 title={t("screens.postSetup.moveUp")}
-                                className="p-1.5 rounded-md bg-subtle hover:bg-border-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
+                                aria-label={`${t("screens.postSetup.moveUp")}: ${baseName}`}
+                                className="p-1.5 rounded-md bg-subtle hover:bg-border-subtle text-text-secondary hover:text-text-primary transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
                               >
                                 <ArrowUp
                                   className="w-3.5 h-3.5"
@@ -717,7 +662,8 @@ export function PostSetupScreen({
                                 }
                                 onClick={() => moveVisibleItem(idx, 1)}
                                 title={t("screens.postSetup.moveDown")}
-                                className="p-1.5 rounded-md bg-subtle hover:bg-border-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
+                                aria-label={`${t("screens.postSetup.moveDown")}: ${baseName}`}
+                                className="p-1.5 rounded-md bg-subtle hover:bg-border-subtle text-text-secondary hover:text-text-primary transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
                               >
                                 <ArrowDown
                                   className="w-3.5 h-3.5"
@@ -729,7 +675,8 @@ export function PostSetupScreen({
                                 disabled={isBuilding}
                                 onClick={() => removeItem(item.id)}
                                 title={t("screens.postSetup.remove")}
-                                className="p-1.5 rounded-md bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
+                                aria-label={`${t("screens.postSetup.remove")}: ${baseName}`}
+                                className="p-1.5 rounded-md bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
                               >
                                 <Trash2
                                   className="w-3.5 h-3.5"
@@ -748,6 +695,7 @@ export function PostSetupScreen({
                               <FluentSegmentedControl<PostSetupPhase>
                                 value={item.phase}
                                 disabled={isBuilding}
+                                ariaLabel={t("screens.postSetup.phaseLabel")}
                                 onChange={(phase) =>
                                   updateItem(item.id, { phase })
                                 }
@@ -781,6 +729,7 @@ export function PostSetupScreen({
                                   <FluentSegmentedControl<WingetSource>
                                     value={item.wingetSource}
                                     disabled={isBuilding}
+                                    ariaLabel={t("screens.postSetup.wingetModal.sourceLabel")}
                                     onChange={(wingetSource) =>
                                       updateItem(item.id, { wingetSource })
                                     }
@@ -794,6 +743,7 @@ export function PostSetupScreen({
                                   <FluentSegmentedControl<WingetScope>
                                     value={item.wingetScope}
                                     disabled={isBuilding}
+                                    ariaLabel={t("screens.postSetup.wingetModal.scopeLabel")}
                                     onChange={(wingetScope) =>
                                       updateItem(item.id, { wingetScope })
                                     }
@@ -833,6 +783,11 @@ export function PostSetupScreen({
                                 type="text"
                                 disabled={isBuilding}
                                 value={item.args}
+                                aria-label={
+                                  item.kind === "winget"
+                                    ? t("screens.postSetup.extraArgsLabel")
+                                    : t("screens.postSetup.argsLabel")
+                                }
                                 onChange={(e) =>
                                   updateItem(item.id, { args: e.target.value })
                                 }
@@ -845,7 +800,7 @@ export function PostSetupScreen({
                                         "screens.postSetup.argsPlaceholderOptional"
                                       )
                                 }
-                                className="flex-1 min-w-[200px] px-2.5 py-1 rounded-md bg-canvas border border-border-subtle text-[12px] font-mono text-text-primary focus:outline-none focus:border-accent transition-colors duration-150 disabled:opacity-50"
+                                className="flex-1 min-w-[200px] px-2.5 py-1 rounded-md bg-canvas border border-border-subtle text-[12px] font-mono text-text-primary focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 transition-colors duration-150 disabled:opacity-50"
                               />
                             </div>
 
@@ -859,7 +814,7 @@ export function PostSetupScreen({
                                     onClick={() =>
                                       updateItem(item.id, { args: presetArg })
                                     }
-                                    className="px-2 py-0.5 rounded text-[11px] font-mono bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+                                    className="px-2 py-0.5 rounded text-[11px] font-mono bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
                                   >
                                     {presetArg}
                                   </button>

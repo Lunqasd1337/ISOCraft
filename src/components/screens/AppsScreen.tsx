@@ -102,7 +102,7 @@ const ProvisionedAppRow = memo(function ProvisionedAppRow({
         type="button"
         disabled={isBuilding}
         onClick={() => onToggleClick(pkg)}
-        className={`px-3 py-1.5 rounded-md text-[12px] font-semibold border transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0 ${
+        className={`px-3 py-1.5 rounded-md text-[12px] font-semibold border transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0 ${
           markedForRemoval
             ? "bg-surface border-border-subtle text-text-primary hover:bg-subtle"
             : "bg-surface border-border-subtle text-status-danger hover:bg-status-danger-bg"
@@ -331,6 +331,7 @@ export function AppsScreen({
             <FluentSegmentedControl
               value={filter}
               onChange={setFilter}
+              ariaLabel={t("screens.apps.filterAriaLabel")}
               variant="accent"
               size="sm"
               options={[

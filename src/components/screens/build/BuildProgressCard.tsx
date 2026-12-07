@@ -101,10 +101,19 @@ export function BuildProgressCard({
         </div>
       </div>
 
-      <div className="w-full h-2 rounded-full bg-subtle overflow-hidden">
+      <div
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(Math.min(100, Math.max(0, buildProgress?.percent ?? 5)))}
+        aria-label={t("screens.build.progressTitle")}
+        className="w-full h-2 rounded-full bg-subtle overflow-hidden"
+      >
         <div
-          className="h-full bg-accent transition-[width] duration-300 ease-out"
-          style={{ width: `${Math.min(100, buildProgress?.percent ?? 5)}%` }}
+          className="h-full w-full origin-left bg-accent fluent-progress-fill"
+          style={{
+            transform: `scaleX(${Math.min(1, Math.max(0.02, (buildProgress?.percent ?? 5) / 100))})`,
+          }}
         />
       </div>
 

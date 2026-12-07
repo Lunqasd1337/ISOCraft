@@ -8,7 +8,6 @@ interface ToolsStatusSectionProps {
   refreshSpinning: boolean;
   disabled: boolean;
   onRefresh: () => void;
-  onSpinAnimationEnd: () => void;
 }
 
 export function ToolsStatusSection({
@@ -17,7 +16,6 @@ export function ToolsStatusSection({
   refreshSpinning,
   disabled,
   onRefresh,
-  onSpinAnimationEnd,
 }: ToolsStatusSectionProps) {
   const { t } = useTranslation();
 
@@ -80,10 +78,9 @@ export function ToolsStatusSection({
           type="button"
           onClick={onRefresh}
           disabled={refreshing || disabled}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97] disabled:opacity-50 disabled:active:scale-100"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:active:scale-100"
         >
           <RefreshCw
-            onAnimationIteration={onSpinAnimationEnd}
             className={`w-3.5 h-3.5 ${
               refreshSpinning ? "animate-fluent-spin-loop" : ""
             }`}

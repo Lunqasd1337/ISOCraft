@@ -2,7 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
-  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type Dispatch,
@@ -25,7 +25,7 @@ import { FluentReveal, useScreenActive } from "../FluentMotion";
 import { AlertBanner } from "../ui/AlertBanner";
 import { FluentButton } from "../ui/FluentButton";
 import { useVariableVirtualList } from "../../hooks/useVariableVirtualList";
-import { prefersReducedMotion } from "../../utils/motion";
+import { useFlipReorder } from "../../hooks/useFlipReorder";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import { getBaseName } from "../../utils/destinationValidation";
 import type {
@@ -128,8 +128,6 @@ export function RegistryScreen({
   const [scanErrors, setScanErrors] = useState<
     { path: string; error: BackendErrorValue }[]
   >([]);
-  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const prevTopsRef = useRef<Map<string, number>>(new Map());
   const operationsScrollRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
 
@@ -204,69 +202,18 @@ export function RegistryScreen({
     }
   };
 
-  const orderKey = registryQueue.regFiles.map((r) => r.path).join("|");
-
-  useLayoutEffect(() => {
-    if (prevTopsRef.current.size === 0 || prefersReducedMotion()) {
-      prevTopsRef.current.clear();
-      return;
-    }
-
-    const prevTops = new Map(prevTopsRef.current);
-    prevTopsRef.current.clear();
-
-    const moved: HTMLDivElement[] = [];
-    for (const item of registryQueue.regFiles) {
-      const el = rowRefs.current.get(item.path);
-      const prevTop = prevTops.get(item.path);
-      if (!el || prevTop === undefined) continue;
-      const deltaY = prevTop - el.getBoundingClientRect().top;
-      if (Math.abs(deltaY) < 0.5) continue;
-      el.style.transition = "none";
-      el.style.transform = `translate3d(0, ${deltaY}px, 0)`;
-      moved.push(el);
-    }
-
-    if (moved.length === 0) return;
-    moved[0].getBoundingClientRect();
-
-    const cleanups: Array<{
-      el: HTMLDivElement;
-      onEnd: (ev: TransitionEvent) => void;
-    }> = [];
-    for (const el of moved) {
-      el.style.transition = "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)";
-      el.style.transform = "translate3d(0, 0, 0)";
-      const onEnd = (ev: TransitionEvent) => {
-        if (ev.propertyName !== "transform") return;
-        el.style.transition = "";
-        el.style.transform = "";
-        el.removeEventListener("transitionend", onEnd);
-      };
-      el.addEventListener("transitionend", onEnd);
-      cleanups.push({ el, onEnd });
-    }
-
-    return () => {
-      for (const { el, onEnd } of cleanups) {
-        el.removeEventListener("transitionend", onEnd);
-        el.style.transition = "";
-        el.style.transform = "";
-      }
-    };
-  }, [orderKey]);
+  const rowKeys = useMemo(
+    () => registryQueue.regFiles.map((r) => r.path),
+    [registryQueue.regFiles]
+  );
+  const orderKey = rowKeys.join("|");
+  const { registerRow, capturePositions } = useFlipReorder(orderKey, rowKeys);
 
   const moveItem = (index: number, delta: -1 | 1) => {
     if (isBuilding) return;
     const nextIdx = index + delta;
     if (nextIdx < 0 || nextIdx >= registryQueue.regFiles.length) return;
-    prevTopsRef.current.clear();
-    for (const item of registryQueue.regFiles) {
-      const el = rowRefs.current.get(item.path);
-      if (el) {
-        prevTopsRef.current.set(item.path, el.getBoundingClientRect().top);
-      }
-    }
+    capturePositions();
     onChangeRegistryQueue((prev) => {
       const targetIdx = index + delta;
       if (index < 0 || index >= prev.regFiles.length) return prev;
@@ -434,28 +381,28 @@ export function RegistryScreen({
                   const isSelected = activeItem?.path === item.path;
 
                   return (
-                    <FluentReveal
-                      key={item.path}
-                      ref={(el) => {
-                        if (el) rowRefs.current.set(item.path, el);
-                        else rowRefs.current.delete(item.path);
-                      }}
-                      onClick={() => setSelectedPath(item.path)}
-                      className={`px-4 py-3 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
-                        isSelected ? "bg-subtle" : "hover:bg-subtle"
-                      } ${!item.enabled ? "opacity-60" : ""}`}
-                    >
-                      <div className="flex items-start gap-3 min-w-0">
+                    <div key={item.path} ref={registerRow(item.path)}>
+                      <FluentReveal
+                        className={`px-4 py-3 flex items-center justify-between gap-3 transition-colors ${
+                          isSelected ? "bg-subtle" : "hover:bg-subtle"
+                        } ${!item.enabled ? "opacity-60" : ""}`}
+                      >
+                      <div className="flex items-start gap-3 min-w-0 flex-1">
                         <input
                           type="checkbox"
                           disabled={isBuilding}
                           checked={item.enabled}
                           title={t("screens.registry.enableToggle")}
-                          onClick={(e) => e.stopPropagation()}
+                          aria-label={`${t("screens.registry.enableToggle")}: ${baseName}`}
                           onChange={() => toggleEnabled(item.path)}
                           className="mt-1 accent-accent shrink-0"
                         />
-                        <div className="min-w-0 space-y-1">
+                        <button
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => setSelectedPath(item.path)}
+                          className="min-w-0 flex-1 space-y-1 text-left rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/30"
+                        >
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-[13.5px] font-semibold text-text-primary truncate">
                               {baseName}
@@ -499,19 +446,17 @@ export function RegistryScreen({
                               ))}
                             </div>
                           )}
-                        </div>
+                        </button>
                       </div>
 
-                      <div
-                        className="flex items-center gap-1 shrink-0"
-                        onClick={(e) => e.stopPropagation()}
-                      >
+                      <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
                           disabled={isBuilding || idx === 0}
                           onClick={() => moveItem(idx, -1)}
                           title={t("screens.registry.moveUp")}
-                          className="p-1.5 rounded hover:bg-canvas text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.94] disabled:opacity-35 disabled:cursor-not-allowed disabled:active:scale-100"
+                          aria-label={`${t("screens.registry.moveUp")}: ${baseName}`}
+                          className="p-1.5 rounded hover:bg-canvas text-text-secondary hover:text-text-primary transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-35 disabled:cursor-not-allowed disabled:active:scale-100"
                         >
                           <ArrowUp className="w-3.5 h-3.5" strokeWidth={1.7} />
                         </button>
@@ -523,7 +468,8 @@ export function RegistryScreen({
                           }
                           onClick={() => moveItem(idx, 1)}
                           title={t("screens.registry.moveDown")}
-                          className="p-1.5 rounded hover:bg-canvas text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.94] disabled:opacity-35 disabled:cursor-not-allowed disabled:active:scale-100"
+                          aria-label={`${t("screens.registry.moveDown")}: ${baseName}`}
+                          className="p-1.5 rounded hover:bg-canvas text-text-secondary hover:text-text-primary transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-35 disabled:cursor-not-allowed disabled:active:scale-100"
                         >
                           <ArrowDown className="w-3.5 h-3.5" strokeWidth={1.7} />
                         </button>
@@ -532,12 +478,14 @@ export function RegistryScreen({
                           disabled={isBuilding}
                           onClick={() => removeItem(item.path)}
                           title={t("screens.registry.remove")}
-                          className="p-1.5 rounded hover:bg-status-danger-bg text-text-secondary hover:text-status-danger transition-all duration-150 active:scale-[0.94] disabled:opacity-35 disabled:cursor-not-allowed disabled:active:scale-100"
+                          aria-label={`${t("screens.registry.remove")}: ${baseName}`}
+                          className="p-1.5 rounded hover:bg-status-danger-bg text-text-secondary hover:text-status-danger transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-35 disabled:cursor-not-allowed disabled:active:scale-100"
                         >
                           <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
                         </button>
                       </div>
-                    </FluentReveal>
+                      </FluentReveal>
+                    </div>
                   );
                 })}
               </div>

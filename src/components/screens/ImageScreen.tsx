@@ -1,3 +1,4 @@
+import { useId, useRef, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -62,6 +63,8 @@ export function ImageScreen({
   isBuilding = false,
 }: ImageScreenProps) {
   const { t } = useTranslation();
+  const editionsHeadingId = useId();
+  const editionButtonRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
   const handleBrowseImage = async () => {
     if (inspecting || isBuilding) return;
@@ -93,6 +96,41 @@ export function ImageScreen({
     return reason;
   };
 
+  const supportedEditions =
+    inspection?.editions.filter((ed) => ed.isSupported) ?? [];
+  const focusableEditionIndex =
+    selectedIndex !== null &&
+    supportedEditions.some((ed) => ed.index === selectedIndex)
+      ? selectedIndex
+      : supportedEditions[0]?.index ?? null;
+
+  const handleEditionKeyDown = (
+    e: KeyboardEvent<HTMLButtonElement>,
+    currentIndex: number
+  ) => {
+    if (isBuilding || catalogLoading || supportedEditions.length === 0) return;
+    const pos = supportedEditions.findIndex((ed) => ed.index === currentIndex);
+    if (pos === -1) return;
+
+    let nextPos: number | null = null;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+      nextPos = (pos + 1) % supportedEditions.length;
+    } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+      nextPos =
+        (pos - 1 + supportedEditions.length) % supportedEditions.length;
+    } else if (e.key === "Home") {
+      nextPos = 0;
+    } else if (e.key === "End") {
+      nextPos = supportedEditions.length - 1;
+    }
+
+    if (nextPos === null) return;
+    e.preventDefault();
+    const target = supportedEditions[nextPos];
+    onSelectEditionIndex(target.index);
+    editionButtonRefs.current[target.index]?.focus();
+  };
+
   return (
     <div className="space-y-4">
       <ScreenHeader
@@ -103,7 +141,7 @@ export function ImageScreen({
             type="button"
             onClick={handleBrowseImage}
             disabled={inspecting || isBuilding}
-            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-60 disabled:active:scale-100 disabled:cursor-not-allowed"
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-60 disabled:active:scale-100 disabled:cursor-not-allowed"
           >
             {inspecting ? (
               <Loader2 className="w-4 h-4 animate-spin" strokeWidth={1.7} />
@@ -137,7 +175,7 @@ export function ImageScreen({
                 type="button"
                 onClick={handleBrowseImage}
                 disabled={inspecting || isBuilding}
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed disabled:active:scale-100"
               >
                 <FolderOpen className="w-4 h-4" strokeWidth={1.7} />
                 <span>{t("screens.image.selectBtn")}</span>
@@ -155,7 +193,7 @@ export function ImageScreen({
                         url: "https://www.microsoft.com/software-download/windows11",
                       }).catch(() => {})
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
                   >
                     <span>{t("screens.image.downloadMicrosoft")}</span>
                     <ExternalLink className="w-3.5 h-3.5 text-text-secondary" strokeWidth={1.6} />
@@ -167,7 +205,7 @@ export function ImageScreen({
                         url: "https://uupdump.net/",
                       }).catch(() => {})
                     }
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
                   >
                     <span>{t("screens.image.buildUupDump")}</span>
                     <ExternalLink className="w-3.5 h-3.5 text-text-secondary" strokeWidth={1.6} />
@@ -270,7 +308,10 @@ export function ImageScreen({
             <FluentReveal className="bg-surface border border-border-subtle rounded-lg overflow-hidden">
               <div className="px-5 py-3.5 border-b border-border-subtle flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-[14px] font-semibold text-text-primary">
+                  <h2
+                    id={editionsHeadingId}
+                    className="text-[14px] font-semibold text-text-primary"
+                  >
                     {t("screens.image.editionsTitle")}
                   </h2>
                   <p className="text-[12px] text-text-secondary mt-0.5">
@@ -279,16 +320,32 @@ export function ImageScreen({
                 </div>
               </div>
 
-              <div className="divide-y divide-border-subtle">
+              <div
+                role="radiogroup"
+                aria-labelledby={editionsHeadingId}
+                className="divide-y divide-border-subtle"
+              >
                 {inspection.editions.map((ed) => {
                   const selected = selectedIndex === ed.index;
                   const disabled = !ed.isSupported || isBuilding || catalogLoading;
+                  const rowTabIndex = disabled
+                    ? -1
+                    : ed.index === focusableEditionIndex
+                    ? 0
+                    : -1;
                   return (
                     <button
                       key={ed.index}
+                      ref={(el) => {
+                        editionButtonRefs.current[ed.index] = el;
+                      }}
                       type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      tabIndex={rowTabIndex}
                       disabled={disabled}
                       onClick={() => onSelectEditionIndex(ed.index)}
+                      onKeyDown={(e) => handleEditionKeyDown(e, ed.index)}
                       className={`w-full text-left px-5 py-3 flex items-center justify-between gap-4 transition-colors ${
                         disabled
                           ? "opacity-55 cursor-not-allowed bg-subtle"
@@ -299,7 +356,7 @@ export function ImageScreen({
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <span
-                          className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-all duration-150 ${
+                          className={`w-4 h-4 rounded-full border flex items-center justify-center shrink-0 transition-colors duration-150 ${
                             selected
                               ? "border-accent bg-accent"
                               : "border-text-secondary/50 bg-surface"
@@ -402,7 +459,7 @@ export function ImageScreen({
                   type="button"
                   disabled={isBuilding || inspecting}
                   onClick={onReloadCatalog}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium bg-subtle hover:bg-border-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium bg-subtle hover:bg-border-subtle text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
                 >
                   <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.6} />
                   {t("screens.image.reloadCatalog")}

@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, FolderOpen } from "lucide-react";
 import { FluentButton } from "../ui/FluentButton";
@@ -27,6 +28,8 @@ export function WorkspaceSettingsSection({
   onClearOscdimg,
 }: WorkspaceSettingsSectionProps) {
   const { t } = useTranslation();
+  const workspaceInputId = useId();
+  const oscdimgInputId = useId();
 
   const showFreeSpace = Boolean(
     envStatus &&
@@ -38,16 +41,20 @@ export function WorkspaceSettingsSection({
     <>
       {/* Workspace Directory */}
       <div className="space-y-2">
-        <label className="block text-[13px] font-semibold text-text-primary">
+        <label
+          htmlFor={workspaceInputId}
+          className="block text-[13px] font-semibold text-text-primary"
+        >
           {t("settings.workspaceLabel")}
         </label>
         <div className="flex items-center gap-2">
           <input
+            id={workspaceInputId}
             type="text"
             value={workspaceDir}
             disabled={disabled}
             onChange={(e) => onChangeWorkspaceDir(e.target.value)}
-            className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-60"
+            className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-60"
           />
           <FluentButton
             variant="secondary"
@@ -85,17 +92,21 @@ export function WorkspaceSettingsSection({
 
       {/* oscdimg.exe optional path */}
       <div className="space-y-2">
-        <label className="block text-[13px] font-semibold text-text-primary">
+        <label
+          htmlFor={oscdimgInputId}
+          className="block text-[13px] font-semibold text-text-primary"
+        >
           {t("settings.oscdimgLabel")}
         </label>
         <div className="flex items-center gap-2">
           <input
+            id={oscdimgInputId}
             type="text"
             value={oscdimgPath}
             disabled={disabled}
             placeholder="C:\Program Files (x86)\Windows Kits\10\...\oscdimg.exe"
             onChange={(e) => onChangeOscdimgPath(e.target.value)}
-            className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-60"
+            className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-60"
           />
           <FluentButton
             variant="secondary"

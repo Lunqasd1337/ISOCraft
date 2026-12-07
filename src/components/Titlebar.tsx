@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { FluentSegmentedControl } from "./FluentMotion";
+import { prefersReducedMotion } from "../utils/motion";
 import { useAvailableAppVersion } from "../stores/appUpdaterStore";
 import type { AppLanguage, AppTheme } from "../types/studio";
 
@@ -104,7 +105,9 @@ export function Titlebar({
       : t("titlebar.themeSystem");
 
   const handleThemeClick = () => {
-    setThemeSpinTick((v) => v + 1);
+    if (!prefersReducedMotion()) {
+      setThemeSpinTick((v) => v + 1);
+    }
     onCycleTheme();
   };
 
@@ -177,7 +180,7 @@ export function Titlebar({
           onClick={handleThemeClick}
           title={themeTitle}
           aria-label={themeTitle}
-          className="w-8 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.95]"
+          className="w-8 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:active:scale-100"
         >
           {themeIcon}
         </button>
@@ -194,10 +197,10 @@ export function Titlebar({
               : t("titlebar.settings")
           }
           aria-label={t("titlebar.settings")}
-          className="group relative w-8 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.95]"
+          className="group relative w-8 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:active:scale-100"
         >
           <Settings
-            className="w-4 h-4 transition-transform duration-200 group-hover:rotate-45"
+            className="w-4 h-4 transition-transform duration-200 motion-safe:group-hover:rotate-45"
             strokeWidth={1.6}
           />
           {availableAppVersion && (

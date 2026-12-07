@@ -119,7 +119,7 @@ export class ErrorBoundary extends Component<
               type="button"
               onClick={this.handleExportDiagnostics}
               disabled={exporting}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:active:scale-100"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:active:scale-100"
             >
               <Download className="w-3.5 h-3.5" strokeWidth={1.6} />
               <span>{i18n.t("errorBoundary.exportDiagBtn")}</span>
@@ -127,7 +127,7 @@ export class ErrorBoundary extends Component<
             <button
               type="button"
               onClick={this.handleReload}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98]"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-fluent motion-safe:active:scale-[0.98] disabled:active:scale-100"
             >
               <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.7} />
               <span>{i18n.t("errorBoundary.reloadBtn")}</span>

@@ -13,7 +13,7 @@ import { AlertBanner } from "./ui/AlertBanner";
 import { FluentButton } from "./ui/FluentButton";
 import { useIsUpdatingApp } from "../stores/appUpdaterStore";
 import { localizeApiError, toBackendError } from "../utils/backendErrors";
-import { prefersReducedMotion } from "../utils/motion";
+import { MOTION_DURATION_MS, prefersReducedMotion } from "../utils/motion";
 import type {
   AppSettings,
   BackendErrorValue,
@@ -50,6 +50,8 @@ export function SettingsModal({
   const [refreshing, setRefreshing] = useState(false);
   const [refreshSpinning, setRefreshSpinning] = useState(false);
   const refreshingRef = useRef(false);
+  const spinStartedAtRef = useRef(0);
+  const spinStopTimerRef = useRef<number | null>(null);
   const [error, setError] = useState<BackendErrorValue | null>(null);
   const [appVersion, setAppVersion] = useState<string | null>(null);
   const [storageStats, setStorageStats] = useState<WorkspaceStorageStats | null>(null);
@@ -94,6 +96,10 @@ export function SettingsModal({
     return () => {
       active = false;
       mountedRef.current = false;
+      if (spinStopTimerRef.current !== null) {
+        window.clearTimeout(spinStopTimerRef.current);
+        spinStopTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -144,7 +150,12 @@ export function SettingsModal({
     refreshingRef.current = true;
     setError(null);
     setRefreshing(true);
-    setRefreshSpinning(true);
+    if (spinStopTimerRef.current !== null) {
+      window.clearTimeout(spinStopTimerRef.current);
+      spinStopTimerRef.current = null;
+    }
+    spinStartedAtRef.current = performance.now();
+    setRefreshSpinning(!prefersReducedMotion());
     try {
       await onRefreshEnv();
     } catch (err) {
@@ -157,6 +168,19 @@ export function SettingsModal({
         setRefreshing(false);
         if (prefersReducedMotion()) {
           setRefreshSpinning(false);
+        } else {
+          const elapsed = performance.now() - spinStartedAtRef.current;
+          const remaining = Math.max(0, MOTION_DURATION_MS.spin - elapsed);
+          if (remaining === 0) {
+            setRefreshSpinning(false);
+          } else {
+            spinStopTimerRef.current = window.setTimeout(() => {
+              spinStopTimerRef.current = null;
+              if (mountedRef.current) {
+                setRefreshSpinning(false);
+              }
+            }, remaining);
+          }
         }
       }
     }
@@ -196,7 +220,7 @@ export function SettingsModal({
       await onRefreshEnv();
       if (mountedRef.current) {
         setSaving(false);
-        requestClose();
+        requestClose({ force: true });
       }
     } catch (err) {
       if (mountedRef.current) {
@@ -228,8 +252,8 @@ export function SettingsModal({
           type="button"
           onClick={requestClose}
           disabled={isModalLocked}
-          aria-label={t("settings.cancel")}
-          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:active:scale-100"
+          aria-label={t("modals.closeAria")}
+          className="w-7 h-7 rounded-md flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-40 disabled:active:scale-100"
         >
           <X className="w-4 h-4" strokeWidth={1.75} />
         </button>
@@ -264,11 +288,6 @@ export function SettingsModal({
           refreshSpinning={refreshSpinning}
           disabled={isClosing}
           onRefresh={() => void handleRefresh()}
-          onSpinAnimationEnd={() => {
-            if (!refreshingRef.current) {
-              setRefreshSpinning(false);
-            }
-          }}
         />
 
         <AppUpdatesSection

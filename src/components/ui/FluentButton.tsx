@@ -31,7 +31,7 @@ const VARIANT_CLASSES: Record<FluentButtonVariant, string> = {
   ghost:
     "bg-transparent hover:bg-subtle text-text-secondary hover:text-text-primary font-medium border border-transparent",
   danger:
-    "bg-status-danger text-white hover:opacity-90 font-semibold border border-transparent",
+    "bg-status-danger text-status-danger-fg hover:opacity-90 font-semibold border border-transparent",
   dangerSubtle:
     "bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary font-medium border border-transparent",
   dangerOutline:
@@ -61,7 +61,7 @@ export function FluentButton({
     <button
       type={type}
       disabled={Boolean(disabled || loading)}
-      className={`inline-flex items-center justify-center transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0 ${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`.trim()}
+      className={`inline-flex items-center justify-center transition-fluent motion-safe:active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0 ${VARIANT_CLASSES[variant]} ${SIZE_CLASSES[size]} ${className}`.trim()}
       {...rest}
     >
       {loading ? (

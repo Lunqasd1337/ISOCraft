@@ -20,6 +20,7 @@ import {
   type ContextMenuItem,
   type ContextMenuSnapshot,
 } from "../utils/contextMenu";
+import { MOTION_DURATION_MS, prefersReducedMotion } from "../utils/motion";
 
 type EditableInputElement = HTMLInputElement | HTMLTextAreaElement;
 
@@ -35,8 +36,10 @@ interface TargetContext {
 }
 
 interface MenuState {
+  id: number;
   anchorX: number;
   anchorY: number;
+  openedByKeyboard: boolean;
   items: ContextMenuItem[];
   target: TargetContext;
 }
@@ -78,6 +81,7 @@ function restoreInputSelection(
   el: EditableInputElement,
   target: TargetContext
 ): void {
+  if (!el.isConnected) return;
   el.focus({ preventScroll: true });
   if (target.selectionStart !== null && target.selectionEnd !== null) {
     try {
@@ -96,6 +100,7 @@ function restoreContentEditableSelection(
   el: HTMLElement,
   range: Range | null
 ): void {
+  if (!el.isConnected) return;
   el.focus({ preventScroll: true });
   if (!range) return;
   try {
@@ -135,24 +140,26 @@ function deleteSelectedRange(
   target: TargetContext
 ): void {
   const prevValue = el.value;
+  const hasRange =
+    target.selectionStart !== null &&
+    target.selectionEnd !== null &&
+    target.selectionEnd > target.selectionStart;
+  const expectedValue = hasRange
+    ? prevValue.slice(0, target.selectionStart!) +
+      prevValue.slice(target.selectionEnd!)
+    : prevValue;
+
   let executed = false;
   try {
     executed = document.execCommand("delete");
   } catch {
     executed = false;
   }
-  if (executed && el.value !== prevValue) {
+  if (executed && (el.value === expectedValue || el.value !== prevValue)) {
     return;
   }
-  if (
-    target.selectionStart !== null &&
-    target.selectionEnd !== null &&
-    target.selectionEnd > target.selectionStart
-  ) {
-    const nextValue =
-      prevValue.slice(0, target.selectionStart) +
-      prevValue.slice(target.selectionEnd);
-    setNativeInputValue(el, nextValue, target.selectionStart);
+  if (hasRange) {
+    setNativeInputValue(el, expectedValue, target.selectionStart!);
   }
 }
 
@@ -167,16 +174,6 @@ function insertTextAtSelection(
   const sanitized = isSingleLine ? rawText.replace(/[\r\n]+/g, "") : rawText;
   if (!sanitized) return;
 
-  let executed = false;
-  try {
-    executed = document.execCommand("insertText", false, sanitized);
-  } catch {
-    executed = false;
-  }
-  if (executed && el.value !== prevValue) {
-    return;
-  }
-
   const start = target.selectionStart ?? prevValue.length;
   const end = target.selectionEnd ?? start;
   const before = prevValue.slice(0, start);
@@ -185,8 +182,19 @@ function insertTextAtSelection(
     el.maxLength > 0
       ? sanitized.slice(0, Math.max(0, el.maxLength - (before.length + after.length)))
       : sanitized;
-  const nextValue = before + inserted + after;
-  setNativeInputValue(el, nextValue, before.length + inserted.length);
+  const expectedValue = before + inserted + after;
+
+  let executed = false;
+  try {
+    executed = document.execCommand("insertText", false, sanitized);
+  } catch {
+    executed = false;
+  }
+  if (executed && (el.value === expectedValue || el.value !== prevValue)) {
+    return;
+  }
+
+  setNativeInputValue(el, expectedValue, before.length + inserted.length);
 }
 
 async function writeClipboardText(text: string): Promise<void> {
@@ -205,6 +213,7 @@ async function writeClipboardText(text: string): Promise<void> {
 }
 
 function selectContainerContents(container: HTMLElement): void {
+  if (!container.isConnected) return;
   const sel = window.getSelection();
   if (!sel) return;
   const range = document.createRange();
@@ -223,9 +232,39 @@ function getActionIndices(items: ContextMenuItem[]): number[] {
   return indices;
 }
 
+function resolveKeyboardAnchor(targetEl: HTMLElement | null): {
+  x: number;
+  y: number;
+} {
+  const sel = window.getSelection();
+  if (sel && sel.rangeCount > 0) {
+    const rect = sel.getRangeAt(0).getBoundingClientRect();
+    if (rect.width > 0 || rect.height > 0 || rect.left > 0 || rect.top > 0) {
+      return {
+        x: Math.round(rect.left),
+        y: Math.round(rect.bottom || rect.top),
+      };
+    }
+  }
+  if (targetEl) {
+    const rect = targetEl.getBoundingClientRect();
+    if (rect.width > 0 || rect.height > 0) {
+      return {
+        x: Math.round(rect.left + Math.min(24, rect.width / 2)),
+        y: Math.round(rect.top + Math.min(24, rect.height / 2)),
+      };
+    }
+  }
+  return {
+    x: Math.round(window.innerWidth / 2),
+    y: Math.round(window.innerHeight / 2),
+  };
+}
+
 export function AppContextMenu() {
   const { t } = useTranslation();
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const [isClosing, setIsClosing] = useState(false);
   const [activeIndex, setActiveIndex] = useState<number>(-1);
   const [coords, setCoords] = useState<{
     left: number;
@@ -237,30 +276,90 @@ export function AppContextMenu() {
   const menuRef = useRef<HTMLDivElement | null>(null);
   const menuStateRef = useRef<MenuState | null>(null);
   menuStateRef.current = menu;
+  const isClosingRef = useRef(false);
+  isClosingRef.current = isClosing;
   const activeIndexRef = useRef<number>(-1);
   activeIndexRef.current = activeIndex;
+  const openSeqRef = useRef(0);
+  const closeTimerRef = useRef<number | null>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
 
-  const closeMenu = useCallback(() => {
-    setMenu(null);
-    setActiveIndex(-1);
-    setCoords(null);
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
   }, []);
+
+  const closeMenu = useCallback(
+    (options?: { animate?: boolean; restoreFocus?: boolean }) => {
+      const animate = options?.animate ?? true;
+      const restoreFocus = options?.restoreFocus ?? false;
+
+      clearCloseTimer();
+      if (!menuStateRef.current) {
+        setIsClosing(false);
+        setActiveIndex(-1);
+        setCoords(null);
+        return;
+      }
+
+      const finishClose = () => {
+        setMenu(null);
+        setIsClosing(false);
+        setActiveIndex(-1);
+        setCoords(null);
+        if (
+          restoreFocus &&
+          previouslyFocusedRef.current &&
+          previouslyFocusedRef.current.isConnected
+        ) {
+          previouslyFocusedRef.current.focus({ preventScroll: true });
+        }
+        previouslyFocusedRef.current = null;
+      };
+
+      if (!animate || prefersReducedMotion()) {
+        finishClose();
+        return;
+      }
+
+      if (isClosingRef.current) return;
+      isClosingRef.current = true;
+      setIsClosing(true);
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
+        isClosingRef.current = false;
+        finishClose();
+      }, MOTION_DURATION_MS.menuExit);
+    },
+    [clearCloseTimer]
+  );
+
+  useEffect(() => {
+    return () => {
+      clearCloseTimer();
+    };
+  }, [clearCloseTimer]);
 
   const executeAction = useCallback(
     async (actionId: ContextMenuActionId, currentMenu: MenuState) => {
       const { target } = currentMenu;
-      closeMenu();
+      closeMenu({ animate: false, restoreFocus: false });
 
       switch (actionId) {
         case "undo": {
-          if (target.editableEl) {
+          if (target.editableEl && target.editableEl.isConnected) {
             target.editableEl.focus({ preventScroll: true });
             try {
               document.execCommand("undo");
             } catch {
               // Ignore
             }
-          } else if (target.contentEditableEl) {
+          } else if (
+            target.contentEditableEl &&
+            target.contentEditableEl.isConnected
+          ) {
             restoreContentEditableSelection(
               target.contentEditableEl,
               target.contentEditableRange
@@ -274,14 +373,17 @@ export function AppContextMenu() {
           break;
         }
         case "redo": {
-          if (target.editableEl) {
+          if (target.editableEl && target.editableEl.isConnected) {
             target.editableEl.focus({ preventScroll: true });
             try {
               document.execCommand("redo");
             } catch {
               // Ignore
             }
-          } else if (target.contentEditableEl) {
+          } else if (
+            target.contentEditableEl &&
+            target.contentEditableEl.isConnected
+          ) {
             restoreContentEditableSelection(
               target.contentEditableEl,
               target.contentEditableRange
@@ -295,9 +397,12 @@ export function AppContextMenu() {
           break;
         }
         case "copy": {
-          if (target.editableEl) {
+          if (target.editableEl && target.editableEl.isConnected) {
             restoreInputSelection(target.editableEl, target);
-          } else if (target.contentEditableEl) {
+          } else if (
+            target.contentEditableEl &&
+            target.contentEditableEl.isConnected
+          ) {
             restoreContentEditableSelection(
               target.contentEditableEl,
               target.contentEditableRange
@@ -309,13 +414,17 @@ export function AppContextMenu() {
           break;
         }
         case "cut": {
-          if (target.editableEl) {
+          if (target.editableEl && target.editableEl.isConnected) {
             restoreInputSelection(target.editableEl, target);
             const text = target.selectedText;
             await writeClipboardText(text);
+            if (!target.editableEl.isConnected) return;
             restoreInputSelection(target.editableEl, target);
             deleteSelectedRange(target.editableEl, target);
-          } else if (target.contentEditableEl) {
+          } else if (
+            target.contentEditableEl &&
+            target.contentEditableEl.isConnected
+          ) {
             restoreContentEditableSelection(
               target.contentEditableEl,
               target.contentEditableRange
@@ -323,6 +432,7 @@ export function AppContextMenu() {
             const text =
               target.selectedText || (window.getSelection()?.toString() ?? "");
             await writeClipboardText(text);
+            if (!target.contentEditableEl.isConnected) return;
             restoreContentEditableSelection(
               target.contentEditableEl,
               target.contentEditableRange
@@ -363,10 +473,13 @@ export function AppContextMenu() {
           break;
         }
         case "delete": {
-          if (target.editableEl) {
+          if (target.editableEl && target.editableEl.isConnected) {
             restoreInputSelection(target.editableEl, target);
             deleteSelectedRange(target.editableEl, target);
-          } else if (target.contentEditableEl) {
+          } else if (
+            target.contentEditableEl &&
+            target.contentEditableEl.isConnected
+          ) {
             restoreContentEditableSelection(
               target.contentEditableEl,
               target.contentEditableRange
@@ -380,13 +493,19 @@ export function AppContextMenu() {
           break;
         }
         case "selectAll": {
-          if (target.editableEl) {
+          if (target.editableEl && target.editableEl.isConnected) {
             target.editableEl.focus({ preventScroll: true });
             target.editableEl.select();
-          } else if (target.contentEditableEl) {
+          } else if (
+            target.contentEditableEl &&
+            target.contentEditableEl.isConnected
+          ) {
             target.contentEditableEl.focus({ preventScroll: true });
             selectContainerContents(target.contentEditableEl);
-          } else if (target.selectableContainer) {
+          } else if (
+            target.selectableContainer &&
+            target.selectableContainer.isConnected
+          ) {
             selectContainerContents(target.selectableContainer);
           }
           break;
@@ -397,6 +516,38 @@ export function AppContextMenu() {
   );
 
   useEffect(() => {
+    const openNewMenu = (
+      anchorX: number,
+      anchorY: number,
+      openedByKeyboard: boolean,
+      items: ContextMenuItem[],
+      target: TargetContext
+    ) => {
+      clearCloseTimer();
+      isClosingRef.current = false;
+      setIsClosing(false);
+      setCoords(null);
+
+      const firstEnabled = openedByKeyboard
+        ? getActionIndices(items)[0] ?? -1
+        : -1;
+      setActiveIndex(firstEnabled);
+
+      previouslyFocusedRef.current =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+
+      setMenu({
+        id: ++openSeqRef.current,
+        anchorX,
+        anchorY,
+        openedByKeyboard,
+        items,
+        target,
+      });
+    };
+
     const handleContextMenu = (e: MouseEvent) => {
       e.preventDefault();
 
@@ -411,6 +562,16 @@ export function AppContextMenu() {
       if (targetEl && menuRef.current?.contains(targetEl)) {
         return;
       }
+
+      const openedByKeyboard = e.clientX === 0 && e.clientY === 0;
+      const anchor = openedByKeyboard
+        ? resolveKeyboardAnchor(
+            targetEl ??
+              (document.activeElement instanceof HTMLElement
+                ? document.activeElement
+                : null)
+          )
+        : { x: e.clientX, y: e.clientY };
 
       const inputOrTextarea = targetEl?.closest("input, textarea") as
         | EditableInputElement
@@ -468,26 +629,19 @@ export function AppContextMenu() {
 
         const items = buildContextMenuItems(snapshot);
         if (items.length === 0) {
-          closeMenu();
+          closeMenu({ animate: false });
           return;
         }
 
-        setCoords(null);
-        setActiveIndex(-1);
-        setMenu({
-          anchorX: e.clientX,
-          anchorY: e.clientY,
-          items,
-          target: {
-            editableEl: inputOrTextarea,
-            contentEditableEl: null,
-            contentEditableRange: null,
-            selectionStart: start,
-            selectionEnd: end,
-            selectionDirection: direction,
-            selectedText,
-            selectableContainer: null,
-          },
+        openNewMenu(anchor.x, anchor.y, openedByKeyboard, items, {
+          editableEl: inputOrTextarea,
+          contentEditableEl: null,
+          contentEditableRange: null,
+          selectionStart: start,
+          selectionEnd: end,
+          selectionDirection: direction,
+          selectedText,
+          selectableContainer: null,
         });
         return;
       }
@@ -520,26 +674,19 @@ export function AppContextMenu() {
           canSelectContainer: false,
         });
         if (items.length === 0) {
-          closeMenu();
+          closeMenu({ animate: false });
           return;
         }
 
-        setCoords(null);
-        setActiveIndex(-1);
-        setMenu({
-          anchorX: e.clientX,
-          anchorY: e.clientY,
-          items,
-          target: {
-            editableEl: null,
-            contentEditableEl,
-            contentEditableRange: range,
-            selectionStart: null,
-            selectionEnd: null,
-            selectionDirection: null,
-            selectedText,
-            selectableContainer: null,
-          },
+        openNewMenu(anchor.x, anchor.y, openedByKeyboard, items, {
+          editableEl: null,
+          contentEditableEl,
+          contentEditableRange: range,
+          selectionStart: null,
+          selectionEnd: null,
+          selectionDirection: null,
+          selectedText,
+          selectableContainer: null,
         });
         return;
       }
@@ -579,32 +726,25 @@ export function AppContextMenu() {
       }
 
       if (!snapshot) {
-        closeMenu();
+        closeMenu({ animate: false });
         return;
       }
 
       const items = buildContextMenuItems(snapshot);
       if (items.length === 0) {
-        closeMenu();
+        closeMenu({ animate: false });
         return;
       }
 
-      setCoords(null);
-      setActiveIndex(-1);
-      setMenu({
-        anchorX: e.clientX,
-        anchorY: e.clientY,
-        items,
-        target: {
-          editableEl: null,
-          contentEditableEl: null,
-          contentEditableRange: null,
-          selectionStart: null,
-          selectionEnd: null,
-          selectionDirection: null,
-          selectedText,
-          selectableContainer: canSelectContainer ? selectableContainer : null,
-        },
+      openNewMenu(anchor.x, anchor.y, openedByKeyboard, items, {
+        editableEl: null,
+        contentEditableEl: null,
+        contentEditableRange: null,
+        selectionStart: null,
+        selectionEnd: null,
+        selectionDirection: null,
+        selectedText,
+        selectableContainer: canSelectContainer ? selectableContainer : null,
       });
     };
 
@@ -616,17 +756,17 @@ export function AppContextMenu() {
       }
 
       const currentMenu = menuStateRef.current;
-      if (!currentMenu) return;
+      if (!currentMenu || isClosingRef.current) return;
 
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();
-        closeMenu();
+        closeMenu({ animate: true, restoreFocus: true });
         return;
       }
 
       if (e.key === "Tab") {
-        closeMenu();
+        closeMenu({ animate: true, restoreFocus: false });
         return;
       }
 
@@ -636,6 +776,7 @@ export function AppContextMenu() {
       if (e.key === "ArrowDown") {
         e.preventDefault();
         e.stopPropagation();
+        menuRef.current?.focus({ preventScroll: true });
         const curPos = enabledIndices.indexOf(activeIndexRef.current);
         const nextIdx =
           curPos === -1
@@ -648,6 +789,7 @@ export function AppContextMenu() {
       if (e.key === "ArrowUp") {
         e.preventDefault();
         e.stopPropagation();
+        menuRef.current?.focus({ preventScroll: true });
         const curPos = enabledIndices.indexOf(activeIndexRef.current);
         const nextIdx =
           curPos <= 0
@@ -660,6 +802,7 @@ export function AppContextMenu() {
       if (e.key === "Home") {
         e.preventDefault();
         e.stopPropagation();
+        menuRef.current?.focus({ preventScroll: true });
         setActiveIndex(enabledIndices[0]);
         return;
       }
@@ -667,6 +810,7 @@ export function AppContextMenu() {
       if (e.key === "End") {
         e.preventDefault();
         e.stopPropagation();
+        menuRef.current?.focus({ preventScroll: true });
         setActiveIndex(enabledIndices[enabledIndices.length - 1]);
         return;
       }
@@ -682,24 +826,24 @@ export function AppContextMenu() {
     };
 
     const handlePointerDown = (e: PointerEvent) => {
-      if (!menuStateRef.current) return;
+      if (!menuStateRef.current || isClosingRef.current) return;
       if (e.target instanceof Node && menuRef.current?.contains(e.target)) {
         return;
       }
-      closeMenu();
+      closeMenu({ animate: true, restoreFocus: false });
     };
 
     const handleScroll = (e: Event) => {
-      if (!menuStateRef.current) return;
+      if (!menuStateRef.current || isClosingRef.current) return;
       if (e.target instanceof Node && menuRef.current?.contains(e.target)) {
         return;
       }
-      closeMenu();
+      closeMenu({ animate: true, restoreFocus: false });
     };
 
     const handleWindowDismiss = () => {
-      if (menuStateRef.current) {
-        closeMenu();
+      if (menuStateRef.current && !isClosingRef.current) {
+        closeMenu({ animate: false, restoreFocus: false });
       }
     };
 
@@ -718,7 +862,7 @@ export function AppContextMenu() {
       window.removeEventListener("blur", handleWindowDismiss);
       window.removeEventListener("resize", handleWindowDismiss);
     };
-  }, [closeMenu, executeAction]);
+  }, [clearCloseTimer, closeMenu, executeAction]);
 
   useLayoutEffect(() => {
     if (!menu) return;
@@ -735,6 +879,9 @@ export function AppContextMenu() {
         window.innerHeight
       )
     );
+    if (menu.openedByKeyboard) {
+      el.focus({ preventScroll: true });
+    }
   }, [menu]);
 
   if (!menu) return null;
@@ -745,11 +892,26 @@ export function AppContextMenu() {
     ? `${coords.originY} ${coords.originX}`
     : "top left";
 
+  const activeItem = activeIndex >= 0 ? menu.items[activeIndex] : undefined;
+  const activeDescendantId =
+    activeItem && activeItem.type === "action"
+      ? `app-context-menu-item-${activeItem.id}`
+      : undefined;
+
+  const animationClass = !coords
+    ? ""
+    : isClosing
+    ? "animate-fluent-menu-exit pointer-events-none"
+    : "animate-fluent-menu";
+
   return createPortal(
     <div
+      key={menu.id}
       ref={menuRef}
       role="menu"
+      tabIndex={-1}
       aria-label={t("contextMenu.ariaLabel")}
+      aria-activedescendant={activeDescendantId}
       onMouseDown={(e) => e.preventDefault()}
       style={{
         left,
@@ -757,7 +919,7 @@ export function AppContextMenu() {
         transformOrigin,
         visibility: coords ? "visible" : "hidden",
       }}
-      className="animate-fluent-menu fixed z-[100] min-w-[200px] p-1 rounded-lg bg-surface border border-border-subtle shadow-xl select-none"
+      className={`${animationClass} fixed z-[100] min-w-[200px] p-1 rounded-lg bg-surface border border-border-subtle shadow-xl select-none focus:outline-none`.trim()}
     >
       {menu.items.map((item, idx) => {
         if (item.type === "separator") {
@@ -776,6 +938,7 @@ export function AppContextMenu() {
         return (
           <button
             key={item.id}
+            id={`app-context-menu-item-${item.id}`}
             type="button"
             role="menuitem"
             disabled={item.disabled}

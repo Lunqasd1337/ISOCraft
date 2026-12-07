@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useDeferredValue,
+  useId,
   useMemo,
   useState,
   type Dispatch,
@@ -150,7 +151,7 @@ const FeatureListRow = memo(function FeatureListRow({
             onClick={() => onRevert(tab, item.name)}
             title={t("screens.features.revertOneBtn")}
             aria-label={t("screens.features.revertOneBtn")}
-            className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-surface border border-transparent hover:border-border-subtle transition-all duration-150 active:scale-[0.94] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
+            className="p-1.5 rounded-md text-text-secondary hover:text-text-primary hover:bg-surface border border-transparent hover:border-border-subtle transition-fluent motion-safe:active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
           >
             <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.7} />
           </button>
@@ -175,6 +176,7 @@ export function FeaturesScreen({
   const [search, setSearch] = useState("");
   const deferredSearch = useDeferredValue(search);
   const [filter, setFilter] = useState<FeatureFilter>("all");
+  const sxsInputId = useId();
 
   const translateDismState = useCallback(
     (state: string): string => {
@@ -474,6 +476,7 @@ export function FeaturesScreen({
             <FluentSegmentedControl
               value={tab}
               onChange={setTab}
+              ariaLabel={t("screens.features.tabAriaLabel")}
               variant="accent"
               size="md"
               options={[
@@ -501,6 +504,7 @@ export function FeaturesScreen({
               <FluentSegmentedControl
                 value={filter}
                 onChange={setFilter}
+                ariaLabel={t("screens.features.filterAriaLabel")}
                 variant="accent"
                 size="sm"
                 options={[
@@ -526,11 +530,15 @@ export function FeaturesScreen({
                 </div>
               )}
               <div className="space-y-1">
-                <label className="block text-[12px] text-text-secondary">
+                <label
+                  htmlFor={sxsInputId}
+                  className="block text-[12px] text-text-secondary"
+                >
                   {t("screens.features.sxsManualLabel")}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
+                    id={sxsInputId}
                     type="text"
                     disabled={isBuilding}
                     value={featuresQueue.customSxsPath ?? ""}
@@ -540,7 +548,7 @@ export function FeaturesScreen({
                         e.target.value.trim() ? e.target.value : null
                       )
                     }
-                    className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-50"
+                    className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-50"
                   />
                   <FluentButton
                     variant="secondary"
