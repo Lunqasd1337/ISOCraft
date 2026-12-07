@@ -13,10 +13,18 @@ export type SectionId =
 export type AppTheme = "light" | "dark" | "system";
 export type AppLanguage = "ru" | "en";
 
+export type ToolSource =
+  | "system"
+  | "bundled"
+  | "adk"
+  | "settings"
+  | "path"
+  | "missing";
+
 export interface ToolStatus {
   found: boolean;
   path: string | null;
-  source: "system" | "bundled" | "adk" | "settings" | "path" | "missing" | string;
+  source: ToolSource;
 }
 
 export interface EnvironmentStatus {
@@ -52,10 +60,12 @@ export interface WorkspaceStorageStats {
   downloadsFiles: number;
 }
 
+export type LogLevel = "info" | "warn" | "error";
+
 export interface LogEntry {
   id: number;
   timestamp: string;
-  level: "info" | "warn" | "error" | string;
+  level: LogLevel;
   message: string;
 }
 
@@ -218,10 +228,12 @@ export interface FeaturesQueueState {
   capabilityOverrides?: Record<string, { limitAccess: boolean; customSxsPath: string | null }>;
 }
 
+export type UpdateKind = "msu" | "cab" | "folder";
+
 export interface UpdateScanInfo {
   path: string;
   isDirectory: boolean;
-  kind: "msu" | "cab" | "folder" | string;
+  kind: UpdateKind;
   packageCount: number;
   totalBytes: number;
 }
@@ -284,7 +296,7 @@ export interface InstalledDriverInfo {
   publishedName: string;
   originalFileName: string;
   className: string;
-  category: DriverCategory | string;
+  category: DriverCategory;
   providerName: string;
   date: string;
   version: string;
@@ -338,9 +350,15 @@ export type OfflineHive =
   | "security"
   | "sam";
 
+export type RegOperationKind =
+  | "create_key"
+  | "delete_key"
+  | "set_value"
+  | "delete_value";
+
 export interface RegPreviewOperation {
   line: number;
-  kind: "create_key" | "delete_key" | "set_value" | "delete_value" | string;
+  kind: RegOperationKind;
   hive: OfflineHive;
   hiveDisplay: string;
   targetPath: string;

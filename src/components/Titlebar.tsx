@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { FluentSegmentedControl } from "./FluentMotion";
+import { useAvailableAppVersion } from "../stores/appUpdaterStore";
 import type { AppLanguage, AppTheme } from "../types/studio";
 
 interface TitlebarProps {
@@ -21,7 +22,6 @@ interface TitlebarProps {
   theme: AppTheme;
   onCycleTheme: () => void;
   onOpenSettings: () => void;
-  availableAppVersion?: string | null;
   isBusy?: boolean;
 }
 
@@ -36,10 +36,10 @@ export function Titlebar({
   theme,
   onCycleTheme,
   onOpenSettings,
-  availableAppVersion = null,
   isBusy = false,
 }: TitlebarProps) {
   const { t } = useTranslation();
+  const availableAppVersion = useAvailableAppVersion();
   const [maximized, setMaximized] = useState(false);
   const [themeSpinTick, setThemeSpinTick] = useState(0);
 

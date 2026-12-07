@@ -9,6 +9,7 @@ export type PendingResetAction =
 interface ConfirmResetModalProps {
   action: PendingResetAction;
   queuedCount: number;
+  hasCustomOutput?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -16,6 +17,7 @@ interface ConfirmResetModalProps {
 export function ConfirmResetModal({
   action,
   queuedCount,
+  hasCustomOutput = false,
   onCancel,
   onConfirm,
 }: ConfirmResetModalProps) {
@@ -43,7 +45,11 @@ export function ConfirmResetModal({
           </h3>
           <p className="text-[13px] text-text-secondary mt-1.5 leading-relaxed">
             {action.kind === "image"
-              ? t("confirmReset.imageDesc", { count: queuedCount })
+              ? queuedCount > 0
+                ? t("confirmReset.imageDesc", { count: queuedCount })
+                : hasCustomOutput
+                ? t("confirmReset.outputDesc")
+                : t("confirmReset.imageDesc", { count: 0 })
               : t("confirmReset.editionDesc", { count: queuedCount })}
           </p>
         </div>

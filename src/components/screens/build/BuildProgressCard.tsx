@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CheckCircle2, Circle, Download, Loader2, X } from "lucide-react";
 import { FluentReveal } from "../../FluentMotion";
+import { useBuildProgress } from "../../../stores/buildProgressStore";
 import { localizeApiError } from "../../../utils/backendErrors";
-import type { BackendErrorValue, BuildProgressEvent } from "../../../types/studio";
+import type { BackendErrorValue } from "../../../types/studio";
 
 const PIPELINE_STEPS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 
@@ -22,7 +23,6 @@ export type DiagStatus =
   | null;
 
 interface BuildProgressCardProps {
-  buildProgress: BuildProgressEvent | null;
   buildStartedAt: number | null;
   cancellingBuild?: boolean;
   cancelError?: BackendErrorValue | null;
@@ -33,7 +33,6 @@ interface BuildProgressCardProps {
 }
 
 export function BuildProgressCard({
-  buildProgress,
   buildStartedAt,
   cancellingBuild = false,
   cancelError = null,
@@ -43,6 +42,7 @@ export function BuildProgressCard({
   onCancelBuild,
 }: BuildProgressCardProps) {
   const { t } = useTranslation();
+  const buildProgress = useBuildProgress();
   const [elapsedSec, setElapsedSec] = useState(() =>
     buildStartedAt
       ? Math.max(0, Math.floor((Date.now() - buildStartedAt) / 1000))

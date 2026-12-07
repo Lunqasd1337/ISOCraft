@@ -30,14 +30,16 @@ export class ErrorBoundary extends Component<
   };
 
   static getDerivedStateFromError(error: Error): Partial<ErrorBoundaryState> {
-    return { error };
+    return { error, diagStatus: null };
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
     console.error("ISOCraft UI error boundary caught:", error, info);
+    const combinedStack =
+      [error.stack, info.componentStack].filter(Boolean).join("\n") || null;
     invoke("log_frontend_error", {
       message: error.message || String(error),
-      componentStack: info.componentStack || null,
+      componentStack: combinedStack,
     }).catch(() => {});
   }
 
@@ -47,7 +49,7 @@ export class ErrorBoundary extends Component<
 
   private handleExportDiagnostics = async () => {
     if (this.state.exporting) return;
-    this.setState({ exporting: true });
+    this.setState({ exporting: true, diagStatus: null });
     try {
       const dest = await save({
         defaultPath: "isocraft-diagnostics.log",
@@ -72,7 +74,10 @@ export class ErrorBoundary extends Component<
     }
 
     return (
-      <div className="h-screen w-screen bg-canvas text-text-primary flex items-center justify-center p-6">
+      <div
+        role="alert"
+        className="h-screen w-screen bg-canvas text-text-primary flex items-center justify-center p-6"
+      >
         <div className="w-full max-w-[520px] bg-surface border border-border-subtle rounded-lg shadow-xl p-6 space-y-4">
           <div className="flex items-start gap-3.5">
             <div className="w-10 h-10 rounded-full bg-status-danger-bg text-status-danger flex items-center justify-center shrink-0">
@@ -94,6 +99,7 @@ export class ErrorBoundary extends Component<
 
           {diagStatus && (
             <div
+              role="alert"
               className={`px-3 py-2 rounded-md text-[12px] break-all ${
                 diagStatus.ok
                   ? "bg-status-success-bg text-status-success"

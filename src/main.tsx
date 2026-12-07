@@ -10,7 +10,7 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ErrorBoundary>
       <App />
+      <AppContextMenu />
     </ErrorBoundary>
-    <AppContextMenu />
   </React.StrictMode>
 );

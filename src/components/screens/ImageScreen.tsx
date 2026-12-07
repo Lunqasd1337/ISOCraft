@@ -282,7 +282,7 @@ export function ImageScreen({
               <div className="divide-y divide-border-subtle">
                 {inspection.editions.map((ed) => {
                   const selected = selectedIndex === ed.index;
-                  const disabled = !ed.isSupported || isBuilding;
+                  const disabled = !ed.isSupported || isBuilding || catalogLoading;
                   return (
                     <button
                       key={ed.index}
@@ -400,7 +400,7 @@ export function ImageScreen({
               {!catalogLoading && (
                 <button
                   type="button"
-                  disabled={isBuilding}
+                  disabled={isBuilding || inspecting}
                   onClick={onReloadCatalog}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[12px] font-medium bg-subtle hover:bg-border-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
                 >

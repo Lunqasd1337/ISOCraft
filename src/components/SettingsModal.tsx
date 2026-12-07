@@ -5,8 +5,12 @@ import { prefersReducedMotion } from "../utils/motion";
 import { localizeApiError, toBackendError } from "../utils/backendErrors";
 import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import {
+  checkForAppUpdate,
+  installAppUpdate,
+  useAppUpdater,
+} from "../stores/appUpdaterStore";
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -22,30 +26,21 @@ import {
 import { formatBytes } from "../utils/format";
 import type {
   AppSettings,
-  AppUpdateInfo,
-  AppUpdateProgress,
   BackendErrorValue,
   EnvironmentStatus,
+  ToolSource,
   ToolStatus,
   WorkspaceStorageStats,
 } from "../types/studio";
 
 const GITHUB_RELEASES_URL = "https://github.com/Lunqasd1337/ISOCraft/releases";
 
-type UpdateStatus =
-  | "idle"
-  | "checking"
-  | "up-to-date"
-  | "available"
-  | "downloading"
-  | "installing"
-  | "error";
-
 interface SettingsModalProps {
   settings: AppSettings;
   envStatus: EnvironmentStatus | null;
   isBusy?: boolean;
   onRefreshEnv: () => Promise<void>;
+  onClearStorage: (target: "cache" | "downloads") => Promise<WorkspaceStorageStats>;
   onSave: (updated: AppSettings) => Promise<void>;
   onClose: () => void;
 }
@@ -55,6 +50,7 @@ export function SettingsModal({
   envStatus,
   isBusy = false,
   onRefreshEnv,
+  onClearStorage,
   onSave,
   onClose,
 }: SettingsModalProps) {
@@ -87,15 +83,13 @@ export function SettingsModal({
   );
 
   const mountedRef = useRef(true);
-  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
+  const {
+    status: updateStatus,
+    availableUpdate,
+    downloadProgress,
+    error: updateError,
+  } = useAppUpdater();
   const [updateCheckSpinning, setUpdateCheckSpinning] = useState(false);
-  const checkingRef = useRef(false);
-  const [availableUpdate, setAvailableUpdate] = useState<AppUpdateInfo | null>(null);
-  const [downloadProgress, setDownloadProgress] = useState<{
-    percent: number | null;
-    downloadedBytes: number;
-  }>({ percent: null, downloadedBytes: 0 });
-  const [updateError, setUpdateError] = useState<BackendErrorValue | null>(null);
 
   const isUpdateLocked =
     updateStatus === "downloading" || updateStatus === "installing";
@@ -107,7 +101,6 @@ export function SettingsModal({
   useEffect(() => {
     mountedRef.current = true;
     let active = true;
-    let unlistenUpdate: UnlistenFn | null = null;
 
     getVersion()
       .then((ver) => {
@@ -120,35 +113,9 @@ export function SettingsModal({
       })
       .catch(() => {});
 
-    listen<AppUpdateProgress>("app-update-progress", (event) => {
-      if (!active) return;
-      const p = event.payload;
-      if (p.event === "finished") {
-        setDownloadProgress({
-          percent: 100,
-          downloadedBytes: p.downloadedBytes,
-        });
-        setUpdateStatus("installing");
-      } else {
-        setDownloadProgress({
-          percent: p.percent,
-          downloadedBytes: p.downloadedBytes,
-        });
-      }
-    })
-      .then((fn) => {
-        if (!active) {
-          fn();
-        } else {
-          unlistenUpdate = fn;
-        }
-      })
-      .catch(() => {});
-
     return () => {
       active = false;
       mountedRef.current = false;
-      unlistenUpdate?.();
     };
   }, []);
 
@@ -203,28 +170,11 @@ export function SettingsModal({
   };
 
   const handleCheckUpdates = async () => {
-    if (checkingRef.current || isUpdateLocked) return;
-    checkingRef.current = true;
+    if (updateStatus === "checking" || isUpdateLocked) return;
     setUpdateCheckSpinning(true);
-    setUpdateStatus("checking");
-    setUpdateError(null);
-    setAvailableUpdate(null);
-
     try {
-      const update = await invoke<AppUpdateInfo | null>("check_app_update");
-      if (!mountedRef.current) return;
-      if (update) {
-        setAvailableUpdate(update);
-        setUpdateStatus("available");
-      } else {
-        setUpdateStatus("up-to-date");
-      }
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setUpdateError(toBackendError(err));
-      setUpdateStatus("error");
+      await checkForAppUpdate({ silent: false });
     } finally {
-      checkingRef.current = false;
       if (mountedRef.current && prefersReducedMotion()) {
         setUpdateCheckSpinning(false);
       }
@@ -232,19 +182,7 @@ export function SettingsModal({
   };
 
   const handleInstallUpdate = async () => {
-    if (!availableUpdate || isBusy || isUpdateLocked) return;
-
-    setUpdateStatus("downloading");
-    setUpdateError(null);
-    setDownloadProgress({ percent: 0, downloadedBytes: 0 });
-
-    try {
-      await invoke("install_app_update");
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setUpdateError(toBackendError(err));
-      setUpdateStatus("error");
-    }
+    await installAppUpdate(isBusy);
   };
 
   const isUpdatingBusy =
@@ -257,12 +195,9 @@ export function SettingsModal({
     setError(null);
     setClearingTarget(target);
     try {
-      const next = await invoke<WorkspaceStorageStats>("clear_workspace_storage", {
-        target,
-      });
+      const next = await onClearStorage(target);
       if (!mountedRef.current) return;
       setStorageStats(next);
-      await onRefreshEnv();
     } catch (err) {
       if (mountedRef.current) {
         setError(toBackendError(err));
@@ -299,7 +234,7 @@ export function SettingsModal({
     }
   };
 
-  const formatSource = (source: string) => {
+  const formatSource = (source: ToolSource) => {
     switch (source) {
       case "system":
         return t("settings.sourceSystem");
@@ -536,7 +471,7 @@ export function SettingsModal({
                 >
                   <RefreshCw
                     onAnimationIteration={() => {
-                      if (!checkingRef.current) {
+                      if (updateStatus !== "checking") {
                         setUpdateCheckSpinning(false);
                       }
                     }}

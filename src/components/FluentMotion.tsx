@@ -41,6 +41,43 @@ export function ScreenTransition({
   );
 }
 
+interface ScreenPanelProps {
+  isActive: boolean;
+  children: ReactNode;
+  className?: string;
+}
+
+export function ScreenPanel({
+  isActive,
+  children,
+  className = "",
+}: ScreenPanelProps) {
+  const readyRef = useRef(false);
+
+  useEffect(() => {
+    readyRef.current = isActive;
+  }, [isActive]);
+
+  useEffect(() => {
+    return () => {
+      readyRef.current = false;
+    };
+  }, []);
+
+  return (
+    <ScreenRevealReadyContext.Provider value={readyRef}>
+      <div
+        aria-hidden={!isActive || undefined}
+        className={
+          isActive ? `animate-fluent-screen ${className}`.trim() : "hidden"
+        }
+      >
+        {children}
+      </div>
+    </ScreenRevealReadyContext.Provider>
+  );
+}
+
 export function FluentReveal({
   className = "",
   children,
@@ -107,7 +144,7 @@ export function FluentSegmentedControl<T extends string>({
 
   const measureActive = () => {
     const btn = buttonRefs.current[value];
-    if (!btn) return null;
+    if (!btn || btn.offsetWidth === 0) return null;
     return {
       left: btn.offsetLeft,
       width: btn.offsetWidth,

@@ -156,22 +156,22 @@ cargo test --lib --workspace --locked --offline
 
 ## Фаза 4. Декомпозиция состояния фронтенда и устранение гонок
 
-- [ ] Усилить типы в [`studio.ts`](src/types/studio.ts): убрать избыточные расширения `| string` у дискриминируемых union-полей (`ToolStatus.source`, `LogEntry.level`, `UpdateScanInfo.kind`, `InstalledDriverInfo.category`, `RegPreviewOperation.kind`), добавить `ApiErrorPayload`, задействовать строгий `BuildConfig` в `start_build` и унифицировать общий маппер `buildPlanFromQueues(...)` для сборки и пресета с защитой `UNSAFE_KEYS` от prototype pollution.
-- [ ] **Внешние сторы на `useSyncExternalStore`:**
+- [x] Усилить типы в [`studio.ts`](src/types/studio.ts): убрать избыточные расширения `| string` у дискриминируемых union-полей (`ToolStatus.source`, `LogEntry.level`, `UpdateScanInfo.kind`, `InstalledDriverInfo.category`, `RegPreviewOperation.kind`), добавить `ApiErrorPayload`, задействовать строгий `BuildConfig` в `start_build` и унифицировать общий маппер `buildPlanFromQueues(...)` для сборки и пресета с защитой `UNSAFE_KEYS` от prototype pollution.
+- [x] **Внешние сторы на `useSyncExternalStore`:**
   - исправить [`useLogStore.ts`](src/hooks/useLogStore.ts): выполнять `await listen("app-log")` строго до вызова `invoke("get_logs")`, сливать буфер с сортировкой по `id`, удалить неиспользуемые экспорты (`clearLogStore`/`useLogCount`) и сбрасывать состояние в `destroyLogStore`;
   - создать `src/stores/buildProgressStore.ts` для изоляции частых тиков `build-progress` в `BuildProgressCard` и `StatusBar` без перерисовки оболочки;
   - создать `src/stores/appUpdaterStore.ts`, объединив фоновую проверку обновлений при запуске в [`App.tsx`](src/App.tsx) и ручное обновление в [`SettingsModal.tsx`](src/components/SettingsModal.tsx).
-- [ ] **Декомпозиция [`App.tsx`](src/App.tsx) и [`usePresetWorkflow.ts`](src/hooks/usePresetWorkflow.ts):**
+- [x] **Декомпозиция [`App.tsx`](src/App.tsx) и [`usePresetWorkflow.ts`](src/hooks/usePresetWorkflow.ts):**
   - выделить доменные контексты/хуки `StudioSettingsContext`, `ImageSessionContext`, `QueuesContext` (синхронизировать `updatesQueue.runComponentCleanup` с бейджем вкладки «Обновления» и учитывать непустые `output`-настройки в [`ConfirmResetModal.tsx`](src/components/ConfirmResetModal.tsx));
   - разделить [`usePresetWorkflow.ts`](src/hooks/usePresetWorkflow.ts) на чистые модули `presetSerializer.ts`, `presetImporter.ts`, `presetRelinker.ts` и тонкий хук.
-- [ ] **Устранение гонок и дефектов состояния:**
+- [x] **Устранение гонок и дефектов состояния:**
   - ввести единый флаг `isGlobalBusy` (`isBuilding`, `inspecting`, `catalogLoading`, `recovering`, `cancellingBuild`, `presetLoading`, `updatingApp`, `clearingStorage`); блокировать смену исходного образа и редакции во время `inspecting` / `catalogLoading`;
   - в `handleStartBuild` проверять `catalogLoading`, после `await save()` читать актуальный снимок состояния из `ref`; в `handleCancelBuild` проверять `isBuilding` и не дублировать `refreshEnvironment()`; добавить обработку ошибок `force_cancel_and_close` в [`App.tsx`](src/App.tsx#L441-L447);
   - в `usePresetWorkflow` захватывать счётчик `seq` ДО `await open()`, выставлять busy-лок (`presetLoading`) до открытия диалогов `open`/`save`, проверять `seq` в `catch`, сохранить `Object.create(null)` + `UNSAFE_KEYS` в `handleRemoveMissingPath` и не проглатывать ошибки сканирования при импорте пресета;
   - убрать нечистый побочный эффект `applyDomTheme` из updater-функции `setSettings`, защитить ранние клики смены языка/темы до завершения `init()` и очищать `themeTransitionTimer` при размонтировании;
   - исправить сброс фазы `beforeLogon` при перелинковке скриптов ([`usePresetWorkflow.ts`](src/hooks/usePresetWorkflow.ts#L961-L964)) и перезапись глобального `customSxsPath` при перелинковке точечного override ([`#L843-L846`](src/hooks/usePresetWorkflow.ts#L843-L846));
   - хранить в состоянии сырые объекты `ApiErrorPayload` вместо предлокализованных строк (динамический перевод баннеров при смене языка RU/EN).
-- [ ] Сохранять состояние посещённых экранов без размонтирования со сбросом `scrollTop = 0` при переключении раздела; перенести `<AppContextMenu />` внутрь `<ErrorBoundary>` ([`main.tsx`](src/main.tsx#L11-L14)); в [`ErrorBoundary.tsx`](src/components/ErrorBoundary.tsx) добавить `role="alert"`, сброс `diagStatus` и отправку стека падения через `log_frontend_error`.
+- [x] Сохранять состояние посещённых экранов без размонтирования со сбросом `scrollTop = 0` при переключении раздела; перенести `<AppContextMenu />` внутрь `<ErrorBoundary>` ([`main.tsx`](src/main.tsx#L11-L14)); в [`ErrorBoundary.tsx`](src/components/ErrorBoundary.tsx) добавить `role="alert"`, сброс `diagStatus` и отправку стека падения через `log_frontend_error`.
 
 **Проверка фазы 4:**
 ```powershell

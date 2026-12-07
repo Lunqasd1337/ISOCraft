@@ -1,5 +1,6 @@
 import { useTranslation } from "react-i18next";
 import { ArrowRight, Disc, Loader2, Terminal } from "lucide-react";
+import { useBuildPercent } from "../stores/buildProgressStore";
 
 interface StatusBarProps {
   imageLabel: string | null;
@@ -12,7 +13,6 @@ interface StatusBarProps {
   onPrimaryBuildClick: () => void;
   buildDisabled?: boolean;
   isBuilding?: boolean;
-  buildPercent?: number;
 }
 
 export function StatusBar({
@@ -26,9 +26,9 @@ export function StatusBar({
   onPrimaryBuildClick,
   buildDisabled = false,
   isBuilding = false,
-  buildPercent = 0,
 }: StatusBarProps) {
   const { t } = useTranslation();
+  const buildPercent = useBuildPercent();
 
   const fullLabel = imageLabel
     ? editionLabel

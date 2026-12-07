@@ -31,7 +31,6 @@ import type {
   AppsQueueState,
   AutounattendValidation,
   BackendErrorValue,
-  BuildProgressEvent,
   BuildResultState,
   DriversQueueState,
   FeaturesQueueState,
@@ -63,11 +62,11 @@ interface BuildScreenProps {
   onChangeOutput: (next: OutputOptions) => void;
   onNavigate: (section: SectionId) => void;
   isBuilding: boolean;
+  isBusy?: boolean;
   cancellingBuild?: boolean;
   cancelError?: BackendErrorValue | null;
   buildStartedAt?: number | null;
   presetLoading?: boolean;
-  buildProgress: BuildProgressEvent | null;
   buildResultMessage: BuildResultState | null;
   missingPresetPaths: MissingPresetPath[];
   presetBanner: PresetBannerState | null;
@@ -95,11 +94,11 @@ export function BuildScreen({
   onChangeOutput,
   onNavigate,
   isBuilding,
+  isBusy = false,
   cancellingBuild = false,
   cancelError = null,
   buildStartedAt = null,
   presetLoading = false,
-  buildProgress,
   buildResultMessage,
   missingPresetPaths,
   presetBanner,
@@ -417,7 +416,7 @@ export function BuildScreen({
           <>
             <button
               type="button"
-              disabled={!hasValidImage || isBuilding || presetLoading}
+              disabled={!hasValidImage || isBuilding || isBusy || presetLoading}
               onClick={onLoadPreset}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
             >
@@ -426,7 +425,7 @@ export function BuildScreen({
             </button>
             <button
               type="button"
-              disabled={!hasValidImage || isBuilding || presetLoading}
+              disabled={!hasValidImage || isBuilding || isBusy || presetLoading}
               onClick={onSavePreset}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
             >
@@ -439,32 +438,57 @@ export function BuildScreen({
 
       {presetBanner && (
         <FluentReveal
-          className={`flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg text-[12.5px] ${
+          className={`flex items-start justify-between gap-3 px-4 py-2.5 rounded-lg text-[12.5px] ${
             presetBanner.ok
-              ? "bg-status-success-bg text-status-success"
+              ? presetBanner.scanWarnings && presetBanner.scanWarnings.length > 0
+                ? "bg-status-warning-bg text-status-warning"
+                : "bg-status-success-bg text-status-success"
               : "bg-status-danger-bg text-status-danger"
           }`}
         >
-          <div className="flex items-center gap-2 min-w-0">
-            {presetBanner.ok ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+          <div className="flex items-start gap-2 min-w-0">
+            {presetBanner.ok &&
+            (!presetBanner.scanWarnings ||
+              presetBanner.scanWarnings.length === 0) ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
             ) : (
-              <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
             )}
-            <span className="break-all">
-              {presetBanner.ok
-                ? presetBanner.kind === "saved"
-                  ? t("screens.build.presetSaved", { path: presetBanner.path })
-                  : presetBanner.kind === "loadedWithMissing"
-                  ? t("screens.build.presetLoadedWithMissing", {
-                      path: presetBanner.path,
-                      count: presetBanner.count,
-                    })
-                  : t("screens.build.presetLoaded", { path: presetBanner.path })
-                : t("screens.build.presetError", {
-                    error: localizeApiError(presetBanner.error),
-                  })}
-            </span>
+            <div className="min-w-0 space-y-1">
+              <div className="break-all">
+                {presetBanner.ok
+                  ? presetBanner.kind === "saved"
+                    ? t("screens.build.presetSaved", { path: presetBanner.path })
+                    : presetBanner.kind === "loadedWithMissing"
+                    ? t("screens.build.presetLoadedWithMissing", {
+                        path: presetBanner.path,
+                        count: presetBanner.count,
+                      })
+                    : t("screens.build.presetLoaded", { path: presetBanner.path })
+                  : t("screens.build.presetError", {
+                      error: localizeApiError(presetBanner.error, t),
+                    })}
+              </div>
+              {presetBanner.ok &&
+                presetBanner.scanWarnings &&
+                presetBanner.scanWarnings.length > 0 && (
+                  <div className="text-[11.5px] space-y-0.5 pt-0.5">
+                    <div className="font-semibold">
+                      {t("screens.build.presetScanWarnings", {
+                        count: presetBanner.scanWarnings.length,
+                      })}
+                    </div>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {presetBanner.scanWarnings.map((w, idx) => (
+                        <li key={`${w.kind}-${w.path}-${idx}`} className="break-all">
+                          <span className="font-mono">{w.path}</span>:{" "}
+                          {localizeApiError(w.error, t)}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+            </div>
           </div>
           <button
             type="button"
@@ -485,7 +509,7 @@ export function BuildScreen({
         />
       ) : (
         <>
-          {!isBuilding && !presetLoading && missingPresetPaths.length > 0 && (
+          {!isBuilding && !isBusy && !presetLoading && missingPresetPaths.length > 0 && (
             <MissingPresetPathsCard
               missingPresetPaths={missingPresetPaths}
               onRelinkMissingPath={onRelinkMissingPath}
@@ -502,7 +526,6 @@ export function BuildScreen({
           {/* Card 2: Output Settings OR Active Build Progress */}
           {isBuilding ? (
             <BuildProgressCard
-              buildProgress={buildProgress}
               buildStartedAt={buildStartedAt}
               cancellingBuild={cancellingBuild}
               cancelError={cancelError}

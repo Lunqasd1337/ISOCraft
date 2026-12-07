@@ -35,6 +35,13 @@ async function loadFrontendModules() {
         export * as format from "./src/utils/format";
         export * as backendErrors from "./src/utils/backendErrors";
         export * as contextMenu from "./src/utils/contextMenu";
+        export * as buildPlan from "./src/utils/buildPlan";
+        export * as presetSerializer from "./src/utils/presetSerializer";
+        export * as presetImporter from "./src/utils/presetImporter";
+        export * as presetRelinker from "./src/utils/presetRelinker";
+        export * as useLogStore from "./src/hooks/useLogStore";
+        export * as buildProgressStore from "./src/stores/buildProgressStore";
+        export * as appUpdaterStore from "./src/stores/appUpdaterStore";
         export { default as i18n } from "./src/i18n";
       `,
       resolveDir: rootDir,
@@ -100,12 +107,25 @@ const {
   format,
   backendErrors,
   contextMenu,
+  buildPlan,
+  presetSerializer,
+  presetImporter,
+  presetRelinker,
+  useLogStore,
+  buildProgressStore,
+  appUpdaterStore,
   i18n,
 } = mod;
 
 let passed = 0;
 function test(name, fn) {
   fn();
+  passed += 1;
+  console.log(`  ok - ${name}`);
+}
+
+async function testAsync(name, fn) {
+  await fn();
   passed += 1;
   console.log(`  ok - ${name}`);
 }
@@ -805,6 +825,463 @@ test("contextMenu.clampMenuPosition places, flips, and clamps menu coordinates w
     originX: "left",
     originY: "top",
   });
+});
+
+test("buildPlan.buildConfigFromQueues and computeSidebarBadges handle overrides, boot.wim clamping, isoRoot filtering, and cleanup badge", () => {
+  const unsafeOverrides = JSON.parse(
+    '{"__proto__":{"enableAll":false,"customSxsPath":"evil"},"NetFx3":{"enableAll":true,"limitAccess":false,"customSxsPath":"D:\\\\sxs"}}'
+  );
+  const queues = {
+    appsQueue: { removeFamilies: ["Clipchamp.Clipchamp"], addPackages: [] },
+    featuresQueue: {
+      ...buildPlan.EMPTY_FEATURES_QUEUE,
+      enableFeatures: ["NetFx3", "__proto__"],
+      featureOverrides: unsafeOverrides,
+    },
+    servicesQueue: buildPlan.EMPTY_SERVICES_QUEUE,
+    updatesQueue: {
+      items: [],
+      runComponentCleanup: true,
+      cleanupResetBase: false,
+    },
+    driversQueue: {
+      items: [
+        {
+          path: "C:\\Drivers\\Net",
+          isDirectory: true,
+          infCount: 2,
+          sampleInfs: ["net.inf"],
+          totalBytes: 100,
+          recurse: true,
+          forceUnsigned: false,
+          injectToInstallWim: true,
+          injectToBootWim: true,
+        },
+      ],
+      removePublishedNames: [],
+    },
+    registryQueue: buildPlan.EMPTY_REGISTRY_QUEUE,
+    filesQueue: {
+      items: [
+        {
+          id: "1",
+          sourcePath: "C:\\Files\\a.txt",
+          isDirectory: false,
+          fileCount: 1,
+          totalBytes: 10,
+          target: "isoRoot",
+          destinationPath: "Tools",
+          conflictPolicy: "overwrite",
+        },
+        {
+          id: "2",
+          sourcePath: "C:\\Files\\b.txt",
+          isDirectory: false,
+          fileCount: 1,
+          totalBytes: 10,
+          target: "installWim",
+          destinationPath: "Tools",
+          conflictPolicy: "overwrite",
+        },
+      ],
+    },
+    postSetupQueue: {
+      ...buildPlan.EMPTY_POST_SETUP_QUEUE,
+      firstLogonMode: "autounattend",
+    },
+    output: {
+      ...buildPlan.DEFAULT_OUTPUT_OPTIONS,
+      target: "image",
+      outputPath: "D:\\out\\install.wim",
+    },
+  };
+
+  const badges = buildPlan.computeSidebarBadges(queues);
+  assert.equal(badges.updates, "1");
+  assert.equal(badges.files, "1");
+  assert.equal(buildPlan.hasCustomOutputOptions(queues.output, "iso"), true);
+  assert.equal(
+    buildPlan.hasCustomOutputOptions(buildPlan.DEFAULT_OUTPUT_OPTIONS, "iso"),
+    false
+  );
+
+  const cfg = buildPlan.buildConfigFromQueues({
+    inspection: {
+      sourcePath: "D:\\Win11.iso",
+      sourceKind: "iso",
+      installFileFormat: "wim",
+      hasBootWim: true,
+      hasSxs: true,
+      totalSizeBytes: 5000,
+      editions: [],
+      isValidWin11ClientX64: true,
+      blockingReason: null,
+    },
+    selectedIndex: 1,
+    outputPath: "D:\\out\\install.wim",
+    queues,
+  });
+
+  assert.equal(cfg.features.enable[0].customSxsPath, "D:\\sxs");
+  assert.equal(cfg.features.enable[1].customSxsPath, null);
+  assert.equal(cfg.drivers.items[0].injectToBootWim, false);
+  assert.equal(cfg.files.items.length, 1);
+  assert.equal(cfg.files.items[0].target, "installWim");
+  assert.equal(cfg.postSetup.firstLogonMode, "runOnce");
+});
+
+test("presetSerializer.serializeStudioPreset preserves isoRoot files for later ISO builds", () => {
+  const preset = presetSerializer.serializeStudioPreset({
+    queues: {
+      appsQueue: { removeFamilies: ["Microsoft.BingNews"], addPackages: [] },
+      featuresQueue: buildPlan.EMPTY_FEATURES_QUEUE,
+      servicesQueue: buildPlan.EMPTY_SERVICES_QUEUE,
+      updatesQueue: buildPlan.EMPTY_UPDATES_QUEUE,
+      driversQueue: buildPlan.EMPTY_DRIVERS_QUEUE,
+      registryQueue: buildPlan.EMPTY_REGISTRY_QUEUE,
+      filesQueue: {
+        items: [
+          {
+            id: "f1",
+            sourcePath: "C:\\Tools\\run.exe",
+            isDirectory: false,
+            fileCount: 1,
+            totalBytes: 50,
+            target: "isoRoot",
+            destinationPath: "Tools",
+            conflictPolicy: "skip",
+          },
+        ],
+      },
+      postSetupQueue: buildPlan.EMPTY_POST_SETUP_QUEUE,
+      output: {
+        ...buildPlan.DEFAULT_OUTPUT_OPTIONS,
+        target: "image",
+      },
+    },
+    inspection: null,
+    selectedEdition: null,
+    catalog: {
+      sourcePath: "D:\\Win11.iso",
+      editionIndex: 1,
+      fromCache: false,
+      appxPackages: [
+        {
+          displayName: "Microsoft News",
+          packageName: "Microsoft.BingNews_1.0",
+          packageFamilyName: "Microsoft.BingNews",
+          version: "1.0",
+          publisherId: "pub",
+          isProtected: false,
+          protectionReason: null,
+        },
+      ],
+      features: [],
+      capabilities: [],
+      drivers: [],
+    },
+    createdAt: "2026-01-01T00:00:00.000Z",
+  });
+
+  assert.equal(preset.apps.removePackages[0].displayNameHint, "Microsoft News");
+  assert.equal(preset.files?.items.length, 1);
+  assert.equal(preset.files?.items[0].target, "isoRoot");
+});
+
+await testAsync("presetImporter.importPresetQueues collects scanWarnings and guards UNSAFE_KEYS", async () => {
+  const res = await presetImporter.importPresetQueues(
+    {
+      preset: {
+        schemaVersion: "1.0",
+        meta: {
+          name: "Test",
+          description: "",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          targetArch: "x64",
+          targetEditionHint: null,
+        },
+        apps: { removePackages: ["App1", "app1"], addPackages: [] },
+        features: {
+          enable: [
+            { name: "__proto__", enableAll: true, limitAccess: true, customSxsPath: "evil" },
+            { name: "NetFx3", enableAll: true, limitAccess: true, customSxsPath: "C:\\sxs" },
+          ],
+          disable: [],
+          capabilitiesAdd: [],
+          capabilitiesRemove: [],
+          defaultSxsPath: null,
+        },
+        services: { changes: [] },
+        updates: {
+          items: [{ path: "C:\\Updates\\broken.msu", isDirectory: false }],
+          runComponentCleanup: false,
+          cleanupResetBase: false,
+        },
+        drivers: { items: [], removePublishedNames: [] },
+        registry: { regFiles: [] },
+        files: { items: [] },
+        postSetup: buildPlan.EMPTY_POST_SETUP_QUEUE,
+        output: {
+          target: "iso",
+          installFormat: "wim",
+          autounattendPath: null,
+          addGenericEiCfg: false,
+          uefiNoPrompt: true,
+          volumeLabel: "WIN11_CUSTOM",
+        },
+      },
+      missingPaths: [],
+    },
+    {
+      inspection: null,
+      isCancelled: () => false,
+      prevOutputPath: "",
+      scanners: {
+        scanUpdatePath: async () => {
+          throw { code: "updateReadFolderFailed", raw: "scan failed" };
+        },
+        scanDriverFolder: async () => {
+          throw new Error("unused");
+        },
+        previewRegFile: async () => {
+          throw new Error("unused");
+        },
+        scanCustomFilePath: async () => {
+          throw new Error("unused");
+        },
+      },
+    }
+  );
+
+  assert.ok(res !== null);
+  assert.deepEqual(res.queues.appsQueue.removeFamilies, ["App1"]);
+  assert.equal(Object.getPrototypeOf(res.queues.featuresQueue.featureOverrides), null);
+  assert.equal(Object.hasOwn(res.queues.featuresQueue.featureOverrides, "__proto__"), false);
+  assert.equal(res.scanWarnings.length, 1);
+  assert.equal(res.scanWarnings[0].kind, "updateItem");
+  assert.equal(res.scanWarnings[0].error.code, "updateReadFolderFailed");
+});
+
+test("presetRelinker preserves beforeLogon phase on scripts, keeps null customSxsPath on override relink, and protects prototype on remove", () => {
+  const sxsOverride = Object.create(null);
+  sxsOverride["NetFx3"] = {
+    enableAll: true,
+    limitAccess: true,
+    customSxsPath: "C:\\missing\\sxs",
+  };
+  const relinkedFeat = presetRelinker.relinkFeaturesSxs(
+    {
+      ...buildPlan.EMPTY_FEATURES_QUEUE,
+      customSxsPath: null,
+      featureOverrides: sxsOverride,
+    },
+    "C:\\missing\\sxs",
+    "D:\\found\\sxs"
+  );
+  assert.equal(relinkedFeat.customSxsPath, null);
+  assert.equal(relinkedFeat.featureOverrides["NetFx3"].customSxsPath, "D:\\found\\sxs");
+
+  const relinkedPostSetup = presetRelinker.relinkPostSetupQueue(
+    {
+      ...buildPlan.EMPTY_POST_SETUP_QUEUE,
+      items: [
+        {
+          id: "ps1",
+          kind: "script",
+          phase: "beforeLogon",
+          enabled: true,
+          sourcePath: "C:\\old\\prep.cmd",
+          args: "",
+          wingetId: null,
+          displayName: "prep.cmd",
+          wingetSource: "winget",
+          wingetScope: "default",
+        },
+      ],
+    },
+    "C:\\old\\prep.cmd",
+    {
+      path: "D:\\new\\prep.cmd",
+      fileName: "prep.cmd",
+      kind: "script",
+      extension: "cmd",
+      sizeBytes: 42,
+      suggestedArgs: "",
+    }
+  );
+  assert.equal(relinkedPostSetup.items[0].phase, "beforeLogon");
+
+  const unsafeOverrides = JSON.parse(
+    '{"__proto__":{"enableAll":true,"customSxsPath":"C:\\\\missing\\\\sxs"},"NetFx3":{"enableAll":true,"customSxsPath":"C:\\\\missing\\\\sxs"}}'
+  );
+  const removed = presetRelinker.applyRemoveMissingPath(
+    {
+      id: "m1",
+      kind: "featuresSxs",
+      expectedDirectory: true,
+      path: "C:\\missing\\sxs",
+      parentPath: null,
+    },
+    {
+      appsQueue: buildPlan.EMPTY_APPS_QUEUE,
+      featuresQueue: {
+        ...buildPlan.EMPTY_FEATURES_QUEUE,
+        customSxsPath: null,
+        featureOverrides: unsafeOverrides,
+      },
+      updatesQueue: buildPlan.EMPTY_UPDATES_QUEUE,
+      driversQueue: buildPlan.EMPTY_DRIVERS_QUEUE,
+      registryQueue: buildPlan.EMPTY_REGISTRY_QUEUE,
+      filesQueue: buildPlan.EMPTY_FILES_QUEUE,
+      postSetupQueue: buildPlan.EMPTY_POST_SETUP_QUEUE,
+      output: buildPlan.DEFAULT_OUTPUT_OPTIONS,
+      missingPresetPaths: [
+        {
+          id: "m1",
+          kind: "featuresSxs",
+          expectedDirectory: true,
+          path: "C:\\missing\\sxs",
+          parentPath: null,
+        },
+      ],
+    }
+  );
+  assert.equal(Object.getPrototypeOf(removed.featuresQueue.featureOverrides), null);
+  assert.equal(removed.featuresQueue.featureOverrides["NetFx3"].customSxsPath, null);
+});
+
+await testAsync("useLogStore awaits listen before get_logs, sorts/deduplicates merged entries, caps size, and resets on destroy", async () => {
+  const order = [];
+  let emitLog = null;
+  let unlistenCalls = 0;
+
+  const store = useLogStore.createLogStore({
+    listen: async (_event, handler) => {
+      order.push("listen");
+      emitLog = (payload) => handler({ payload });
+      return () => {
+        unlistenCalls += 1;
+      };
+    },
+    invoke: async () => {
+      order.push("get_logs");
+      // Live event arrives while get_logs is in flight (including a duplicate and out-of-order id)
+      emitLog({ id: 3, timestamp: "00:00:03", level: "info", message: "live-3" });
+      emitLog({ id: 2, timestamp: "00:00:02", level: "warn", message: "dup-2" });
+      return [
+        { id: 1, timestamp: "00:00:01", level: "info", message: "init-1" },
+        { id: 2, timestamp: "00:00:02", level: "warn", message: "init-2" },
+      ];
+    },
+    setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+  });
+
+  await store.initLogStore();
+  assert.deepEqual(order, ["listen", "get_logs"]);
+  assert.deepEqual(
+    store.getSnapshot().map((e) => [e.id, e.message]),
+    [
+      [1, "init-1"],
+      [2, "init-2"],
+      [3, "live-3"],
+    ]
+  );
+
+  // Out-of-order batch after init still sorts by id and trims above MAX_LOG_ENTRIES
+  for (let i = 4; i <= useLogStore.MAX_LOG_ENTRIES + 5; i += 1) {
+    emitLog({ id: i, timestamp: "00:00:04", level: "info", message: `m-${i}` });
+  }
+  emitLog({ id: 0, timestamp: "00:00:00", level: "info", message: "late-0" });
+  store.flushPending();
+  const snap = store.getSnapshot();
+  assert.equal(snap.length, useLogStore.MAX_LOG_ENTRIES);
+  assert.equal(snap[0].id, 6);
+  assert.equal(snap[snap.length - 1].id, useLogStore.MAX_LOG_ENTRIES + 5);
+
+  store.destroyLogStore();
+  assert.equal(unlistenCalls, 1);
+  assert.deepEqual(store.getSnapshot(), []);
+});
+
+await testAsync("buildProgressStore tracks events and resets on destroy", async () => {
+  let emitProgress = null;
+  let unlistenCalls = 0;
+  const store = buildProgressStore.createBuildProgressStore({
+    listen: async (_event, handler) => {
+      emitProgress = (payload) => handler({ payload });
+      return () => {
+        unlistenCalls += 1;
+      };
+    },
+  });
+
+  await store.initBuildProgressStore();
+  emitProgress({
+    step: 3,
+    totalSteps: 9,
+    phaseKey: "step_apps",
+    percent: 33.6,
+    message: "Removing apps",
+  });
+  assert.equal(store.getPercentSnapshot(), 34);
+  assert.equal(store.getSnapshot()?.phaseKey, "step_apps");
+
+  store.destroyBuildProgressStore();
+  assert.equal(unlistenCalls, 1);
+  assert.equal(store.getSnapshot(), null);
+  assert.equal(store.getPercentSnapshot(), 0);
+});
+
+await testAsync("appUpdaterStore supports silent startup check, manual check error state, and install progress", async () => {
+  let emitProgress = null;
+  let scheduledFn = null;
+  let checkCalls = 0;
+
+  const store = appUpdaterStore.createAppUpdaterStore({
+    listen: async (_event, handler) => {
+      emitProgress = (payload) => handler({ payload });
+      return () => {};
+    },
+    invoke: async (cmd) => {
+      if (cmd === "check_app_update") {
+        checkCalls += 1;
+        if (checkCalls === 1) {
+          throw new Error("offline");
+        }
+        return { version: "0.7.0", date: "2026-12-07", body: "Notes" };
+      }
+      if (cmd === "install_app_update") {
+        emitProgress({ event: "progress", downloadedBytes: 512, totalBytes: 1024, percent: 50 });
+        emitProgress({ event: "finished", downloadedBytes: 1024, totalBytes: 1024, percent: 100 });
+        return null;
+      }
+      return null;
+    },
+    setTimeout: (fn) => {
+      scheduledFn = fn;
+      return 1;
+    },
+    clearTimeout: () => {},
+  });
+
+  await store.initAppUpdaterStore();
+  assert.ok(typeof scheduledFn === "function");
+  scheduledFn();
+  await new Promise((r) => setTimeout(r, 0));
+  // Silent check failure stays idle without flashing error
+  assert.equal(store.getSnapshot().status, "idle");
+
+  await store.checkForAppUpdate({ silent: false });
+  assert.equal(store.getSnapshot().status, "available");
+  assert.equal(store.getAvailableVersionSnapshot(), "0.7.0");
+
+  await store.installAppUpdate(false);
+  assert.equal(store.getSnapshot().status, "installing");
+  assert.equal(store.getIsUpdatingSnapshot(), true);
+
+  store.destroyAppUpdaterStore();
+  assert.equal(store.getSnapshot().status, "idle");
 });
 
 console.log(`Frontend unit tests passed: ${passed} suites.`);

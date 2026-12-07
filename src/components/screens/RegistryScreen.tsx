@@ -25,6 +25,7 @@ import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import type {
   BackendErrorValue,
   RegFilePreview,
+  RegOperationKind,
   RegQueueItem,
   RegistryQueueState,
 } from "../../types/studio";
@@ -192,7 +193,7 @@ export function RegistryScreen({
     registryQueue.regFiles[0] ??
     null;
 
-  const opLabel = (kind: string) => {
+  const opLabel = (kind: RegOperationKind) => {
     switch (kind) {
       case "create_key":
         return t("screens.registry.opCreateKey");
@@ -202,12 +203,10 @@ export function RegistryScreen({
         return t("screens.registry.opSetValue");
       case "delete_value":
         return t("screens.registry.opDeleteValue");
-      default:
-        return kind;
     }
   };
 
-  const opBadgeClass = (kind: string) => {
+  const opBadgeClass = (kind: RegOperationKind) => {
     if (kind === "delete_key" || kind === "delete_value") {
       return "bg-status-danger-bg text-status-danger";
     }
