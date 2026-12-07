@@ -1,10 +1,17 @@
-import { Suspense, lazy, useState, type Dispatch, type SetStateAction } from "react";
+import {
+  Suspense,
+  lazy,
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { formatBytes } from "../../utils/format";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  AlertTriangle,
   FileArchive,
   Folder,
   FolderPlus,
@@ -13,21 +20,23 @@ import {
   Plus,
   RefreshCw,
   Trash2,
-  X,
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal } from "../FluentMotion";
+import { AlertBanner } from "../ui/AlertBanner";
+import { FluentButton } from "../ui/FluentButton";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
-
-const CatalogModal = lazy(() =>
-  import("./CatalogModal").then((m) => ({ default: m.CatalogModal }))
-);
+import { getBaseName } from "../../utils/destinationValidation";
 import type {
   BackendErrorValue,
   UpdateQueueItem,
   UpdateScanInfo,
   UpdatesQueueState,
 } from "../../types/studio";
+
+const CatalogModal = lazy(() =>
+  import("./CatalogModal").then((m) => ({ default: m.CatalogModal }))
+);
 
 interface UpdatesScreenProps {
   hasValidImage: boolean;
@@ -47,8 +56,19 @@ export function UpdatesScreen({
   onChangeUpdatesQueue,
 }: UpdatesScreenProps) {
   const { t } = useTranslation();
-  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanErrors, setScanErrors] = useState<
+    { path: string; error: BackendErrorValue }[]
+  >([]);
   const [isCatalogOpen, setIsCatalogOpen] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const mergeUpdateItems = (added: UpdateQueueItem[]) => {
     if (added.length === 0) return;
@@ -67,47 +87,70 @@ export function UpdatesScreen({
   };
 
   const scanAndAddPaths = async (paths: string[]) => {
-    if (isBuilding) return;
-    setScanError(null);
+    if (isBuilding || scanning) return;
+    setScanErrors([]);
+    setScanning(true);
     const added: UpdateQueueItem[] = [];
-    for (const p of paths) {
-      try {
-        const info = await invoke<UpdateScanInfo>("scan_update_path", { path: p });
-        added.push(info);
-      } catch (err) {
-        setScanError(toBackendError(err));
+    const errors: { path: string; error: BackendErrorValue }[] = [];
+
+    try {
+      for (const p of paths) {
+        try {
+          const info = await invoke<UpdateScanInfo>("scan_update_path", {
+            path: p,
+          });
+          added.push(info);
+        } catch (err) {
+          errors.push({ path: p, error: toBackendError(err) });
+        }
+      }
+      if (!mountedRef.current) return;
+      if (errors.length > 0) {
+        setScanErrors(errors);
+      }
+      mergeUpdateItems(added);
+    } finally {
+      if (mountedRef.current) {
+        setScanning(false);
       }
     }
-    mergeUpdateItems(added);
   };
 
   const handleAddFiles = async () => {
-    if (isBuilding) return;
+    if (isBuilding || scanning) return;
     try {
       const selected = await open({
         multiple: true,
-        filters: [{ name: t("dialogs.windowsUpdates"), extensions: ["msu", "cab"] }],
+        filters: [
+          { name: t("dialogs.windowsUpdates"), extensions: ["msu", "cab"] },
+        ],
       });
+      if (!mountedRef.current) return;
       if (Array.isArray(selected) && selected.length > 0) {
         await scanAndAddPaths(selected);
       }
     } catch (err) {
-      setScanError(toBackendError(err));
+      if (mountedRef.current) {
+        setScanErrors([{ path: "", error: toBackendError(err) }]);
+      }
     }
   };
 
   const handleAddFolder = async () => {
-    if (isBuilding) return;
+    if (isBuilding || scanning) return;
     try {
       const selected = await open({
         directory: true,
         multiple: false,
       });
+      if (!mountedRef.current) return;
       if (typeof selected === "string" && selected.trim()) {
         await scanAndAddPaths([selected]);
       }
     } catch (err) {
-      setScanError(toBackendError(err));
+      if (mountedRef.current) {
+        setScanErrors([{ path: "", error: toBackendError(err) }]);
+      }
     }
   };
 
@@ -119,6 +162,8 @@ export function UpdatesScreen({
     }));
   };
 
+  const actionsDisabled = !hasValidImage || isBuilding || scanning;
+
   return (
     <div className="space-y-4">
       <ScreenHeader
@@ -126,33 +171,35 @@ export function UpdatesScreen({
         subtitle={t("screens.updates.subtitle")}
         actions={
           <>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={Globe}
+              disabled={actionsDisabled}
               onClick={() => setIsCatalogOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
             >
-              <Globe className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.updates.catalogBtn")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
-              onClick={handleAddFiles}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+              {t("screens.updates.catalogBtn")}
+            </FluentButton>
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={Plus}
+              loading={scanning}
+              disabled={actionsDisabled}
+              onClick={() => void handleAddFiles()}
             >
-              <Plus className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.updates.addFilesBtn")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
-              onClick={handleAddFolder}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+              {t("screens.updates.addFilesBtn")}
+            </FluentButton>
+            <FluentButton
+              variant="primary"
+              size="md"
+              icon={FolderPlus}
+              loading={scanning}
+              disabled={actionsDisabled}
+              onClick={() => void handleAddFolder()}
             >
-              <FolderPlus className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.updates.addFolderBtn")}</span>
-            </button>
+              {t("screens.updates.addFolderBtn")}
+            </FluentButton>
           </>
         }
       />
@@ -166,28 +213,42 @@ export function UpdatesScreen({
       ) : (
         <>
           <div className="flex items-start gap-2.5 px-4 py-3 rounded-lg bg-surface border border-border-subtle text-[12.5px] text-text-secondary">
-            <Info className="w-4 h-4 text-accent shrink-0 mt-0.5" strokeWidth={1.6} />
-            <span className="leading-relaxed">{t("screens.updates.checkpointInfo")}</span>
+            <Info
+              className="w-4 h-4 text-accent shrink-0 mt-0.5"
+              strokeWidth={1.6}
+            />
+            <span className="leading-relaxed">
+              {t("screens.updates.checkpointInfo")}
+            </span>
           </div>
 
-          {scanError && (
-            <FluentReveal className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg bg-status-danger-bg text-status-danger text-[12.5px]">
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                <span className="break-words">
-                  {t("screens.updates.scanError", {
-                    error: localizeApiError(scanError),
-                  })}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setScanError(null)}
-                className="p-1 rounded hover:bg-subtle transition-colors shrink-0"
-              >
-                <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-              </button>
-            </FluentReveal>
+          {scanErrors.length > 0 && (
+            <AlertBanner
+              variant="danger"
+              onDismiss={() => setScanErrors([])}
+            >
+              {scanErrors.length === 1 ? (
+                t("screens.updates.scanError", {
+                  error: localizeApiError(scanErrors[0].error, t),
+                })
+              ) : (
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {scanErrors.map((item, idx) => (
+                    <li key={`${item.path}-${idx}`}>
+                      {item.path ? (
+                        <>
+                          <span className="font-mono">
+                            {getBaseName(item.path) || item.path}
+                          </span>
+                          {": "}
+                        </>
+                      ) : null}
+                      {localizeApiError(item.error, t)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </AlertBanner>
           )}
 
           {updatesQueue.items.length === 0 ? (
@@ -197,40 +258,48 @@ export function UpdatesScreen({
               description={t("screens.updates.emptyDesc")}
               action={
                 <div className="flex flex-wrap items-center justify-center gap-2">
-                  <button
-                    type="button"
+                  <FluentButton
+                    variant="secondary"
+                    size="md"
+                    icon={Globe}
+                    disabled={isBuilding || scanning}
                     onClick={() => setIsCatalogOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
                   >
-                    <Globe className="w-4 h-4" strokeWidth={1.6} />
-                    <span>{t("screens.updates.catalogBtn")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleAddFiles}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
+                    {t("screens.updates.catalogBtn")}
+                  </FluentButton>
+                  <FluentButton
+                    variant="secondary"
+                    size="md"
+                    icon={Plus}
+                    loading={scanning}
+                    disabled={isBuilding || scanning}
+                    onClick={() => void handleAddFiles()}
                   >
-                    <Plus className="w-4 h-4" strokeWidth={1.6} />
-                    <span>{t("screens.updates.addFilesBtn")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleAddFolder}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98]"
+                    {t("screens.updates.addFilesBtn")}
+                  </FluentButton>
+                  <FluentButton
+                    variant="primary"
+                    size="md"
+                    icon={FolderPlus}
+                    loading={scanning}
+                    disabled={isBuilding || scanning}
+                    onClick={() => void handleAddFolder()}
                   >
-                    <FolderPlus className="w-4 h-4" strokeWidth={1.6} />
-                    <span>{t("screens.updates.addFolderBtn")}</span>
-                  </button>
+                    {t("screens.updates.addFolderBtn")}
+                  </FluentButton>
                 </div>
               }
             />
           ) : (
             <div className="bg-surface border border-border-subtle rounded-lg divide-y divide-border-subtle overflow-hidden">
               {updatesQueue.items.map((item) => {
-                const baseName = item.path.split(/[\\/]/).pop() || item.path;
+                const baseName = getBaseName(item.path) || item.path;
                 const badgeLabel =
                   item.kind === "folder"
-                    ? `${t("screens.updates.kindFolder")} • ${t("screens.updates.packagesCount", { count: item.packageCount })}`
+                    ? `${t("screens.updates.kindFolder")} • ${t(
+                        "screens.updates.packagesCount",
+                        { count: item.packageCount }
+                      )}`
                     : item.kind.toUpperCase();
 
                 return (
@@ -269,16 +338,16 @@ export function UpdatesScreen({
                       <span className="text-[12px] font-mono text-text-secondary">
                         {formatBytes(item.totalBytes)}
                       </span>
-                      <button
-                        type="button"
+                      <FluentButton
+                        variant="dangerSubtle"
+                        size="xs"
+                        icon={Trash2}
                         disabled={isBuilding}
                         onClick={() => handleRemoveItem(item.path)}
                         title={t("screens.updates.remove")}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[12px] font-medium bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
                       >
-                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
-                        <span>{t("screens.updates.remove")}</span>
-                      </button>
+                        {t("screens.updates.remove")}
+                      </FluentButton>
                     </div>
                   </FluentReveal>
                 );

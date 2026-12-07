@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { useTranslation } from "react-i18next";
 import type { LucideIcon } from "lucide-react";
 import type { SectionId } from "../../../types/studio";
@@ -14,7 +15,7 @@ interface BuildSummaryCardProps {
   onNavigate: (section: SectionId) => void;
 }
 
-export function BuildSummaryCard({
+export const BuildSummaryCard = memo(function BuildSummaryCard({
   summaryRows,
   onNavigate,
 }: BuildSummaryCardProps) {
@@ -50,4 +51,4 @@ export function BuildSummaryCard({
       </div>
     </div>
   );
-}
+});

@@ -1,8 +1,11 @@
 import { useTranslation } from "react-i18next";
-import { ArrowRight, Disc, Loader2, Terminal } from "lucide-react";
+import { ArrowRight, Disc, Loader2, Play, Terminal } from "lucide-react";
 import { useBuildPercent } from "../stores/buildProgressStore";
+import type { SectionId } from "../types/studio";
 
 interface StatusBarProps {
+  activeSection: SectionId;
+  hasValidImage: boolean;
   imageLabel: string | null;
   editionLabel: string | null;
   queuedCount: number;
@@ -12,10 +15,13 @@ interface StatusBarProps {
   onToggleLog: () => void;
   onPrimaryBuildClick: () => void;
   buildDisabled?: boolean;
+  buildDisabledReason?: string | null;
   isBuilding?: boolean;
 }
 
 export function StatusBar({
+  activeSection,
+  hasValidImage,
   imageLabel,
   editionLabel,
   queuedCount,
@@ -25,6 +31,7 @@ export function StatusBar({
   onToggleLog,
   onPrimaryBuildClick,
   buildDisabled = false,
+  buildDisabledReason = null,
   isBuilding = false,
 }: StatusBarProps) {
   const { t } = useTranslation();
@@ -35,6 +42,19 @@ export function StatusBar({
       ? `${imageLabel} • ${editionLabel}`
       : imageLabel
     : t("statusBar.noImage");
+
+  const showFreeSpace =
+    freeSpaceGb !== null &&
+    Number.isFinite(freeSpaceGb) &&
+    (freeSpaceGb > 0 || lowSpaceWarning);
+
+  const isBuildTab = activeSection === "build";
+  const primaryDisabled = isBuildTab
+    ? buildDisabled || isBuilding
+    : !hasValidImage && !isBuilding;
+  const primaryTitle = primaryDisabled
+    ? buildDisabledReason ?? undefined
+    : undefined;
 
   return (
     <footer className="h-[48px] shrink-0 bg-sidebar border-t border-border-subtle px-4 flex items-center justify-between gap-4 select-none">
@@ -48,7 +68,7 @@ export function StatusBar({
         <span className="shrink-0">
           {t("statusBar.queuedChanges", { count: queuedCount })}
         </span>
-        {freeSpaceGb !== null && freeSpaceGb > 0 && (
+        {showFreeSpace && freeSpaceGb !== null && (
           <>
             <span className="text-border-subtle hidden sm:inline">•</span>
             <span
@@ -80,7 +100,8 @@ export function StatusBar({
         <button
           type="button"
           onClick={onPrimaryBuildClick}
-          disabled={buildDisabled || isBuilding}
+          disabled={primaryDisabled}
+          title={primaryTitle}
           className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md text-[12.5px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
         >
           {isBuilding ? (
@@ -90,9 +111,14 @@ export function StatusBar({
                 {t("statusBar.building", { percent: Math.round(buildPercent) })}
               </span>
             </>
+          ) : isBuildTab ? (
+            <>
+              <Play className="w-3.5 h-3.5" strokeWidth={1.8} />
+              <span>{t("statusBar.buildImage")}</span>
+            </>
           ) : (
             <>
-              <span>{t("statusBar.buildImage")}</span>
+              <span>{t("statusBar.goToBuild")}</span>
               <ArrowRight className="w-3.5 h-3.5" strokeWidth={1.8} />
             </>
           )}

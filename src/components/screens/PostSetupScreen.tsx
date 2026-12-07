@@ -1,6 +1,7 @@
 import {
   Suspense,
   lazy,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -22,13 +23,16 @@ import {
   Plus,
   Terminal,
   Trash2,
-  X,
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
 import { FluentSwitch } from "../FluentSwitch";
+import { AlertBanner } from "../ui/AlertBanner";
+import { FluentButton } from "../ui/FluentButton";
 import { prefersReducedMotion } from "../../utils/motion";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
+import { getBaseName } from "../../utils/destinationValidation";
+import { makeItemId } from "../../utils/id";
 import type {
   BackendErrorValue,
   FirstLogonMode,
@@ -52,18 +56,12 @@ const PostSetupPreviewModal = lazy(() =>
 type PhaseFilter = "all" | "beforeLogon" | "firstLogon";
 
 const MSI_ARG_PRESETS = ["/qn /norestart", "/qb! /norestart"] as const;
-const EXE_ARG_PRESETS = ["/S", "/VERYSILENT /NORESTART", "/quiet", "--silent"] as const;
-
-function makeItemId(seed: string): string {
-  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `${seed}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-function getBaseName(raw: string | null): string {
-  if (!raw) return "";
-  return raw.split(/[\\/]/).pop() || raw;
-}
+const EXE_ARG_PRESETS = [
+  "/S",
+  "/VERYSILENT /NORESTART",
+  "/quiet",
+  "--silent",
+] as const;
 
 function formatWingetPreview(item: PostSetupItem): string {
   const id = (item.wingetId ?? "").trim();
@@ -99,12 +97,23 @@ export function PostSetupScreen({
 }: PostSetupScreenProps) {
   const { t } = useTranslation();
   const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>("all");
-  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanErrors, setScanErrors] = useState<
+    { path: string; error: BackendErrorValue }[]
+  >([]);
   const [isWingetOpen, setIsWingetOpen] = useState(false);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
 
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevTopsRef = useRef<Map<string, number>>(new Map());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const orderKey = postSetupQueue.items.map((i) => i.id).join("|");
 
@@ -133,7 +142,10 @@ export function PostSetupScreen({
     if (moved.length === 0) return;
     moved[0].getBoundingClientRect();
 
-    const cleanups: Array<{ el: HTMLDivElement; onEnd: (ev: TransitionEvent) => void }> = [];
+    const cleanups: Array<{
+      el: HTMLDivElement;
+      onEnd: (ev: TransitionEvent) => void;
+    }> = [];
     for (const el of moved) {
       el.style.transition = "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)";
       el.style.transform = "translate3d(0, 0, 0)";
@@ -157,68 +169,97 @@ export function PostSetupScreen({
   }, [orderKey]);
 
   const addLocalFiles = async (paths: string[]) => {
-    if (isBuilding) return;
-    setScanError(null);
+    if (isBuilding || scanning) return;
+    setScanErrors([]);
+    setScanning(true);
     const added: PostSetupItem[] = [];
-    for (const p of paths) {
-      try {
-        const res = await invoke<PostSetupFileScanResult>("scan_post_setup_file", {
-          path: p,
-        });
-        added.push({
-          id: makeItemId(res.fileName),
-          kind: res.kind,
-          phase: res.kind === "installer" ? "beforeLogon" : "firstLogon",
-          enabled: true,
-          sourcePath: res.path,
-          args: res.suggestedArgs,
-          wingetId: null,
-          displayName: res.fileName,
-          wingetSource: "winget",
-          wingetScope: "default",
-        });
-      } catch (err) {
-        setScanError(toBackendError(err));
-      }
-    }
+    const errors: { path: string; error: BackendErrorValue }[] = [];
 
-    if (added.length > 0) {
-      onChangePostSetupQueue((prev) => ({
-        ...prev,
-        items: [...prev.items, ...added],
-      }));
+    try {
+      for (const p of paths) {
+        try {
+          const res = await invoke<PostSetupFileScanResult>(
+            "scan_post_setup_file",
+            {
+              path: p,
+            }
+          );
+          added.push({
+            id: makeItemId(res.fileName),
+            kind: res.kind,
+            phase: res.kind === "installer" ? "beforeLogon" : "firstLogon",
+            enabled: true,
+            sourcePath: res.path,
+            args: res.suggestedArgs,
+            wingetId: null,
+            displayName: res.fileName,
+            wingetSource: "winget",
+            wingetScope: "default",
+          });
+        } catch (err) {
+          errors.push({ path: p, error: toBackendError(err) });
+        }
+      }
+      if (!mountedRef.current) return;
+      if (errors.length > 0) {
+        setScanErrors(errors);
+      }
+      if (added.length > 0) {
+        onChangePostSetupQueue((prev) => ({
+          ...prev,
+          items: [...prev.items, ...added],
+        }));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setScanning(false);
+      }
     }
   };
 
   const handleBrowseInstaller = async () => {
-    if (isBuilding) return;
-    try {
-      const selected = await open({
-        multiple: true,
-        filters: [{ name: t("dialogs.postSetupInstallers"), extensions: ["exe", "msi"] }],
-      });
-      if (Array.isArray(selected) && selected.length > 0) {
-        await addLocalFiles(selected);
-      }
-    } catch (err) {
-      setScanError(toBackendError(err));
-    }
-  };
-
-  const handleBrowseScript = async () => {
-    if (isBuilding) return;
+    if (isBuilding || scanning) return;
     try {
       const selected = await open({
         multiple: true,
         filters: [
-          { name: t("dialogs.postSetupScripts"), extensions: ["ps1", "cmd", "bat"] },
+          {
+            name: t("dialogs.postSetupInstallers"),
+            extensions: ["exe", "msi"],
+          },
         ],
       });
+      if (!mountedRef.current) return;
       if (Array.isArray(selected) && selected.length > 0) {
         await addLocalFiles(selected);
       }
     } catch (err) {
-      setScanError(toBackendError(err));
+      if (mountedRef.current) {
+        setScanErrors([{ path: "", error: toBackendError(err) }]);
+      }
+    }
+  };
+
+  const handleBrowseScript = async () => {
+    if (isBuilding || scanning) return;
+    try {
+      const selected = await open({
+        multiple: true,
+        filters: [
+          {
+            name: t("dialogs.postSetupScripts"),
+            extensions: ["ps1", "cmd", "bat"],
+          },
+        ],
+      });
+      if (!mountedRef.current) return;
+      if (Array.isArray(selected) && selected.length > 0) {
+        await addLocalFiles(selected);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setScanErrors([{ path: "", error: toBackendError(err) }]);
+      }
     }
   };
 
@@ -226,7 +267,9 @@ export function PostSetupScreen({
     if (isBuilding) return;
     onChangePostSetupQueue((prev) => ({
       ...prev,
-      items: prev.items.map((item) => (item.id === id ? { ...item, ...patch } : item)),
+      items: prev.items.map((item) =>
+        item.id === id ? { ...item, ...patch } : item
+      ),
     }));
   };
 
@@ -246,7 +289,8 @@ export function PostSetupScreen({
   const moveVisibleItem = (visibleIndex: number, delta: -1 | 1) => {
     if (isBuilding) return;
     const targetVisibleIndex = visibleIndex + delta;
-    if (targetVisibleIndex < 0 || targetVisibleIndex >= visibleItems.length) return;
+    if (targetVisibleIndex < 0 || targetVisibleIndex >= visibleItems.length)
+      return;
 
     const aId = visibleItems[visibleIndex].id;
     const bId = visibleItems[targetVisibleIndex].id;
@@ -287,6 +331,7 @@ export function PostSetupScreen({
       i.phase === "firstLogon" &&
       (i.kind === "script" || i.kind === "installer")
   );
+  const actionsDisabled = !hasValidImage || isBuilding || scanning;
 
   return (
     <div className="space-y-4">
@@ -296,43 +341,45 @@ export function PostSetupScreen({
         actions={
           <>
             {hasEnabled && (
-              <button
-                type="button"
+              <FluentButton
+                variant="secondary"
+                size="md"
+                icon={Eye}
                 disabled={!hasValidImage || isBuilding}
                 onClick={() => setIsPreviewOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                <Eye className="w-4 h-4" strokeWidth={1.6} />
-                <span>{t("screens.postSetup.previewBtn")}</span>
-              </button>
+                {t("screens.postSetup.previewBtn")}
+              </FluentButton>
             )}
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
-              onClick={handleBrowseInstaller}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={Plus}
+              loading={scanning}
+              disabled={actionsDisabled}
+              onClick={() => void handleBrowseInstaller()}
             >
-              <Plus className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.postSetup.addInstallerBtn")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
-              onClick={handleBrowseScript}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
+              {t("screens.postSetup.addInstallerBtn")}
+            </FluentButton>
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={Terminal}
+              loading={scanning}
+              disabled={actionsDisabled}
+              onClick={() => void handleBrowseScript()}
             >
-              <Terminal className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.postSetup.addScriptBtn")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
+              {t("screens.postSetup.addScriptBtn")}
+            </FluentButton>
+            <FluentButton
+              variant="primary"
+              size="md"
+              icon={Download}
+              disabled={actionsDisabled}
               onClick={() => setIsWingetOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              <Download className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.postSetup.addWingetBtn")}</span>
-            </button>
+              {t("screens.postSetup.addWingetBtn")}
+            </FluentButton>
           </>
         }
       />
@@ -358,6 +405,7 @@ export function PostSetupScreen({
               </div>
               <FluentSegmentedControl<FirstLogonMode>
                 value={postSetupQueue.firstLogonMode}
+                disabled={isBuilding}
                 onChange={(mode) => {
                   if (isBuilding) return;
                   onChangePostSetupQueue((prev) => ({
@@ -375,7 +423,9 @@ export function PostSetupScreen({
                   {
                     value: "autounattend",
                     label: t("screens.postSetup.modeAutounattend"),
-                    disabled: !canTargetIso && postSetupQueue.firstLogonMode !== "autounattend",
+                    disabled:
+                      !canTargetIso &&
+                      postSetupQueue.firstLogonMode !== "autounattend",
                     title: canTargetIso
                       ? undefined
                       : t("screens.postSetup.autounattendUnavailable"),
@@ -419,7 +469,10 @@ export function PostSetupScreen({
             </div>
 
             <div className="flex items-start gap-2 px-3 py-2 rounded-md bg-canvas border border-border-subtle text-[12px] text-text-secondary">
-              <Info className="w-4 h-4 text-accent shrink-0 mt-0.5" strokeWidth={1.6} />
+              <Info
+                className="w-4 h-4 text-accent shrink-0 mt-0.5"
+                strokeWidth={1.6}
+              />
               <span className="leading-relaxed">
                 {t("screens.postSetup.oemNotice")}
               </span>
@@ -429,7 +482,10 @@ export function PostSetupScreen({
               postSetupQueue.firstLogonMode === "autounattend" &&
               !canTargetIso && (
                 <div className="flex items-center gap-2 px-3 py-2 rounded-md bg-status-warning-bg text-status-warning text-[12px]">
-                  <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+                  <AlertTriangle
+                    className="w-4 h-4 shrink-0"
+                    strokeWidth={1.75}
+                  />
                   <span>{t("screens.postSetup.autounattendUnavailable")}</span>
                 </div>
               )}
@@ -437,30 +493,42 @@ export function PostSetupScreen({
             {hasFirstLogonLocalPayload &&
               postSetupQueue.firstLogonMode === "runOnce" && (
                 <div className="flex items-start gap-2 px-3 py-2 rounded-md bg-canvas border border-border-subtle text-text-secondary text-[12px]">
-                  <Info className="w-4 h-4 text-accent shrink-0 mt-0.5" strokeWidth={1.75} />
+                  <Info
+                    className="w-4 h-4 text-accent shrink-0 mt-0.5"
+                    strokeWidth={1.75}
+                  />
                   <span>{t("screens.postSetup.runOnceElevationNotice")}</span>
                 </div>
               )}
           </FluentReveal>
 
-          {scanError && (
-            <FluentReveal className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg bg-status-danger-bg text-status-danger text-[12.5px]">
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                <span className="break-words">
-                  {t("screens.postSetup.scanError", {
-                    error: localizeApiError(scanError),
-                  })}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setScanError(null)}
-                className="p-1 rounded hover:bg-subtle transition-colors shrink-0"
-              >
-                <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-              </button>
-            </FluentReveal>
+          {scanErrors.length > 0 && (
+            <AlertBanner
+              variant="danger"
+              onDismiss={() => setScanErrors([])}
+            >
+              {scanErrors.length === 1 ? (
+                t("screens.postSetup.scanError", {
+                  error: localizeApiError(scanErrors[0].error, t),
+                })
+              ) : (
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {scanErrors.map((item, idx) => (
+                    <li key={`${item.path}-${idx}`}>
+                      {item.path ? (
+                        <>
+                          <span className="font-mono">
+                            {getBaseName(item.path) || item.path}
+                          </span>
+                          {": "}
+                        </>
+                      ) : null}
+                      {localizeApiError(item.error, t)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </AlertBanner>
           )}
 
           {postSetupQueue.items.length === 0 ? (
@@ -470,30 +538,35 @@ export function PostSetupScreen({
               description={t("screens.postSetup.emptyDesc")}
               action={
                 <div className="flex flex-wrap items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleBrowseInstaller}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
+                  <FluentButton
+                    variant="secondary"
+                    size="md"
+                    icon={Plus}
+                    loading={scanning}
+                    disabled={isBuilding || scanning}
+                    onClick={() => void handleBrowseInstaller()}
                   >
-                    <Plus className="w-4 h-4" strokeWidth={1.6} />
-                    <span>{t("screens.postSetup.addInstallerBtn")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleBrowseScript}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
+                    {t("screens.postSetup.addInstallerBtn")}
+                  </FluentButton>
+                  <FluentButton
+                    variant="secondary"
+                    size="md"
+                    icon={Terminal}
+                    loading={scanning}
+                    disabled={isBuilding || scanning}
+                    onClick={() => void handleBrowseScript()}
                   >
-                    <Terminal className="w-4 h-4" strokeWidth={1.6} />
-                    <span>{t("screens.postSetup.addScriptBtn")}</span>
-                  </button>
-                  <button
-                    type="button"
+                    {t("screens.postSetup.addScriptBtn")}
+                  </FluentButton>
+                  <FluentButton
+                    variant="primary"
+                    size="md"
+                    icon={Download}
+                    disabled={isBuilding || scanning}
                     onClick={() => setIsWingetOpen(true)}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98]"
                   >
-                    <Download className="w-4 h-4" strokeWidth={1.6} />
-                    <span>{t("screens.postSetup.addWingetBtn")}</span>
-                  </button>
+                    {t("screens.postSetup.addWingetBtn")}
+                  </FluentButton>
                 </div>
               }
             />
@@ -508,15 +581,21 @@ export function PostSetupScreen({
                   options={[
                     {
                       value: "all",
-                      label: `${t("screens.postSetup.filterAll")} (${postSetupQueue.items.length})`,
+                      label: `${t("screens.postSetup.filterAll")} (${
+                        postSetupQueue.items.length
+                      })`,
                     },
                     {
                       value: "beforeLogon",
-                      label: `${t("screens.postSetup.phaseBeforeLogon")} (${beforeCount})`,
+                      label: `${t(
+                        "screens.postSetup.phaseBeforeLogon"
+                      )} (${beforeCount})`,
                     },
                     {
                       value: "firstLogon",
-                      label: `${t("screens.postSetup.phaseFirstLogon")} (${firstCount})`,
+                      label: `${t(
+                        "screens.postSetup.phaseFirstLogon"
+                      )} (${firstCount})`,
                     },
                   ]}
                 />
@@ -532,7 +611,9 @@ export function PostSetupScreen({
                     const baseName =
                       item.kind === "winget"
                         ? item.displayName || item.wingetId || "winget"
-                        : getBaseName(item.sourcePath) || item.displayName || "";
+                        : getBaseName(item.sourcePath) ||
+                          item.displayName ||
+                          "";
                     const ext = getBaseName(item.sourcePath)
                       .split(".")
                       .pop()
@@ -611,7 +692,9 @@ export function PostSetupScreen({
                                 disabled={isBuilding}
                                 label={t("screens.postSetup.enableToggle")}
                                 onToggle={() =>
-                                  updateItem(item.id, { enabled: !item.enabled })
+                                  updateItem(item.id, {
+                                    enabled: !item.enabled,
+                                  })
                                 }
                               />
                               <button
@@ -619,27 +702,39 @@ export function PostSetupScreen({
                                 disabled={isBuilding || idx === 0}
                                 onClick={() => moveVisibleItem(idx, -1)}
                                 title={t("screens.postSetup.moveUp")}
-                                className="p-1.5 rounded-md bg-subtle hover:bg-border-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed"
+                                className="p-1.5 rounded-md bg-subtle hover:bg-border-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
                               >
-                                <ArrowUp className="w-3.5 h-3.5" strokeWidth={1.7} />
+                                <ArrowUp
+                                  className="w-3.5 h-3.5"
+                                  strokeWidth={1.7}
+                                />
                               </button>
                               <button
                                 type="button"
-                                disabled={isBuilding || idx === visibleItems.length - 1}
+                                disabled={
+                                  isBuilding ||
+                                  idx === visibleItems.length - 1
+                                }
                                 onClick={() => moveVisibleItem(idx, 1)}
                                 title={t("screens.postSetup.moveDown")}
-                                className="p-1.5 rounded-md bg-subtle hover:bg-border-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed"
+                                className="p-1.5 rounded-md bg-subtle hover:bg-border-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
                               >
-                                <ArrowDown className="w-3.5 h-3.5" strokeWidth={1.7} />
+                                <ArrowDown
+                                  className="w-3.5 h-3.5"
+                                  strokeWidth={1.7}
+                                />
                               </button>
                               <button
                                 type="button"
                                 disabled={isBuilding}
                                 onClick={() => removeItem(item.id)}
                                 title={t("screens.postSetup.remove")}
-                                className="p-1.5 rounded-md bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed"
+                                className="p-1.5 rounded-md bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary transition-all duration-150 active:scale-[0.95] disabled:opacity-40 disabled:cursor-not-allowed disabled:active:scale-100"
                               >
-                                <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
+                                <Trash2
+                                  className="w-3.5 h-3.5"
+                                  strokeWidth={1.6}
+                                />
                               </button>
                             </div>
                           </div>
@@ -652,22 +747,31 @@ export function PostSetupScreen({
                               </span>
                               <FluentSegmentedControl<PostSetupPhase>
                                 value={item.phase}
-                                onChange={(phase) => updateItem(item.id, { phase })}
+                                disabled={isBuilding}
+                                onChange={(phase) =>
+                                  updateItem(item.id, { phase })
+                                }
                                 variant="surface"
                                 size="xs"
                                 options={[
                                   {
                                     value: "beforeLogon",
-                                    label: t("screens.postSetup.phaseBeforeLogonShort"),
+                                    label: t(
+                                      "screens.postSetup.phaseBeforeLogonShort"
+                                    ),
                                     disabled: item.kind === "winget",
                                     title:
                                       item.kind === "winget"
-                                        ? t("screens.postSetup.wingetUserOnlyHint")
+                                        ? t(
+                                            "screens.postSetup.wingetUserOnlyHint"
+                                          )
                                         : undefined,
                                   },
                                   {
                                     value: "firstLogon",
-                                    label: t("screens.postSetup.phaseFirstLogonShort"),
+                                    label: t(
+                                      "screens.postSetup.phaseFirstLogonShort"
+                                    ),
                                   },
                                 ]}
                               />
@@ -676,6 +780,7 @@ export function PostSetupScreen({
                                 <>
                                   <FluentSegmentedControl<WingetSource>
                                     value={item.wingetSource}
+                                    disabled={isBuilding}
                                     onChange={(wingetSource) =>
                                       updateItem(item.id, { wingetSource })
                                     }
@@ -688,6 +793,7 @@ export function PostSetupScreen({
                                   />
                                   <FluentSegmentedControl<WingetScope>
                                     value={item.wingetScope}
+                                    disabled={isBuilding}
                                     onChange={(wingetScope) =>
                                       updateItem(item.id, { wingetScope })
                                     }
@@ -696,11 +802,15 @@ export function PostSetupScreen({
                                     options={[
                                       {
                                         value: "default",
-                                        label: t("screens.postSetup.scopeDefault"),
+                                        label: t(
+                                          "screens.postSetup.scopeDefault"
+                                        ),
                                       },
                                       {
                                         value: "machine",
-                                        label: t("screens.postSetup.scopeMachine"),
+                                        label: t(
+                                          "screens.postSetup.scopeMachine"
+                                        ),
                                       },
                                       {
                                         value: "user",
@@ -728,10 +838,14 @@ export function PostSetupScreen({
                                 }
                                 placeholder={
                                   item.kind === "installer"
-                                    ? t("screens.postSetup.argsPlaceholderInstaller")
-                                    : t("screens.postSetup.argsPlaceholderOptional")
+                                    ? t(
+                                        "screens.postSetup.argsPlaceholderInstaller"
+                                      )
+                                    : t(
+                                        "screens.postSetup.argsPlaceholderOptional"
+                                      )
                                 }
-                                className="flex-1 min-w-[200px] px-2.5 py-1 rounded-md bg-canvas border border-border-subtle text-[12px] font-mono text-text-primary focus:outline-none focus:border-accent transition-colors duration-150"
+                                className="flex-1 min-w-[200px] px-2.5 py-1 rounded-md bg-canvas border border-border-subtle text-[12px] font-mono text-text-primary focus:outline-none focus:border-accent transition-colors duration-150 disabled:opacity-50"
                               />
                             </div>
 
@@ -742,8 +856,10 @@ export function PostSetupScreen({
                                     key={presetArg}
                                     type="button"
                                     disabled={isBuilding}
-                                    onClick={() => updateItem(item.id, { args: presetArg })}
-                                    className="px-2 py-0.5 rounded text-[11px] font-mono bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97]"
+                                    onClick={() =>
+                                      updateItem(item.id, { args: presetArg })
+                                    }
+                                    className="px-2 py-0.5 rounded text-[11px] font-mono bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
                                   >
                                     {presetArg}
                                   </button>

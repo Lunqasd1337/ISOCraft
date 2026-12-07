@@ -1,5 +1,6 @@
 import { toBackendError } from "./backendErrors";
 import { UNSAFE_KEYS, type QueuesSnapshot } from "./buildPlan";
+import { makeItemId } from "./id";
 import type {
   ApiErrorPayload,
   BackendErrorValue,
@@ -68,12 +69,6 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-function defaultCreateId(sourcePath: string): string {
-  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `${sourcePath}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
 export async function importPresetQueues(
   res: PresetImportResult,
   params: ImportPresetQueuesParams
@@ -84,7 +79,7 @@ export async function importPresetQueues(
     isCancelled,
     scanners,
     prevOutputPath,
-    createId = defaultCreateId,
+    createId = (sourcePath) => makeItemId(sourcePath),
   } = params;
 
   const p = res.preset;

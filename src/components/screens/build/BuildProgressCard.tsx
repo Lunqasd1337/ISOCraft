@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, Circle, Download, Loader2, X } from "lucide-react";
+import { CheckCircle2, Circle, Download, Loader2 } from "lucide-react";
 import { FluentReveal } from "../../FluentMotion";
+import { AlertBanner } from "../../ui/AlertBanner";
+import { FluentButton } from "../../ui/FluentButton";
 import { useBuildProgress } from "../../../stores/buildProgressStore";
 import { localizeApiError } from "../../../utils/backendErrors";
 import type { BackendErrorValue } from "../../../types/studio";
@@ -159,12 +161,10 @@ export function BuildProgressCard({
       </div>
 
       {diagStatus && (
-        <FluentReveal
-          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-md text-[12px] ${
-            diagStatus.ok
-              ? "bg-status-success-bg text-status-success"
-              : "bg-status-danger-bg text-status-danger"
-          }`}
+        <AlertBanner
+          variant={diagStatus.ok ? "success" : "danger"}
+          onDismiss={onDismissDiag}
+          className="px-3 py-2 text-[12px]"
         >
           <span className="break-all">
             {diagStatus.ok
@@ -172,43 +172,39 @@ export function BuildProgressCard({
                   path: diagStatus.path,
                 })
               : t("screens.build.diagnosticsExportError", {
-                  error: localizeApiError(diagStatus.error),
+                  error: localizeApiError(diagStatus.error, t),
                 })}
           </span>
-          <button
-            type="button"
-            onClick={onDismissDiag}
-            aria-label={t("logDrawer.close")}
-            className="p-0.5 rounded hover:bg-subtle transition-colors shrink-0"
-          >
-            <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-          </button>
-        </FluentReveal>
+        </AlertBanner>
       )}
       {cancelError && (
-        <div className="px-3 py-2 rounded-md text-[12px] bg-status-danger-bg text-status-danger break-words">
-          {localizeApiError(cancelError)}
-        </div>
+        <AlertBanner
+          variant="danger"
+          animate={false}
+          className="px-3 py-2 text-[12px]"
+        >
+          {localizeApiError(cancelError, t)}
+        </AlertBanner>
       )}
       <div className="flex items-center justify-end gap-2 pt-1">
-        <button
-          type="button"
+        <FluentButton
+          variant="secondary"
+          size="sm"
+          icon={Download}
           onClick={onExportDiagnostics}
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
         >
-          <Download className="w-3.5 h-3.5" strokeWidth={1.6} />
           {t("screens.build.exportDiagnostics")}
-        </button>
-        <button
-          type="button"
-          onClick={onCancelBuild}
+        </FluentButton>
+        <FluentButton
+          variant="danger"
+          size="sm"
           disabled={cancellingBuild}
-          className="px-3.5 py-1.5 rounded-md text-[12.5px] font-semibold bg-status-danger text-white hover:opacity-90 transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+          onClick={onCancelBuild}
         >
           {cancellingBuild
             ? t("screens.build.cancellingBuild")
             : t("screens.build.cancelBuild")}
-        </button>
+        </FluentButton>
       </div>
     </FluentReveal>
   );

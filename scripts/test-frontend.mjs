@@ -33,6 +33,8 @@ async function loadFrontendModules() {
         export * as destinationValidation from "./src/utils/destinationValidation";
         export * as win11Version from "./src/utils/win11Version";
         export * as format from "./src/utils/format";
+        export * as driverCategories from "./src/utils/driverCategories";
+        export * as idUtils from "./src/utils/id";
         export * as backendErrors from "./src/utils/backendErrors";
         export * as contextMenu from "./src/utils/contextMenu";
         export * as buildPlan from "./src/utils/buildPlan";
@@ -40,6 +42,7 @@ async function loadFrontendModules() {
         export * as presetImporter from "./src/utils/presetImporter";
         export * as presetRelinker from "./src/utils/presetRelinker";
         export * as useLogStore from "./src/hooks/useLogStore";
+        export * as virtualList from "./src/hooks/useVariableVirtualList";
         export * as buildProgressStore from "./src/stores/buildProgressStore";
         export * as appUpdaterStore from "./src/stores/appUpdaterStore";
         export { default as i18n } from "./src/i18n";
@@ -105,6 +108,8 @@ const {
   destinationValidation,
   win11Version,
   format,
+  driverCategories,
+  idUtils,
   backendErrors,
   contextMenu,
   buildPlan,
@@ -112,6 +117,7 @@ const {
   presetImporter,
   presetRelinker,
   useLogStore,
+  virtualList,
   buildProgressStore,
   appUpdaterStore,
   i18n,
@@ -1282,6 +1288,146 @@ await testAsync("appUpdaterStore supports silent startup check, manual check err
 
   store.destroyAppUpdaterStore();
   assert.equal(store.getSnapshot().status, "idle");
+});
+
+test("useVariableVirtualList pure helpers compute prefix sums and ranges for variable-height rows", () => {
+  const emptyOffsets = virtualList.buildPrefixSums(0, () => 40);
+  assert.equal(emptyOffsets.length, 1);
+  assert.deepEqual(
+    virtualList.computeVirtualRange({
+      count: 0,
+      offsets: emptyOffsets,
+      scrollOffset: 0,
+      viewportHeight: 400,
+      overscan: 4,
+    }),
+    {
+      startIndex: 0,
+      endIndex: 0,
+      topSpacerHeight: 0,
+      bottomSpacerHeight: 0,
+      totalHeight: 0,
+    }
+  );
+
+  // 10 items with alternating heights: 30, 80, 30, 80...
+  const heights = [30, 80, 30, 80, 30, 80, 30, 80, 30, 80];
+  const offsets = virtualList.buildPrefixSums(heights.length, (i) => heights[i]);
+  assert.equal(offsets[0], 0);
+  assert.equal(offsets[10], 550);
+
+  const mid = virtualList.computeVirtualRange({
+    count: 10,
+    offsets,
+    scrollOffset: 150,
+    viewportHeight: 140,
+    overscan: 1,
+  });
+  // Row 3 starts at 140 (ends at 220), row 4 (220..250), row 5 (250..330) -> raw [3, 6)
+  // With overscan=1 -> [2, 7)
+  assert.equal(mid.startIndex, 2);
+  assert.equal(mid.endIndex, 7);
+  assert.equal(mid.topSpacerHeight, offsets[2]);
+  assert.equal(mid.bottomSpacerHeight, offsets[10] - offsets[7]);
+  assert.equal(mid.totalHeight, 550);
+
+  // Scroll past end clamps safely
+  const atEnd = virtualList.computeVirtualRange({
+    count: 10,
+    offsets,
+    scrollOffset: 9999,
+    viewportHeight: 200,
+    overscan: 2,
+  });
+  assert.equal(atEnd.endIndex, 10);
+  assert.equal(atEnd.bottomSpacerHeight, 0);
+
+  // Dynamic height resize shifts subsequent offsets accurately
+  heights[2] = 120;
+  const resized = virtualList.buildPrefixSums(heights.length, (i) => heights[i]);
+  assert.equal(resized[10], 640);
+});
+
+test("Phase 5 utility edge cases (formatBytes, win11Version, driverCategories, destinationValidation, clampMenuPosition, makeItemId)", () => {
+  i18n.changeLanguage("en");
+  assert.equal(format.formatBytes(0), "0 B");
+  assert.equal(format.formatBytes(-50), "0 B");
+  assert.equal(format.formatBytes(Number.NaN), "0 B");
+  assert.equal(format.formatBytes(Number.POSITIVE_INFINITY), "0 B");
+  assert.equal(format.formatBytes(1023.6), "1 KB");
+  assert.equal(format.formatBytes(1024 * 1024 - 1), "1.0 MB");
+  assert.equal(format.formatBytes(1024 * 1024 * 1024 - 1), "1.00 GB");
+
+  assert.equal(win11Version.resolveWin11Version(undefined), "26H2");
+  assert.equal(win11Version.resolveWin11Version(Number.NaN), "26H2");
+  assert.equal(win11Version.resolveWin11Version(19044), "26H2");
+
+  assert.equal(
+    driverCategories.driverCategoryLabelKey(" Network "),
+    "screens.drivers.categories.network"
+  );
+  assert.equal(
+    driverCategories.driverCategoryLabelKey("toString"),
+    "screens.drivers.categories.other"
+  );
+  assert.equal(
+    driverCategories.driverCategoryLabelKey("__proto__"),
+    "screens.drivers.categories.other"
+  );
+
+  assert.equal(destinationValidation.getBaseName(null), "");
+  assert.equal(destinationValidation.getBaseName("///\\\\\\"), "");
+  assert.equal(
+    destinationValidation.validateDestinationClient(
+      "installWim",
+      "Users\\Default",
+      "NTUSER.DAT.LOG1"
+    ).errorKey,
+    "invalidDestProtected"
+  );
+  assert.equal(
+    destinationValidation.validateDestinationClient(
+      "installWim",
+      "Users\\Default",
+      "session.regtrans-ms"
+    ).errorKey,
+    "invalidDestProtected"
+  );
+  assert.equal(
+    destinationValidation.validateDestinationClient(
+      "isoRoot",
+      "efi\\boot",
+      "bootx64.efi"
+    ).errorKey,
+    "invalidDestProtected"
+  );
+  assert.equal(
+    destinationValidation.validateDestinationClient(
+      "isoRoot",
+      "boot",
+      "BCD"
+    ).errorKey,
+    "invalidDestProtected"
+  );
+
+  // Out-of-viewport anchor and non-finite inputs clamp inside viewport
+  const clampedOob = contextMenu.clampMenuPosition(2500, 1800, 200, 180, 1280, 800);
+  assert.equal(clampedOob.left, 1072);
+  assert.equal(clampedOob.top, 612);
+  const clampedNan = contextMenu.clampMenuPosition(
+    Number.NaN,
+    Number.NEGATIVE_INFINITY,
+    200,
+    180,
+    1280,
+    800
+  );
+  assert.equal(clampedNan.left, 8);
+  assert.equal(clampedNan.top, 8);
+
+  const idA = idUtils.makeItemId("seed");
+  const idB = idUtils.makeItemId("seed");
+  assert.ok(idA.length > 0 && idB.length > 0 && idA !== idB);
 });
 
 console.log(`Frontend unit tests passed: ${passed} suites.`);

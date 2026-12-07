@@ -1,8 +1,12 @@
 import {
   Suspense,
   lazy,
+  memo,
+  useCallback,
   useDeferredValue,
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type Dispatch,
   type SetStateAction,
@@ -11,24 +15,30 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  AlertTriangle,
-  CheckCircle2,
   Cpu,
   FileCode,
   Folder,
   FolderPlus,
   HardDriveDownload,
-  Loader2,
   Plus,
+  RefreshCw,
   RotateCcw,
-  Search,
   Trash2,
-  X,
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
-import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
+import {
+  FluentReveal,
+  FluentSegmentedControl,
+  useScreenActive,
+} from "../FluentMotion";
+import { DriverInfoContent } from "./DriverInfoContent";
+import { AlertBanner } from "../ui/AlertBanner";
+import { FluentButton } from "../ui/FluentButton";
+import { LoadingStateCard } from "../ui/LoadingStateCard";
+import { SearchInput } from "../ui/SearchInput";
+import { useVariableVirtualList } from "../../hooks/useVariableVirtualList";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
-import { driverCategoryLabelKey } from "../../utils/driverCategories";
+import { getBaseName } from "../../utils/destinationValidation";
 import type {
   BackendErrorValue,
   DriverQueueItem,
@@ -36,6 +46,7 @@ import type {
   DriversQueueState,
   HostDriverExportResult,
   ImageCatalog,
+  InstalledDriverInfo,
 } from "../../types/studio";
 
 const ExportHostDriversModal = lazy(() =>
@@ -55,11 +66,76 @@ type InstalledFilter =
   | "other"
   | "removing";
 
+interface InstalledDriverRowProps {
+  driver: InstalledDriverInfo;
+  marked: boolean;
+  isBuilding: boolean;
+  showTopBorder: boolean;
+  measureRef: (el: HTMLElement | null) => void;
+  onToggleRemove: (publishedName: string) => void;
+}
+
+const InstalledDriverRow = memo(function InstalledDriverRow({
+  driver,
+  marked,
+  isBuilding,
+  showTopBorder,
+  measureRef,
+  onToggleRemove,
+}: InstalledDriverRowProps) {
+  const { t } = useTranslation();
+
+  return (
+    <div
+      ref={measureRef}
+      className={`px-4 py-3 flex items-center justify-between gap-4 transition-colors ${
+        showTopBorder ? "border-t border-border-subtle " : ""
+      }${marked ? "bg-status-danger-bg" : "hover:bg-subtle"}`}
+    >
+      <DriverInfoContent
+        driver={driver}
+        extraBadges={
+          marked ? (
+            <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-status-danger-bg text-status-danger shrink-0">
+              {t("screens.drivers.markedForRemoval")}
+            </span>
+          ) : undefined
+        }
+      />
+
+      <button
+        type="button"
+        disabled={isBuilding}
+        onClick={() => onToggleRemove(driver.publishedName)}
+        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[12px] font-medium transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0 ${
+          marked
+            ? "bg-surface border border-border-subtle text-text-primary hover:bg-subtle"
+            : "bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary"
+        }`}
+      >
+        {marked ? (
+          <>
+            <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.6} />
+            <span>{t("screens.drivers.keepDriverBtn")}</span>
+          </>
+        ) : (
+          <>
+            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
+            <span>{t("screens.drivers.removeDriverBtn")}</span>
+          </>
+        )}
+      </button>
+    </div>
+  );
+});
+
 interface DriversScreenProps {
   hasValidImage: boolean;
   canInjectBootWim: boolean;
   catalog: ImageCatalog | null;
   catalogLoading: boolean;
+  catalogError?: BackendErrorValue | null;
+  onReloadCatalog?: () => void;
   workspaceDir: string;
   isBuilding?: boolean;
   driversQueue: DriversQueueState;
@@ -71,59 +147,90 @@ export function DriversScreen({
   canInjectBootWim,
   catalog,
   catalogLoading,
+  catalogError = null,
+  onReloadCatalog,
   workspaceDir,
   isBuilding = false,
   driversQueue,
   onChangeDriversQueue,
 }: DriversScreenProps) {
   const { t } = useTranslation();
+  const screenActive = useScreenActive();
   const [tab, setTab] = useState<DriversTab>("add");
-  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanErrors, setScanErrors] = useState<
+    { path: string; error: BackendErrorValue }[]
+  >([]);
   const [exportSuccessBanner, setExportSuccessBanner] = useState<string | null>(null);
   const [isHostExportOpen, setIsHostExportOpen] = useState(false);
 
   const [installedSearch, setInstalledSearch] = useState("");
   const deferredInstalledSearch = useDeferredValue(installedSearch);
   const [installedFilter, setInstalledFilter] = useState<InstalledFilter>("all");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const removeSet = useMemo(
     () => new Set(driversQueue.removePublishedNames.map((n) => n.toLowerCase())),
     [driversQueue.removePublishedNames]
   );
 
+  const removeFilterSet = installedFilter === "removing" ? removeSet : null;
+
   const scanAndAddPaths = async (paths: string[]) => {
-    if (isBuilding) return;
-    setScanError(null);
+    if (isBuilding || scanning) return;
+    setScanErrors([]);
+    setScanning(true);
     const added: DriverQueueItem[] = [];
-    for (const p of paths) {
-      try {
-        const res = await invoke<DriverScanResult>("scan_driver_folder", { path: p });
-        added.push({
-          ...res,
-          recurse: res.isDirectory,
-          forceUnsigned: false,
-          injectToInstallWim: true,
-          injectToBootWim: false,
-        });
-      } catch (err) {
-        setScanError(toBackendError(err));
-      }
-    }
-    if (added.length > 0) {
-      onChangeDriversQueue((prev) => {
-        const existingMap = new Map(
-          prev.items.map((item) => [item.path.toLowerCase(), item])
-        );
-        for (const item of added) {
-          if (!existingMap.has(item.path.toLowerCase())) {
-            existingMap.set(item.path.toLowerCase(), item);
-          }
+    const errors: { path: string; error: BackendErrorValue }[] = [];
+
+    try {
+      for (const p of paths) {
+        try {
+          const res = await invoke<DriverScanResult>("scan_driver_folder", {
+            path: p,
+          });
+          added.push({
+            ...res,
+            recurse: res.isDirectory,
+            forceUnsigned: false,
+            injectToInstallWim: true,
+            injectToBootWim: false,
+          });
+        } catch (err) {
+          errors.push({ path: p, error: toBackendError(err) });
         }
-        return {
-          ...prev,
-          items: Array.from(existingMap.values()),
-        };
-      });
+      }
+      if (!mountedRef.current) return;
+      if (errors.length > 0) {
+        setScanErrors(errors);
+      }
+      if (added.length > 0) {
+        onChangeDriversQueue((prev) => {
+          const existingMap = new Map(
+            prev.items.map((item) => [item.path.toLowerCase(), item])
+          );
+          for (const item of added) {
+            if (!existingMap.has(item.path.toLowerCase())) {
+              existingMap.set(item.path.toLowerCase(), item);
+            }
+          }
+          return {
+            ...prev,
+            items: Array.from(existingMap.values()),
+          };
+        });
+      }
+    } finally {
+      if (mountedRef.current) {
+        setScanning(false);
+      }
     }
   };
 
@@ -185,32 +292,38 @@ export function DriversScreen({
   };
 
   const handleAddFolder = async () => {
-    if (isBuilding) return;
+    if (isBuilding || scanning) return;
     try {
       const selected = await open({
         directory: true,
         multiple: false,
       });
+      if (!mountedRef.current) return;
       if (typeof selected === "string" && selected.trim()) {
         await scanAndAddPaths([selected]);
       }
     } catch (err) {
-      setScanError(toBackendError(err));
+      if (mountedRef.current) {
+        setScanErrors([{ path: "", error: toBackendError(err) }]);
+      }
     }
   };
 
   const handleAddFiles = async () => {
-    if (isBuilding) return;
+    if (isBuilding || scanning) return;
     try {
       const selected = await open({
         multiple: true,
         filters: [{ name: t("dialogs.driverInf"), extensions: ["inf"] }],
       });
+      if (!mountedRef.current) return;
       if (Array.isArray(selected) && selected.length > 0) {
         await scanAndAddPaths(selected);
       }
     } catch (err) {
-      setScanError(toBackendError(err));
+      if (mountedRef.current) {
+        setScanErrors([{ path: "", error: toBackendError(err) }]);
+      }
     }
   };
 
@@ -232,19 +345,24 @@ export function DriversScreen({
     }));
   };
 
-  const toggleRemoveInstalledDriver = (publishedName: string) => {
-    if (isBuilding) return;
-    const key = publishedName.toLowerCase();
-    onChangeDriversQueue((prev) => {
-      const exists = prev.removePublishedNames.some((n) => n.toLowerCase() === key);
-      return {
-        ...prev,
-        removePublishedNames: exists
-          ? prev.removePublishedNames.filter((n) => n.toLowerCase() !== key)
-          : [...prev.removePublishedNames, publishedName],
-      };
-    });
-  };
+  const toggleRemoveInstalledDriver = useCallback(
+    (publishedName: string) => {
+      if (isBuilding) return;
+      const key = publishedName.toLowerCase();
+      onChangeDriversQueue((prev) => {
+        const exists = prev.removePublishedNames.some(
+          (n) => n.toLowerCase() === key
+        );
+        return {
+          ...prev,
+          removePublishedNames: exists
+            ? prev.removePublishedNames.filter((n) => n.toLowerCase() !== key)
+            : [...prev.removePublishedNames, publishedName],
+        };
+      });
+    },
+    [isBuilding, onChangeDriversQueue]
+  );
 
   const handleResetRemoveList = () => {
     if (isBuilding) return;
@@ -258,11 +376,15 @@ export function DriversScreen({
     if (!catalog) return [];
     const q = deferredInstalledSearch.trim().toLowerCase();
     return catalog.drivers.filter((d) => {
-      if (installedFilter === "removing") {
-        if (!removeSet.has(d.publishedName.toLowerCase())) return false;
+      if (removeFilterSet) {
+        if (!removeFilterSet.has(d.publishedName.toLowerCase())) return false;
       } else if (installedFilter !== "all") {
         if (installedFilter === "other") {
-          if (["storage", "network", "display", "audio", "usb"].includes(d.category)) {
+          if (
+            ["storage", "network", "display", "audio", "usb"].includes(
+              d.category
+            )
+          ) {
             return false;
           }
         } else if (d.category !== installedFilter) {
@@ -277,7 +399,29 @@ export function DriversScreen({
         d.className.toLowerCase().includes(q)
       );
     });
-  }, [catalog, deferredInstalledSearch, installedFilter, removeSet]);
+  }, [catalog, deferredInstalledSearch, installedFilter, removeFilterSet]);
+
+  const {
+    listRef,
+    startIndex,
+    endIndex,
+    topSpacerHeight,
+    bottomSpacerHeight,
+    measureElement,
+  } = useVariableVirtualList({
+    count: filteredInstalledDrivers.length,
+    estimateSize: 60,
+    overscan: 8,
+    threshold: 40,
+    enabled: screenActive && tab === "installed",
+    getItemKey: (idx) => filteredInstalledDrivers[idx]?.publishedName ?? idx,
+  });
+
+  const visibleInstalledDrivers = filteredInstalledDrivers.slice(
+    startIndex,
+    endIndex
+  );
+  const actionsDisabled = !hasValidImage || isBuilding || scanning;
 
   return (
     <div className="space-y-4">
@@ -286,33 +430,35 @@ export function DriversScreen({
         subtitle={t("screens.drivers.subtitle")}
         actions={
           <>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={HardDriveDownload}
+              disabled={actionsDisabled}
               onClick={() => setIsHostExportOpen(true)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
             >
-              <HardDriveDownload className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.drivers.exportHostBtn")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
-              onClick={handleAddFiles}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+              {t("screens.drivers.exportHostBtn")}
+            </FluentButton>
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={Plus}
+              loading={scanning}
+              disabled={actionsDisabled}
+              onClick={() => void handleAddFiles()}
             >
-              <Plus className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.drivers.addFileBtn")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
-              onClick={handleAddFolder}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+              {t("screens.drivers.addFileBtn")}
+            </FluentButton>
+            <FluentButton
+              variant="primary"
+              size="md"
+              icon={FolderPlus}
+              loading={scanning}
+              disabled={actionsDisabled}
+              onClick={() => void handleAddFolder()}
             >
-              <FolderPlus className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.drivers.addFolderBtn")}</span>
-            </button>
+              {t("screens.drivers.addFolderBtn")}
+            </FluentButton>
           </>
         }
       />
@@ -343,53 +489,57 @@ export function DriversScreen({
               ]}
             />
 
-            {tab === "installed" && driversQueue.removePublishedNames.length > 0 && (
-              <button
-                type="button"
-                disabled={isBuilding}
-                onClick={handleResetRemoveList}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50"
-              >
-                <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.6} />
-                <span>{t("screens.drivers.resetRemoveBtn")}</span>
-              </button>
-            )}
+            {tab === "installed" &&
+              driversQueue.removePublishedNames.length > 0 && (
+                <FluentButton
+                  variant="secondary"
+                  size="sm"
+                  icon={RotateCcw}
+                  disabled={isBuilding}
+                  onClick={handleResetRemoveList}
+                  className="text-text-secondary hover:text-text-primary"
+                >
+                  {t("screens.drivers.resetRemoveBtn")}
+                </FluentButton>
+              )}
           </div>
 
           {exportSuccessBanner && (
-            <FluentReveal className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg bg-status-success-bg text-status-success text-[12.5px]">
-              <div className="flex items-center gap-2 min-w-0">
-                <CheckCircle2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                <span className="break-all">{exportSuccessBanner}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setExportSuccessBanner(null)}
-                className="p-1 rounded hover:bg-subtle transition-colors shrink-0"
-              >
-                <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-              </button>
-            </FluentReveal>
+            <AlertBanner
+              variant="success"
+              onDismiss={() => setExportSuccessBanner(null)}
+            >
+              <span className="break-all">{exportSuccessBanner}</span>
+            </AlertBanner>
           )}
 
-          {scanError && (
-            <FluentReveal className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg bg-status-danger-bg text-status-danger text-[12.5px]">
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                <span className="break-words">
-                  {t("screens.drivers.scanError", {
-                    error: localizeApiError(scanError),
-                  })}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setScanError(null)}
-                className="p-1 rounded hover:bg-subtle transition-colors shrink-0"
-              >
-                <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-              </button>
-            </FluentReveal>
+          {scanErrors.length > 0 && (
+            <AlertBanner
+              variant="danger"
+              onDismiss={() => setScanErrors([])}
+            >
+              {scanErrors.length === 1 ? (
+                t("screens.drivers.scanError", {
+                  error: localizeApiError(scanErrors[0].error, t),
+                })
+              ) : (
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {scanErrors.map((item, idx) => (
+                    <li key={`${item.path}-${idx}`}>
+                      {item.path ? (
+                        <>
+                          <span className="font-mono">
+                            {getBaseName(item.path) || item.path}
+                          </span>
+                          {": "}
+                        </>
+                      ) : null}
+                      {localizeApiError(item.error, t)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </AlertBanner>
           )}
 
           {tab === "add" ? (
@@ -400,37 +550,42 @@ export function DriversScreen({
                 description={t("screens.drivers.emptyDesc")}
                 action={
                   <div className="flex flex-wrap items-center justify-center gap-2">
-                    <button
-                      type="button"
+                    <FluentButton
+                      variant="secondary"
+                      size="md"
+                      icon={HardDriveDownload}
+                      disabled={isBuilding || scanning}
                       onClick={() => setIsHostExportOpen(true)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
                     >
-                      <HardDriveDownload className="w-4 h-4" strokeWidth={1.6} />
-                      <span>{t("screens.drivers.exportHostBtn")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleAddFiles}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
+                      {t("screens.drivers.exportHostBtn")}
+                    </FluentButton>
+                    <FluentButton
+                      variant="secondary"
+                      size="md"
+                      icon={Plus}
+                      loading={scanning}
+                      disabled={isBuilding || scanning}
+                      onClick={() => void handleAddFiles()}
                     >
-                      <Plus className="w-4 h-4" strokeWidth={1.6} />
-                      <span>{t("screens.drivers.addFileBtn")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleAddFolder}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98]"
+                      {t("screens.drivers.addFileBtn")}
+                    </FluentButton>
+                    <FluentButton
+                      variant="primary"
+                      size="md"
+                      icon={FolderPlus}
+                      loading={scanning}
+                      disabled={isBuilding || scanning}
+                      onClick={() => void handleAddFolder()}
                     >
-                      <FolderPlus className="w-4 h-4" strokeWidth={1.6} />
-                      <span>{t("screens.drivers.addFolderBtn")}</span>
-                    </button>
+                      {t("screens.drivers.addFolderBtn")}
+                    </FluentButton>
                   </div>
                 }
               />
             ) : (
               <div className="bg-surface border border-border-subtle rounded-lg divide-y divide-border-subtle overflow-hidden">
                 {driversQueue.items.map((item) => {
-                  const baseName = item.path.split(/[\\/]/).pop() || item.path;
+                  const baseName = getBaseName(item.path) || item.path;
                   return (
                     <FluentReveal key={item.path} className="px-4 py-3 space-y-2.5">
                       <div className="flex items-start justify-between gap-4">
@@ -463,22 +618,24 @@ export function DriversScreen({
                             {item.sampleInfs.length > 0 && item.isDirectory && (
                               <div className="text-[11px] font-mono text-text-secondary truncate mt-0.5">
                                 {item.sampleInfs.join(", ")}
-                                {item.infCount > item.sampleInfs.length ? ", ..." : ""}
+                                {item.infCount > item.sampleInfs.length
+                                  ? ", ..."
+                                  : ""}
                               </div>
                             )}
                           </div>
                         </div>
 
-                        <button
-                          type="button"
+                        <FluentButton
+                          variant="dangerSubtle"
+                          size="xs"
+                          icon={Trash2}
                           disabled={isBuilding}
                           onClick={() => removeItem(item.path)}
                           title={t("screens.drivers.remove")}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[12px] font-medium bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0"
                         >
-                          <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
-                          <span>{t("screens.drivers.remove")}</span>
-                        </button>
+                          {t("screens.drivers.remove")}
+                        </FluentButton>
                       </div>
 
                       <div className="pl-7 flex flex-wrap items-center gap-x-5 gap-y-2 text-[12.5px]">
@@ -549,7 +706,9 @@ export function DriversScreen({
                               disabled={isBuilding}
                               checked={item.recurse}
                               onChange={(e) =>
-                                updateItem(item.path, { recurse: e.target.checked })
+                                updateItem(item.path, {
+                                  recurse: e.target.checked,
+                                })
                               }
                               className="accent-accent"
                             />
@@ -563,12 +722,28 @@ export function DriversScreen({
               </div>
             )
           ) : catalogLoading && !catalog ? (
-            <div className="bg-surface border border-border-subtle rounded-lg px-6 py-12 flex flex-col items-center gap-3 text-center">
-              <Loader2 className="w-6 h-6 animate-spin text-accent" strokeWidth={1.7} />
-              <div className="text-[13px] text-text-secondary">
-                {t("screens.drivers.installedLoading")}
-              </div>
-            </div>
+            <LoadingStateCard message={t("screens.drivers.installedLoading")} />
+          ) : catalogError && !catalog ? (
+            <AlertBanner
+              variant="danger"
+              action={
+                onReloadCatalog ? (
+                  <FluentButton
+                    variant="secondary"
+                    size="xs"
+                    icon={RefreshCw}
+                    disabled={isBuilding}
+                    onClick={onReloadCatalog}
+                  >
+                    {t("common.retry")}
+                  </FluentButton>
+                ) : undefined
+              }
+            >
+              {t("screens.image.catalogError", {
+                error: localizeApiError(catalogError, t),
+              })}
+            </AlertBanner>
           ) : !catalog || catalog.drivers.length === 0 ? (
             <EmptyStateCard
               icon={Cpu}
@@ -579,40 +754,58 @@ export function DriversScreen({
             <div className="space-y-3">
               {/* Search & Filter */}
               <div className="flex flex-wrap items-center gap-2.5">
-                <div className="relative flex-1 min-w-[220px]">
-                  <Search
-                    className="w-4 h-4 text-text-secondary absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                    strokeWidth={1.6}
-                  />
-                  <input
-                    type="text"
-                    value={installedSearch}
-                    onChange={(e) => setInstalledSearch(e.target.value)}
-                    placeholder={t("screens.drivers.installedSearchPlaceholder")}
-                    className="w-full pl-9 pr-3 py-1.5 rounded-md bg-surface border border-border-subtle text-[13px] text-text-primary focus:outline-none focus:border-accent transition-colors duration-150"
+                <SearchInput
+                  value={installedSearch}
+                  onChange={setInstalledSearch}
+                  placeholder={t("screens.drivers.installedSearchPlaceholder")}
+                  size="md"
+                  surface="surface"
+                  className="flex-1 min-w-[220px]"
+                />
+                <div className="max-w-full overflow-x-auto pb-0.5">
+                  <FluentSegmentedControl<InstalledFilter>
+                    value={installedFilter}
+                    onChange={setInstalledFilter}
+                    variant="accent"
+                    size="sm"
+                    options={[
+                      {
+                        value: "all",
+                        label: t("screens.drivers.categories.all"),
+                      },
+                      {
+                        value: "storage",
+                        label: t("screens.drivers.categories.storage"),
+                      },
+                      {
+                        value: "network",
+                        label: t("screens.drivers.categories.network"),
+                      },
+                      {
+                        value: "display",
+                        label: t("screens.drivers.categories.display"),
+                      },
+                      {
+                        value: "audio",
+                        label: t("screens.drivers.categories.audio"),
+                      },
+                      {
+                        value: "usb",
+                        label: t("screens.drivers.categories.usb"),
+                      },
+                      {
+                        value: "other",
+                        label: t("screens.drivers.categories.other"),
+                      },
+                      {
+                        value: "removing",
+                        label: t("screens.drivers.filterRemoving", {
+                          count: driversQueue.removePublishedNames.length,
+                        }),
+                      },
+                    ]}
                   />
                 </div>
-                <FluentSegmentedControl<InstalledFilter>
-                  value={installedFilter}
-                  onChange={setInstalledFilter}
-                  variant="accent"
-                  size="sm"
-                  options={[
-                    { value: "all", label: t("screens.drivers.categories.all") },
-                    { value: "storage", label: t("screens.drivers.categories.storage") },
-                    { value: "network", label: t("screens.drivers.categories.network") },
-                    { value: "display", label: t("screens.drivers.categories.display") },
-                    { value: "audio", label: t("screens.drivers.categories.audio") },
-                    { value: "usb", label: t("screens.drivers.categories.usb") },
-                    { value: "other", label: t("screens.drivers.categories.other") },
-                    {
-                      value: "removing",
-                      label: t("screens.drivers.filterRemoving", {
-                        count: driversQueue.removePublishedNames.length,
-                      }),
-                    },
-                  ]}
-                />
               </div>
 
               {filteredInstalledDrivers.length === 0 ? (
@@ -620,70 +813,42 @@ export function DriversScreen({
                   {t("screens.drivers.installedNoMatches")}
                 </div>
               ) : (
-                <div className="bg-surface border border-border-subtle rounded-lg divide-y divide-border-subtle overflow-hidden">
-                  {filteredInstalledDrivers.map((drv) => {
-                    const marked = removeSet.has(drv.publishedName.toLowerCase());
+                <div
+                  ref={listRef}
+                  className="bg-surface border border-border-subtle rounded-lg overflow-hidden"
+                >
+                  {topSpacerHeight > 0 && (
+                    <div
+                      style={{ height: topSpacerHeight }}
+                      aria-hidden="true"
+                    />
+                  )}
+                  {visibleInstalledDrivers.map((drv, idx) => {
+                    const actualIndex = startIndex + idx;
+                    const marked = removeSet.has(
+                      drv.publishedName.toLowerCase()
+                    );
                     return (
-                      <FluentReveal
+                      <InstalledDriverRow
                         key={drv.publishedName}
-                        className={`px-4 py-3 flex items-center justify-between gap-4 transition-colors ${
-                          marked ? "bg-status-danger-bg" : "hover:bg-subtle"
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[13.5px] font-semibold text-text-primary truncate">
-                              {drv.originalFileName}
-                            </span>
-                            <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-subtle text-text-secondary shrink-0">
-                              {drv.publishedName}
-                            </span>
-                            <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-canvas border border-border-subtle text-text-secondary shrink-0">
-                              {drv.className || t(driverCategoryLabelKey(drv.category))}
-                            </span>
-                            {drv.bootCritical && (
-                              <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-status-warning-bg text-status-warning shrink-0">
-                                {t("screens.drivers.bootCriticalBadge")}
-                              </span>
-                            )}
-                            {marked && (
-                              <span className="px-1.5 py-0.5 rounded text-[11px] font-semibold bg-status-danger-bg text-status-danger shrink-0">
-                                {t("screens.drivers.markedForRemoval")}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11.5px] text-text-secondary flex flex-wrap items-center gap-x-3 mt-0.5">
-                            {drv.providerName && <span>{drv.providerName}</span>}
-                            {drv.version && <span className="font-mono">v{drv.version}</span>}
-                            {drv.date && <span className="font-mono">{drv.date}</span>}
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          disabled={isBuilding}
-                          onClick={() => toggleRemoveInstalledDriver(drv.publishedName)}
-                          className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[12px] font-medium transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed shrink-0 ${
-                            marked
-                              ? "bg-surface border border-border-subtle text-text-primary hover:bg-subtle"
-                              : "bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary"
-                          }`}
-                        >
-                          {marked ? (
-                            <>
-                              <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.6} />
-                              <span>{t("screens.drivers.keepDriverBtn")}</span>
-                            </>
-                          ) : (
-                            <>
-                              <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
-                              <span>{t("screens.drivers.removeDriverBtn")}</span>
-                            </>
-                          )}
-                        </button>
-                      </FluentReveal>
+                        driver={drv}
+                        marked={marked}
+                        isBuilding={isBuilding}
+                        showTopBorder={actualIndex > 0}
+                        measureRef={measureElement(
+                          actualIndex,
+                          drv.publishedName
+                        )}
+                        onToggleRemove={toggleRemoveInstalledDriver}
+                      />
                     );
                   })}
+                  {bottomSpacerHeight > 0 && (
+                    <div
+                      style={{ height: bottomSpacerHeight }}
+                      aria-hidden="true"
+                    />
+                  )}
                 </div>
               )}
             </div>

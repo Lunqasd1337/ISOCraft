@@ -1,4 +1,10 @@
-import { useState, type Dispatch, type SetStateAction } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { formatBytes } from "../../utils/format";
 import { invoke } from "@tauri-apps/api/core";
@@ -10,11 +16,13 @@ import {
   FolderPlus,
   Plus,
   Trash2,
-  X,
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
+import { AlertBanner } from "../ui/AlertBanner";
+import { FluentButton } from "../ui/FluentButton";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
+import { makeItemId } from "../../utils/id";
 import {
   INSTALL_PRESETS,
   ISO_PRESETS,
@@ -47,68 +55,94 @@ export function FilesScreen({
   onChangeFilesQueue,
 }: FilesScreenProps) {
   const { t } = useTranslation();
-  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanErrors, setScanErrors] = useState<
+    { path: string; error: BackendErrorValue }[]
+  >([]);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const scanAndAddPaths = async (paths: string[]) => {
-    if (isBuilding) return;
-    setScanError(null);
+    if (isBuilding || scanning) return;
+    setScanErrors([]);
+    setScanning(true);
     const added: FileQueueItem[] = [];
+    const errors: { path: string; error: BackendErrorValue }[] = [];
 
-    for (const p of paths) {
-      try {
-        const res = await invoke<FileScanResult>("scan_custom_file_path", { path: p });
-        const id =
-          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-            ? crypto.randomUUID()
-            : `${p}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        added.push({
-          id,
-          sourcePath: res.path,
-          isDirectory: res.isDirectory,
-          fileCount: res.fileCount,
-          totalBytes: res.totalBytes,
-          target: "installWim",
-          destinationPath: defaultDestinationForScan(res),
-          conflictPolicy: "overwrite",
-        });
-      } catch (err) {
-        setScanError(toBackendError(err));
+    try {
+      for (const p of paths) {
+        try {
+          const res = await invoke<FileScanResult>("scan_custom_file_path", {
+            path: p,
+          });
+          added.push({
+            id: makeItemId(p),
+            sourcePath: res.path,
+            isDirectory: res.isDirectory,
+            fileCount: res.fileCount,
+            totalBytes: res.totalBytes,
+            target: "installWim",
+            destinationPath: defaultDestinationForScan(res),
+            conflictPolicy: "overwrite",
+          });
+        } catch (err) {
+          errors.push({ path: p, error: toBackendError(err) });
+        }
       }
-    }
-
-    if (added.length > 0) {
-      onChangeFilesQueue((prev) => ({
-        items: [...prev.items, ...added],
-      }));
+      if (!mountedRef.current) return;
+      if (errors.length > 0) {
+        setScanErrors(errors);
+      }
+      if (added.length > 0) {
+        onChangeFilesQueue((prev) => ({
+          items: [...prev.items, ...added],
+        }));
+      }
+    } finally {
+      if (mountedRef.current) {
+        setScanning(false);
+      }
     }
   };
 
   const handleAddFiles = async () => {
-    if (isBuilding) return;
+    if (isBuilding || scanning) return;
     try {
       const selected = await open({
         multiple: true,
       });
+      if (!mountedRef.current) return;
       if (Array.isArray(selected) && selected.length > 0) {
         await scanAndAddPaths(selected);
       }
     } catch (err) {
-      setScanError(toBackendError(err));
+      if (mountedRef.current) {
+        setScanErrors([{ path: "", error: toBackendError(err) }]);
+      }
     }
   };
 
   const handleAddFolder = async () => {
-    if (isBuilding) return;
+    if (isBuilding || scanning) return;
     try {
       const selected = await open({
         directory: true,
         multiple: false,
       });
+      if (!mountedRef.current) return;
       if (typeof selected === "string" && selected.trim()) {
         await scanAndAddPaths([selected]);
       }
     } catch (err) {
-      setScanError(toBackendError(err));
+      if (mountedRef.current) {
+        setScanErrors([{ path: "", error: toBackendError(err) }]);
+      }
     }
   };
 
@@ -123,10 +157,14 @@ export function FilesScreen({
 
   const handleTargetChange = (item: FileQueueItem, nextTarget: FileTarget) => {
     if (isBuilding || item.target === nextTarget) return;
-    const currentNorm = item.destinationPath.trim().replace(/\//g, "\\").replace(/^\\+|\\+$/g, "").toLowerCase();
-    const oppositePresets = (nextTarget === "isoRoot" ? INSTALL_PRESETS : ISO_PRESETS).map((p) =>
-      p.toLowerCase()
-    );
+    const currentNorm = item.destinationPath
+      .trim()
+      .replace(/\//g, "\\")
+      .replace(/^\\+|\\+$/g, "")
+      .toLowerCase();
+    const oppositePresets = (
+      nextTarget === "isoRoot" ? INSTALL_PRESETS : ISO_PRESETS
+    ).map((p) => p.toLowerCase());
     const shouldClear = oppositePresets.includes(currentNorm);
     updateItem(item.id, {
       target: nextTarget,
@@ -141,6 +179,8 @@ export function FilesScreen({
     }));
   };
 
+  const actionsDisabled = !hasValidImage || isBuilding || scanning;
+
   return (
     <div className="space-y-4">
       <ScreenHeader
@@ -148,24 +188,26 @@ export function FilesScreen({
         subtitle={t("screens.files.subtitle")}
         actions={
           <>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
-              onClick={handleAddFiles}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+            <FluentButton
+              variant="primary"
+              size="md"
+              icon={Plus}
+              loading={scanning}
+              disabled={actionsDisabled}
+              onClick={() => void handleAddFiles()}
             >
-              <Plus className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.files.addFilesBtn")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding}
-              onClick={handleAddFolder}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+              {t("screens.files.addFilesBtn")}
+            </FluentButton>
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={FolderPlus}
+              loading={scanning}
+              disabled={actionsDisabled}
+              onClick={() => void handleAddFolder()}
             >
-              <FolderPlus className="w-4 h-4" strokeWidth={1.6} />
-              <span>{t("screens.files.addFolderBtn")}</span>
-            </button>
+              {t("screens.files.addFolderBtn")}
+            </FluentButton>
           </>
         }
       />
@@ -178,24 +220,33 @@ export function FilesScreen({
         />
       ) : (
         <>
-          {scanError && (
-            <FluentReveal className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg bg-status-danger-bg text-status-danger text-[12.5px]">
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                <span className="break-words">
-                  {t("screens.files.scanError", {
-                    error: localizeApiError(scanError),
-                  })}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setScanError(null)}
-                className="p-1 rounded hover:bg-subtle transition-colors shrink-0"
-              >
-                <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-              </button>
-            </FluentReveal>
+          {scanErrors.length > 0 && (
+            <AlertBanner
+              variant="danger"
+              onDismiss={() => setScanErrors([])}
+            >
+              {scanErrors.length === 1 ? (
+                t("screens.files.scanError", {
+                  error: localizeApiError(scanErrors[0].error, t),
+                })
+              ) : (
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {scanErrors.map((item, idx) => (
+                    <li key={`${item.path}-${idx}`}>
+                      {item.path ? (
+                        <>
+                          <span className="font-mono">
+                            {getBaseName(item.path) || item.path}
+                          </span>
+                          {": "}
+                        </>
+                      ) : null}
+                      {localizeApiError(item.error, t)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </AlertBanner>
           )}
 
           {filesQueue.items.length === 0 ? (
@@ -205,22 +256,26 @@ export function FilesScreen({
               description={t("screens.files.emptyDesc")}
               action={
                 <div className="flex flex-wrap items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleAddFiles}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98]"
+                  <FluentButton
+                    variant="primary"
+                    size="md"
+                    icon={Plus}
+                    loading={scanning}
+                    disabled={isBuilding || scanning}
+                    onClick={() => void handleAddFiles()}
                   >
-                    <Plus className="w-4 h-4" strokeWidth={1.6} />
-                    <span>{t("screens.files.addFilesBtn")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleAddFolder}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
+                    {t("screens.files.addFilesBtn")}
+                  </FluentButton>
+                  <FluentButton
+                    variant="secondary"
+                    size="md"
+                    icon={FolderPlus}
+                    loading={scanning}
+                    disabled={isBuilding || scanning}
+                    onClick={() => void handleAddFolder()}
                   >
-                    <FolderPlus className="w-4 h-4" strokeWidth={1.6} />
-                    <span>{t("screens.files.addFolderBtn")}</span>
-                  </button>
+                    {t("screens.files.addFolderBtn")}
+                  </FluentButton>
                 </div>
               }
             />
@@ -237,8 +292,11 @@ export function FilesScreen({
                 const relJoined = validation.cleanDir
                   ? `${validation.cleanDir}\\${baseName}`
                   : baseName;
-                const previewFull = `${prefix}${relJoined}${item.isDirectory ? "\\" : ""}`;
-                const presets = item.target === "installWim" ? INSTALL_PRESETS : ISO_PRESETS;
+                const previewFull = `${prefix}${relJoined}${
+                  item.isDirectory ? "\\" : ""
+                }`;
+                const presets =
+                  item.target === "installWim" ? INSTALL_PRESETS : ISO_PRESETS;
 
                 return (
                   <FluentReveal key={item.id} className="px-4 py-3.5 space-y-3">
@@ -278,16 +336,16 @@ export function FilesScreen({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
+                      <FluentButton
+                        variant="dangerSubtle"
+                        size="xs"
+                        icon={Trash2}
                         disabled={isBuilding}
                         onClick={() => removeItem(item.id)}
                         title={t("screens.files.remove")}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[12px] font-medium bg-subtle hover:bg-status-danger-bg hover:text-status-danger text-text-secondary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100 shrink-0"
                       >
-                        <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
-                        <span>{t("screens.files.remove")}</span>
-                      </button>
+                        {t("screens.files.remove")}
+                      </FluentButton>
                     </div>
 
                     {/* Controls: Target + Conflict Policy */}
@@ -295,7 +353,10 @@ export function FilesScreen({
                       <div className="space-y-1">
                         <FluentSegmentedControl
                           value={item.target}
-                          onChange={(nextTarget) => handleTargetChange(item, nextTarget)}
+                          disabled={isBuilding}
+                          onChange={(nextTarget) =>
+                            handleTargetChange(item, nextTarget)
+                          }
                           variant="surface"
                           size="sm"
                           fullWidth
@@ -307,7 +368,8 @@ export function FilesScreen({
                             {
                               value: "isoRoot",
                               label: t("screens.files.targetIsoRoot"),
-                              disabled: !canTargetIso && item.target !== "isoRoot",
+                              disabled:
+                                !canTargetIso && item.target !== "isoRoot",
                               title: canTargetIso
                                 ? undefined
                                 : t("screens.files.isoRootUnavailable"),
@@ -322,7 +384,10 @@ export function FilesScreen({
                         </span>
                         <FluentSegmentedControl<ConflictPolicy>
                           value={item.conflictPolicy}
-                          onChange={(pol) => updateItem(item.id, { conflictPolicy: pol })}
+                          disabled={isBuilding}
+                          onChange={(pol) =>
+                            updateItem(item.id, { conflictPolicy: pol })
+                          }
                           variant="surface"
                           size="sm"
                           fullWidth
@@ -356,14 +421,16 @@ export function FilesScreen({
                             disabled={isBuilding}
                             value={item.destinationPath}
                             onChange={(e) =>
-                              updateItem(item.id, { destinationPath: e.target.value })
+                              updateItem(item.id, {
+                                destinationPath: e.target.value,
+                              })
                             }
                             placeholder={
                               item.target === "installWim"
                                 ? t("screens.files.destPlaceholderInstall")
                                 : t("screens.files.destPlaceholderIso")
                             }
-                            className="flex-1 px-2.5 py-1.5 bg-transparent text-[12px] font-mono text-text-primary focus:outline-none"
+                            className="flex-1 px-2.5 py-1.5 bg-transparent text-[12px] font-mono text-text-primary focus:outline-none disabled:opacity-50"
                           />
                         </div>
                       </div>
@@ -373,16 +440,22 @@ export function FilesScreen({
                           <button
                             key={preset}
                             type="button"
-                            onClick={() => updateItem(item.id, { destinationPath: preset })}
-                            className="px-2 py-0.5 rounded text-[11px] font-mono bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97]"
+                            disabled={isBuilding}
+                            onClick={() =>
+                              updateItem(item.id, { destinationPath: preset })
+                            }
+                            className="px-2 py-0.5 rounded text-[11px] font-mono bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
                           >
                             {preset}
                           </button>
                         ))}
                         <button
                           type="button"
-                          onClick={() => updateItem(item.id, { destinationPath: "" })}
-                          className="px-2 py-0.5 rounded text-[11px] bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97]"
+                          disabled={isBuilding}
+                          onClick={() =>
+                            updateItem(item.id, { destinationPath: "" })
+                          }
+                          className="px-2 py-0.5 rounded text-[11px] bg-canvas border border-border-subtle text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.97] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
                         >
                           {t("screens.files.presetRoot")} ({prefix})
                         </button>
@@ -397,7 +470,10 @@ export function FilesScreen({
 
                       {validation.errorKey && (
                         <FluentReveal className="flex items-center gap-2 px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px]">
-                          <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+                          <AlertTriangle
+                            className="w-4 h-4 shrink-0"
+                            strokeWidth={1.75}
+                          />
                           <span>
                             {validation.errorKey === "invalidDestTraversal"
                               ? t("screens.files.invalidDestTraversal")
@@ -408,8 +484,13 @@ export function FilesScreen({
 
                       {item.target === "isoRoot" && !canTargetIso && (
                         <FluentReveal className="flex items-center gap-2 px-3 py-2 rounded-md bg-status-warning-bg text-status-warning text-[12px]">
-                          <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                          <span>{t("screens.files.isoRootSkippedWarning")}</span>
+                          <AlertTriangle
+                            className="w-4 h-4 shrink-0"
+                            strokeWidth={1.75}
+                          />
+                          <span>
+                            {t("screens.files.isoRootSkippedWarning")}
+                          </span>
                         </FluentReveal>
                       )}
                     </div>
