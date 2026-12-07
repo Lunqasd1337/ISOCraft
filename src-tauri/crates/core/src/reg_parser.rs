@@ -1484,6 +1484,15 @@ Windows Registry Editor Version 5.00
         assert!(!preview.valid);
         assert_eq!(preview.errors.len(), 7);
         assert_eq!(preview.total_delete, 2);
+        for err in &preview.errors {
+            assert_eq!(err.code, ErrorCode::RegLinePrefix);
+            let Some(crate::error::ErrorParam::Nested(inner)) = err.params.get("message") else {
+                panic!("expected nested message param on preview error: {err:?}");
+            };
+            assert_eq!(inner.code, ErrorCode::RegProtectedRootDelete);
+            assert!(inner.params.contains_key("key"));
+            assert!(inner.params.contains_key("hive"));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1592,6 +1601,24 @@ Windows Registry Editor Version 5.00
         assert!(parsed.errors.is_empty(), "errors: {:?}", parsed.errors);
         assert_eq!(
             parsed.operations[1]
+                .value_data
+                .as_ref()
+                .unwrap()
+                .preview_string(),
+            "[A]"
+        );
+
+        let reg_v5 = "Windows Registry Editor Version 5.00\r\n\
+[HKEY_LOCAL_MACHINE\\SOFTWARE\\MultiStopV5]\r\n\
+\"List\"=hex(7):41,00,00,00,00,00,42,00,00,00,00,00\r\n";
+        let parsed_v5 = parse_reg_content(reg_v5);
+        assert!(
+            parsed_v5.errors.is_empty(),
+            "errors: {:?}",
+            parsed_v5.errors
+        );
+        assert_eq!(
+            parsed_v5.operations[1]
                 .value_data
                 .as_ref()
                 .unwrap()

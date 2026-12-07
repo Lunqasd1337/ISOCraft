@@ -101,10 +101,10 @@ async function loadFrontendModules() {
     mockLocalStorage
   );
 
-  return { mod: moduleObj.exports, mockDocument };
+  return { mod: moduleObj.exports, mockDocument, mockWindow };
 }
 
-const { mod, mockDocument } = await loadFrontendModules();
+const { mod, mockDocument, mockWindow } = await loadFrontendModules();
 const {
   destinationValidation,
   win11Version,
@@ -359,17 +359,19 @@ test("backendErrors.localizeApiError and toBackendError localize structured payl
     params: {
       details: {
         code: "xmlExpectedUnattendRoot",
-        params: { actual: "settings" },
+        params: { tag: "settings" },
         raw: "Expected root XML element <unattend>, found <settings>.",
       },
     },
     raw: "Invalid autounattend.xml: Expected root XML element <unattend>, found <settings>.",
   });
+  assert.ok(!xmlTranslated.includes("{{"), `Uninterpolated placeholder in: ${xmlTranslated}`);
+  assert.ok(xmlTranslated.includes("<settings>"), `Expected <settings> in: ${xmlTranslated}`);
   assert.equal(
     xmlTranslated,
     i18n.t("backendErrors.invalidAutounattend", {
       details: i18n.t("xmlErrors.expectedUnattendRoot", {
-        actual: "settings",
+        tag: "settings",
         interpolation: { escapeValue: false },
       }),
       interpolation: { escapeValue: false },
@@ -529,6 +531,61 @@ test("backendErrors.localizeApiError and toBackendError localize structured payl
     }),
     i18n.t("backendErrors.postSetupAutounattendRequiresIso")
   );
+
+  // Exhaustive ErrorCode parity: every Rust ErrorCode (except Unknown) maps cleanly in both RU and EN
+  const errorRsPath = path.join(rootDir, "src-tauri", "crates", "core", "src", "error.rs");
+  const errorRs = fs.readFileSync(errorRsPath, "utf8");
+  const enumMatch = errorRs.match(/pub enum ErrorCode \{([\s\S]*?)\n\}/);
+  assert.ok(enumMatch, "Could not locate ErrorCode enum in error.rs");
+  const variants = [...enumMatch[1].matchAll(/^\s*([A-Z][A-Za-z0-9]+),/gm)]
+    .map((m) => m[1])
+    .filter((v) => v !== "Unknown");
+  assert.ok(variants.length >= 170, `Expected >=170 ErrorCode variants, got ${variants.length}`);
+
+  const sentinelRaw = "__RAW_FALLBACK__";
+  for (const lang of ["ru", "en"]) {
+    i18n.changeLanguage(lang);
+    for (const variant of variants) {
+      const code = variant[0].toLowerCase() + variant.slice(1);
+      const localized = backendErrors.localizeApiError({
+        code,
+        params: {},
+        raw: sentinelRaw,
+      });
+      assert.ok(
+        typeof localized === "string" && localized.length > 0,
+        `Empty localization for ${code} (${lang})`
+      );
+      assert.notEqual(
+        localized,
+        sentinelRaw,
+        `ErrorCode '${code}' fell back to raw in ${lang} (missing in backendErrors.ts or locales)`
+      );
+    }
+  }
+
+  // Dynamic language switch on the same ApiErrorPayload object
+  const sharedErr = { code: "buildDirtyWorkspace", raw: "Dirty workspace" };
+  i18n.changeLanguage("ru");
+  const ruMsg = backendErrors.localizeApiError(sharedErr);
+  i18n.changeLanguage("en");
+  const enMsg = backendErrors.localizeApiError(sharedErr);
+  assert.notEqual(ruMsg, enMsg);
+  assert.equal(ruMsg, i18n.getFixedT("ru")("backendErrors.buildDirtyWorkspace"));
+  assert.equal(enMsg, i18n.getFixedT("en")("backendErrors.buildDirtyWorkspace"));
+
+  // Edge cases: null, undefined, unknown hint, non-object payloads
+  assert.equal(backendErrors.localizeApiError(null), "");
+  assert.equal(backendErrors.localizeApiError(undefined), "");
+  assert.equal(backendErrors.isApiErrorPayload(null), false);
+  assert.equal(backendErrors.isApiErrorPayload([]), false);
+  assert.equal(backendErrors.isApiErrorPayload({ code: "x" }), false);
+  const withUnknownHint = backendErrors.localizeApiError({
+    code: "explorerNotFound",
+    hint: "nonExistentHint",
+    raw: "missing",
+  });
+  assert.equal(withUnknownHint, i18n.t("backendErrors.explorerNotFound"));
 });
 
 test("syncVersion.normalizeVersion & bumpSemver handle valid/invalid versions", () => {
@@ -1292,6 +1349,403 @@ await testAsync("appUpdaterStore supports silent startup check, manual check err
   assert.equal(store.getSnapshot().status, "idle");
 });
 
+await testAsync("External stores handle ref-counting, in-flight destroy, idempotent reset, and updater error/busy guards", async () => {
+  // 1. useLogStore ref-counting, in-flight destroy cancellation, and clean re-init
+  let deferredListenResolve = null;
+  let unlistenCount = 0;
+  let emitLog2 = null;
+  let invokeCount = 0;
+  const logStore2 = useLogStore.createLogStore({
+    listen: () =>
+      new Promise((resolve) => {
+        deferredListenResolve = resolve;
+      }),
+    invoke: async () => {
+      invokeCount += 1;
+      return [{ id: 10, timestamp: "00:00:10", level: "info", message: `batch-${invokeCount}` }];
+    },
+    setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+  });
+
+  const pendingInit = logStore2.initLogStore();
+  logStore2.destroyLogStore(); // Destroy while listen() is still pending
+  deferredListenResolve(() => {
+    unlistenCount += 1;
+  });
+  await pendingInit;
+  assert.equal(unlistenCount, 1);
+  assert.equal(invokeCount, 0);
+  assert.deepEqual(logStore2.getSnapshot(), []);
+
+  // Re-init twice (refCount = 2) -> first destroy keeps store active, second tears down
+  const logStore3 = useLogStore.createLogStore({
+    listen: async (_ev, handler) => {
+      emitLog2 = (payload) => handler({ payload });
+      return () => {
+        unlistenCount += 1;
+      };
+    },
+    invoke: async () => [{ id: 1, timestamp: "00:00:01", level: "info", message: "first" }],
+    setTimeout: (fn, ms) => globalThis.setTimeout(fn, ms),
+    clearTimeout: (id) => globalThis.clearTimeout(id),
+  });
+  await logStore3.initLogStore();
+  await logStore3.initLogStore();
+  logStore3.destroyLogStore();
+  assert.equal(unlistenCount, 1);
+  emitLog2({ id: 2, timestamp: "00:00:02", level: "info", message: "second" });
+  logStore3.flushPending();
+  assert.equal(logStore3.getSnapshot().length, 2);
+  logStore3.destroyLogStore();
+  assert.equal(unlistenCount, 2);
+  assert.deepEqual(logStore3.getSnapshot(), []);
+  // Clean re-init accepts id 1 again because seenIds was reset
+  await logStore3.initLogStore();
+  assert.equal(logStore3.getSnapshot().length, 1);
+  logStore3.destroyLogStore();
+
+  // 2. buildProgressStore ref-counting, idempotent resetBuildProgress, and pending listen destroy
+  let bpNotifications = 0;
+  let bpUnlistenCalls = 0;
+  let bpListenResolve = null;
+  const bpStore = buildProgressStore.createBuildProgressStore({
+    listen: () =>
+      new Promise((resolve) => {
+        bpListenResolve = resolve;
+      }),
+  });
+  bpStore.subscribe(() => {
+    bpNotifications += 1;
+  });
+  bpStore.resetBuildProgress(); // Already null -> must not notify
+  assert.equal(bpNotifications, 0);
+
+  const bpPending = bpStore.initBuildProgressStore();
+  await bpStore.initBuildProgressStore(); // refCount = 2
+  bpStore.destroyBuildProgressStore(); // refCount = 1, still initialized
+  bpStore.destroyBuildProgressStore(); // refCount = 0, tears down before listen resolves
+  bpListenResolve(() => {
+    bpUnlistenCalls += 1;
+  });
+  await bpPending;
+  assert.equal(bpUnlistenCalls, 1);
+
+  // 3. appUpdaterStore: up-to-date, ApiErrorPayload preservation, busy guard, install failure, timer cleanup
+  let clearedTimerId = null;
+  let resolveSlowCheck = null;
+  let invokeMode = "null";
+  const updater2 = appUpdaterStore.createAppUpdaterStore({
+    listen: async () => () => {},
+    invoke: async (cmd) => {
+      if (cmd === "check_app_update") {
+        if (invokeMode === "null") return null;
+        if (invokeMode === "error") {
+          throw { code: "updaterCheckFailed", params: { details: "tls" }, raw: "tls" };
+        }
+        if (invokeMode === "available") {
+          return { version: "0.8.0", date: "2026-12-08", body: null };
+        }
+        return new Promise((resolve) => {
+          resolveSlowCheck = resolve;
+        });
+      }
+      if (cmd === "install_app_update") {
+        throw { code: "cannotUpdateDirtyWorkspace", raw: "dirty" };
+      }
+      return null;
+    },
+    setTimeout: () => 42,
+    clearTimeout: (id) => {
+      clearedTimerId = id;
+    },
+  });
+
+  await updater2.initAppUpdaterStore();
+  await updater2.checkForAppUpdate({ silent: false });
+  assert.equal(updater2.getSnapshot().status, "up-to-date");
+
+  invokeMode = "error";
+  await updater2.checkForAppUpdate({ silent: false });
+  assert.equal(updater2.getSnapshot().status, "error");
+  assert.deepEqual(updater2.getSnapshot().error, {
+    code: "updaterCheckFailed",
+    params: { details: "tls" },
+    raw: "tls",
+  });
+
+  invokeMode = "available";
+  await updater2.checkForAppUpdate({ silent: false });
+  assert.equal(updater2.getSnapshot().status, "available");
+
+  // Blocked while other operation is busy
+  await updater2.installAppUpdate(true);
+  assert.equal(updater2.getSnapshot().status, "available");
+
+  // Install error updates state to error
+  await updater2.installAppUpdate(false);
+  assert.equal(updater2.getSnapshot().status, "error");
+  assert.equal(updater2.getSnapshot().error?.code, "cannotUpdateDirtyWorkspace");
+
+  // Concurrent check ignored while checking & stale response ignored after destroy
+  invokeMode = "slow";
+  const pSlow1 = updater2.checkForAppUpdate({ silent: false });
+  const pSlow2 = updater2.checkForAppUpdate({ silent: false });
+  assert.equal(updater2.getSnapshot().status, "checking");
+  updater2.destroyAppUpdaterStore();
+  assert.equal(clearedTimerId, 42);
+  resolveSlowCheck({ version: "9.9.9", date: null, body: null });
+  await Promise.all([pSlow1, pSlow2]);
+  assert.equal(updater2.getSnapshot().status, "idle");
+});
+
+await testAsync("Presets support full serialize->import round-trip, cancellation, global vs override relink, and UNSAFE_KEYS", async () => {
+  const inspection = {
+    sourcePath: "D:\\Win11.iso",
+    sourceKind: "iso",
+    installFileFormat: "wim",
+    hasBootWim: true,
+    hasSxs: true,
+    totalSizeBytes: 5_000_000_000,
+    editions: [],
+    isValidWin11ClientX64: true,
+    blockingReason: null,
+  };
+  const sxsOverrides = Object.create(null);
+  sxsOverrides["NetFx3"] = {
+    enableAll: true,
+    limitAccess: false,
+    customSxsPath: "D:\\custom\\sxs",
+  };
+  const capOverrides = Object.create(null);
+  capOverrides["OpenSSH.Client~~~~0.0.1.0"] = {
+    limitAccess: true,
+    customSxsPath: null,
+  };
+
+  const queuesIn = {
+    appsQueue: {
+      removeFamilies: ["Microsoft.BingNews_8wekyb3d8bbwe"],
+      addPackages: [
+        {
+          packagePath: "C:\\Apps\\App.msix",
+          dependencyPaths: ["C:\\Apps\\Dep.appx"],
+          licensePath: null,
+          skipLicense: true,
+          regionAll: true,
+          stubOption: "None",
+        },
+      ],
+    },
+    featuresQueue: {
+      ...buildPlan.EMPTY_FEATURES_QUEUE,
+      enableFeatures: ["NetFx3"],
+      disableFeatures: ["WorkFolders-Client"],
+      addCapabilities: ["OpenSSH.Client~~~~0.0.1.0"],
+      removeCapabilities: ["Hello.Face.20134~~~~0.0.1.0"],
+      customSxsPath: "D:\\default\\sxs",
+      featureOverrides: sxsOverrides,
+      capabilityOverrides: capOverrides,
+    },
+    servicesQueue: {
+      changes: [{ name: "DiagTrack", startType: "disabled" }],
+    },
+    updatesQueue: {
+      items: [
+        {
+          path: "C:\\Updates\\kb.msu",
+          isDirectory: false,
+          kind: "msu",
+          packageCount: 1,
+          totalBytes: 1024,
+        },
+      ],
+      runComponentCleanup: true,
+      cleanupResetBase: false,
+    },
+    driversQueue: {
+      items: [
+        {
+          path: "C:\\Drivers\\Net",
+          isDirectory: true,
+          infCount: 1,
+          sampleInfs: ["net.inf"],
+          totalBytes: 2048,
+          recurse: true,
+          forceUnsigned: false,
+          injectToInstallWim: true,
+          injectToBootWim: true,
+        },
+      ],
+      removePublishedNames: ["oem3.inf"],
+    },
+    registryQueue: {
+      regFiles: [
+        {
+          id: "r1",
+          path: "C:\\Reg\\tweak.reg",
+          fileName: "tweak.reg",
+          enabled: true,
+          preview: null,
+          readError: null,
+        },
+      ],
+    },
+    filesQueue: {
+      items: [
+        {
+          id: "f1",
+          sourcePath: "C:\\Files\\tool.exe",
+          isDirectory: false,
+          fileCount: 1,
+          totalBytes: 512,
+          target: "isoRoot",
+          destinationPath: "Tools",
+          conflictPolicy: "overwrite",
+        },
+      ],
+    },
+    postSetupQueue: {
+      items: [
+        {
+          id: "ps1",
+          kind: "script",
+          phase: "beforeLogon",
+          enabled: true,
+          sourcePath: "C:\\Scripts\\prep.cmd",
+          args: "/S",
+          wingetId: null,
+          displayName: "prep.cmd",
+          wingetSource: "winget",
+          wingetScope: "default",
+        },
+        {
+          id: "ps2",
+          kind: "winget",
+          phase: "firstLogon",
+          enabled: true,
+          sourcePath: null,
+          args: "--silent",
+          wingetId: "7zip.7zip",
+          displayName: "7-Zip",
+          wingetSource: "winget",
+          wingetScope: "machine",
+        },
+      ],
+      firstLogonMode: "runOnce",
+      cleanupTempFiles: true,
+      waitForNetwork: true,
+    },
+    output: {
+      target: "iso",
+      installFormat: "esd",
+      outputPath: "D:\\Out\\custom.iso",
+      autounattendPath: "C:\\Unattend\\autounattend.xml",
+      addGenericEiCfg: true,
+      uefiNoPrompt: false,
+      volumeLabel: "WIN11_RT",
+    },
+  };
+
+  const preset = presetSerializer.serializeStudioPreset({
+    queues: queuesIn,
+    inspection,
+    selectedEdition: {
+      index: 1,
+      name: "Windows 11 Pro",
+      description: "Pro",
+      architecture: "x64",
+      sizeBytes: 5_000_000_000,
+    },
+    catalog: null,
+    createdAt: "2026-12-07T00:00:00.000Z",
+  });
+
+  const scanners = {
+    scanUpdatePath: async (p) => ({
+      path: p,
+      isDirectory: false,
+      kind: "msu",
+      packageCount: 1,
+      totalBytes: 1024,
+    }),
+    scanDriverFolder: async (p) => ({
+      path: p,
+      isDirectory: true,
+      infCount: 1,
+      sampleInfs: ["net.inf"],
+      totalBytes: 2048,
+    }),
+    previewRegFile: async () => ({
+      valid: true,
+      format: "regedit5",
+      totalSet: 1,
+      totalDelete: 0,
+      warnings: [],
+      errors: [],
+      operations: [],
+      truncated: false,
+    }),
+    scanCustomFilePath: async (p) => ({
+      path: p,
+      isDirectory: false,
+      fileCount: 1,
+      totalBytes: 512,
+    }),
+  };
+
+  const imported = await presetImporter.importPresetQueues(
+    { preset, missingPaths: [] },
+    {
+      inspection,
+      isCancelled: () => false,
+      prevOutputPath: "D:\\prev.iso",
+      scanners,
+    }
+  );
+  assert.ok(imported !== null);
+  assert.equal(imported.scanWarnings.length, 0);
+  assert.deepEqual(imported.queues.appsQueue.removeFamilies, queuesIn.appsQueue.removeFamilies);
+  assert.equal(imported.queues.featuresQueue.featureOverrides["NetFx3"].limitAccess, false);
+  assert.equal(imported.queues.servicesQueue.changes[0].name, "DiagTrack");
+  assert.equal(imported.queues.updatesQueue.runComponentCleanup, true);
+  assert.equal(imported.queues.driversQueue.items[0].injectToBootWim, true);
+  assert.equal(imported.queues.registryQueue.regFiles[0].enabled, true);
+  assert.equal(imported.queues.filesQueue.items[0].target, "isoRoot");
+  assert.equal(imported.queues.postSetupQueue.items[0].phase, "beforeLogon");
+  assert.equal(imported.queues.postSetupQueue.items[1].wingetId, "7zip.7zip");
+  assert.equal(imported.queues.output.volumeLabel, "WIN11_RT");
+  assert.equal(imported.queues.output.outputPath, "D:\\prev.iso");
+
+  // Cancellation during import returns null
+  const cancelled = await presetImporter.importPresetQueues(
+    { preset, missingPaths: [] },
+    {
+      inspection,
+      isCancelled: () => true,
+      prevOutputPath: "",
+      scanners,
+    }
+  );
+  assert.equal(cancelled, null);
+
+  // Global SxS relink updates customSxsPath AND matching overrides, preserving null prototype
+  const relinkedGlobal = presetRelinker.relinkFeaturesSxs(
+    imported.queues.featuresQueue,
+    "D:\\default\\sxs",
+    "E:\\new\\sxs"
+  );
+  assert.equal(relinkedGlobal.customSxsPath, "E:\\new\\sxs");
+  assert.equal(relinkedGlobal.featureOverrides["NetFx3"].customSxsPath, "D:\\custom\\sxs");
+  assert.equal(Object.getPrototypeOf(relinkedGlobal.featureOverrides), null);
+  assert.equal(Object.getPrototypeOf(relinkedGlobal.capabilityOverrides), null);
+
+  // Explicit UNSAFE_KEYS check for constructor/prototype/__proto__
+  for (const unsafeKey of ["__proto__", "constructor", "prototype"]) {
+    assert.ok(buildPlan.UNSAFE_KEYS.has(unsafeKey));
+  }
+});
+
 test("useVariableVirtualList pure helpers compute prefix sums and ranges for variable-height rows", () => {
   const emptyOffsets = virtualList.buildPrefixSums(0, () => 40);
   assert.equal(emptyOffsets.length, 1);
@@ -1348,6 +1802,50 @@ test("useVariableVirtualList pure helpers compute prefix sums and ranges for var
   heights[2] = 120;
   const resized = virtualList.buildPrefixSums(heights.length, (i) => heights[i]);
   assert.equal(resized[10], 640);
+
+  // Direct helper edge cases: zero/negative/NaN heights clamp to >= 1, negative/NaN scroll, overscan=0, 1-item list, 5000-row invariant
+  const clampedOffsets = virtualList.buildPrefixSums(4, (i) => [-5, 0, Number.NaN, 25][i]);
+  assert.deepEqual(Array.from(clampedOffsets), [0, 1, 2, 3, 28]);
+  assert.equal(virtualList.findStartIndex(clampedOffsets, 4, -50), 0);
+  assert.equal(virtualList.findStartIndex(clampedOffsets, 4, Number.NaN), 0);
+  assert.equal(virtualList.findStartIndex(clampedOffsets, 4, 999), 3);
+  assert.equal(virtualList.findEndIndex(clampedOffsets, 4, 0), 0);
+  assert.equal(virtualList.findEndIndex(clampedOffsets, 4, Number.NaN), 0);
+  assert.equal(virtualList.findEndIndex(clampedOffsets, 4, 999), 4);
+
+  const single = virtualList.computeVirtualRange({
+    count: 1,
+    offsets: virtualList.buildPrefixSums(1, () => 48),
+    scrollOffset: 0,
+    viewportHeight: 200,
+    overscan: 0,
+  });
+  assert.deepEqual(single, {
+    startIndex: 0,
+    endIndex: 1,
+    topSpacerHeight: 0,
+    bottomSpacerHeight: 0,
+    totalHeight: 48,
+  });
+
+  const manyCount = 5000;
+  const manyOffsets = virtualList.buildPrefixSums(manyCount, (i) => 28 + ((i * 17) % 65));
+  const manyRange = virtualList.computeVirtualRange({
+    count: manyCount,
+    offsets: manyOffsets,
+    scrollOffset: 42_000,
+    viewportHeight: 600,
+    overscan: 4,
+  });
+  assert.ok(manyRange.startIndex < manyRange.endIndex && manyRange.endIndex <= manyCount);
+  let visibleSum = 0;
+  for (let i = manyRange.startIndex; i < manyRange.endIndex; i += 1) {
+    visibleSum += manyOffsets[i + 1] - manyOffsets[i];
+  }
+  assert.equal(
+    manyRange.topSpacerHeight + visibleSum + manyRange.bottomSpacerHeight,
+    manyRange.totalHeight
+  );
 });
 
 test("Phase 5 utility edge cases (formatBytes, win11Version, driverCategories, destinationValidation, clampMenuPosition, makeItemId)", () => {
@@ -1376,6 +1874,20 @@ test("Phase 5 utility edge cases (formatBytes, win11Version, driverCategories, d
     driverCategories.driverCategoryLabelKey("__proto__"),
     "screens.drivers.categories.other"
   );
+  assert.equal(driverCategories.driverCategoryLabelKey(null), "screens.drivers.categories.other");
+  assert.equal(driverCategories.driverCategoryLabelKey(undefined), "screens.drivers.categories.other");
+  assert.equal(driverCategories.driverCategoryLabelKey("   "), "screens.drivers.categories.other");
+  for (const [cat, expectedKey] of Object.entries(driverCategories.DRIVER_CATEGORY_KEYS)) {
+    assert.equal(driverCategories.driverCategoryLabelKey(cat), expectedKey);
+    assert.equal(driverCategories.driverCategoryLabelKey(cat.toUpperCase()), expectedKey);
+  }
+
+  i18n.changeLanguage("ru");
+  assert.equal(format.formatBytes(0), "0 Б");
+  assert.equal(format.formatBytes(1023.6), "1 КБ");
+  assert.equal(format.formatBytes(1024 * 1024 - 1), "1.0 МБ");
+  assert.equal(format.formatBytes(1024 * 1024 * 1024 - 1), "1.00 ГБ");
+  i18n.changeLanguage("en");
 
   assert.equal(destinationValidation.getBaseName(null), "");
   assert.equal(destinationValidation.getBaseName("///\\\\\\"), "");
@@ -1475,15 +1987,29 @@ test("Phase 6 CSS contrast, motion tokens, reduced-motion, and frontend invarian
   assert.ok(!css.includes("will-change:"), "Permanent will-change must not exist in index.css");
   assert.ok(!css.includes("stroke-dashoffset"), "Non-composited stroke-dashoffset must not exist");
 
-  // Reduced motion block suppresses .animate-spin and resets delays
+  // Reduced motion block suppresses EVERY .animate-* class (defined in CSS or used in TSX),
+  // sidebar icon animations, and resets transition/animation delays and durations
   const rmIdx = css.indexOf("@media (prefers-reduced-motion: reduce)");
   assert.ok(rmIdx !== -1, "Missing prefers-reduced-motion block");
   const rmBlock = css.slice(rmIdx);
-  assert.ok(rmBlock.includes(".animate-spin"), "prefers-reduced-motion must suppress .animate-spin");
+  const definedAnimClasses = [...new Set([...css.matchAll(/\.(animate-[a-z0-9-]+)/g)].map((m) => m[1]))];
+  assert.ok(definedAnimClasses.length >= 10, "Expected CSS animation classes");
+  for (const cls of definedAnimClasses) {
+    assert.ok(
+      rmBlock.includes(`.${cls}`),
+      `prefers-reduced-motion must suppress CSS class .${cls}`
+    );
+  }
+  assert.ok(
+    rmBlock.includes('svg[data-animating="true"] [class*="sidebar-icon-"]'),
+    "prefers-reduced-motion must suppress sidebar icon animations"
+  );
+  assert.ok(rmBlock.includes("transition-duration: 0.01ms !important"), "prefers-reduced-motion must collapse transition-duration");
   assert.ok(rmBlock.includes("transition-delay: 0ms !important"), "prefers-reduced-motion must reset transition-delay");
   assert.ok(rmBlock.includes("animation-delay: 0ms !important"), "prefers-reduced-motion must reset animation-delay");
 
-  // Across all src/ files: no transition-all, no bg-status-danger text-white, no onAnimationIteration
+  // Across all src/ files: no transition-all, no bg-status-danger text-white, no onAnimationIteration,
+  // and every animate-* class used in code is covered by prefers-reduced-motion
   const srcFiles = walkSourceFiles(path.join(rootDir, "src"));
   assert.ok(srcFiles.length > 0);
   for (const file of srcFiles) {
@@ -1492,6 +2018,31 @@ test("Phase 6 CSS contrast, motion tokens, reduced-motion, and frontend invarian
     assert.ok(!content.includes("transition-all"), `Unexpected transition-all in ${rel}`);
     assert.ok(!/bg-status-danger[^\n"]*text-white/.test(content), `Unexpected bg-status-danger text-white in ${rel}`);
     assert.ok(!content.includes("onAnimationIteration"), `Unexpected onAnimationIteration in ${rel}`);
+    if (/\.(ts|tsx)$/.test(file)) {
+      for (const m of content.matchAll(/\b(animate-[a-z0-9-]+)/g)) {
+        assert.ok(
+          rmBlock.includes(`.${m[1]}`),
+          `Animation class ${m[1]} used in ${rel} must be suppressed in prefers-reduced-motion`
+        );
+      }
+    }
+  }
+
+  // motion.prefersReducedMotion() helper respects matchMedia safely
+  const prevMatchMedia = mockWindow.matchMedia;
+  try {
+    delete mockWindow.matchMedia;
+    assert.equal(motion.prefersReducedMotion(), false);
+    mockWindow.matchMedia = () => ({ matches: false });
+    assert.equal(motion.prefersReducedMotion(), false);
+    mockWindow.matchMedia = (q) => ({ matches: q === "(prefers-reduced-motion: reduce)" });
+    assert.equal(motion.prefersReducedMotion(), true);
+  } finally {
+    if (prevMatchMedia === undefined) {
+      delete mockWindow.matchMedia;
+    } else {
+      mockWindow.matchMedia = prevMatchMedia;
+    }
   }
 });
 

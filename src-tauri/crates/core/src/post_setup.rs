@@ -2366,6 +2366,58 @@ mod tests {
         assert!(validate_post_setup_plan(&bad_embedded, None).is_err());
         assert!(generate_before_logon_cmd(&bad_embedded).is_err());
 
+        // .ps1 and .cmd payloads in before_logon.cmd escape ^, &, |, <, >, %, ! and preserve flags
+        let ps1_file = dir.join("prep.ps1");
+        fs::write(&ps1_file, "Write-Host 'hi'\r\n").unwrap();
+        let meta_plan = PostSetupBuildPlan {
+            items: vec![
+                PostSetupItem {
+                    id: "p1".into(),
+                    kind: PostSetupItemKind::Script,
+                    phase: PostSetupPhase::BeforeLogon,
+                    enabled: true,
+                    source_path: Some(ps1_file.to_string_lossy().to_string()),
+                    args: "-Flag ^ & | < > %USER% !DELAY!".into(),
+                    winget_id: None,
+                    display_name: None,
+                    winget_source: WingetSource::Winget,
+                    winget_scope: WingetScope::Default,
+                },
+                PostSetupItem {
+                    id: "p2".into(),
+                    kind: PostSetupItemKind::Script,
+                    phase: PostSetupPhase::BeforeLogon,
+                    enabled: true,
+                    source_path: Some(bat.to_string_lossy().to_string()),
+                    args: r#"/Opt "val ^ !x!""#.into(),
+                    winget_id: None,
+                    display_name: None,
+                    winget_source: WingetSource::Winget,
+                    winget_scope: WingetScope::Default,
+                },
+                PostSetupItem {
+                    id: "w1".into(),
+                    kind: PostSetupItemKind::Winget,
+                    phase: PostSetupPhase::FirstLogon,
+                    enabled: true,
+                    source_path: None,
+                    args: r#"--location "C:\Dir\\" --empty """#.into(),
+                    winget_id: Some("Git.Git".into()),
+                    display_name: None,
+                    winget_source: WingetSource::Winget,
+                    winget_scope: WingetScope::Default,
+                },
+            ],
+            ..Default::default()
+        };
+        let meta_before = generate_before_logon_cmd(&meta_plan).unwrap().unwrap();
+        assert!(meta_before.contains("powershell.exe -NoProfile -ExecutionPolicy Bypass -File"));
+        assert!(meta_before.contains(r#"-Flag "^" "&" "|" "<" ">" "%%USER%%" !DELAY!"#));
+        assert!(meta_before.contains(r#"call "%~dp0Payload\002_task.cmd" /Opt "val ^ !x!""#));
+
+        let meta_ps1 = generate_first_logon_ps1(&meta_plan).unwrap().unwrap();
+        assert!(meta_ps1.contains(r"$extraArgs = @('--location', 'C:\Dir\', '--empty', '')"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2565,13 +2617,33 @@ mod tests {
         }
         let merged6 = merge_first_logon_into_autounattend(Some(&utf16le)).unwrap();
         assert!(validate_autounattend_bytes(&merged6).valid);
-        let txt6 = String::from_utf8(merged6).unwrap();
+        let txt6 = String::from_utf8(merged6.clone()).unwrap();
         assert!(txt6.contains(r#"encoding="utf-8""#));
         assert!(!txt6.contains(r#"encoding="utf-16""#));
         assert!(txt6.contains(r#"note="a/>b" xmlns:wcm="#));
         assert!(txt6.contains("<u:FirstLogonCommands>"));
         assert!(txt6.contains("</u:FirstLogonCommands>"));
         assert!(txt6.contains("<u:SynchronousCommand"));
+
+        let merged6_again = merge_first_logon_into_autounattend(Some(&merged6)).unwrap();
+        assert_eq!(
+            String::from_utf8(merged6_again)
+                .unwrap()
+                .matches("first_logon.cmd")
+                .count(),
+            1
+        );
+
+        // 6b. UTF-16BE BOM encoding="utf-16" -> utf-8 + idempotency
+        let mut utf16be = vec![0xFEu8, 0xFF];
+        for unit in tricky_xml.encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let merged6_be = merge_first_logon_into_autounattend(Some(&utf16be)).unwrap();
+        assert!(validate_autounattend_bytes(&merged6_be).valid);
+        let txt6_be = String::from_utf8(merged6_be).unwrap();
+        assert!(txt6_be.contains(r#"encoding="utf-8""#));
+        assert_eq!(txt6_be.matches("first_logon.cmd").count(), 1);
 
         // 7. Self-closing prefixed root <u:unattend /> + saturating_add(1) for u32::MAX Order + &quot; entity
         let self_close_root = br#"<u:unattend xmlns:u="urn:schemas-microsoft-com:unattend" />"#;

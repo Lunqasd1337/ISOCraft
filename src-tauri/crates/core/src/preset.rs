@@ -1017,6 +1017,103 @@ mod tests {
         let err = import_preset_from_file(&preset_file).unwrap_err();
         assert_eq!(err.code, ErrorCode::PresetUnsupportedSchema);
         assert!(err.raw.contains("2.0"));
+        assert_eq!(
+            err.params.get("actual"),
+            Some(&crate::error::ErrorParam::Text("2.0".to_string()))
+        );
+        assert_eq!(
+            err.params.get("expected"),
+            Some(&crate::error::ErrorParam::Text(
+                PRESET_SCHEMA_VERSION.to_string()
+            ))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_schema_v1_full_json_parity_across_all_sections() {
+        let base = make_temp_dir("isocraft_preset_legacy_parity");
+        let preset_file = base.join("legacy_full.json");
+
+        // Legacy schema v1.0 fixture omitting newer defaults like `limitAccess` & `meta.targetArch`
+        let raw_json = r#"{
+          "schemaVersion": "1.0",
+          "meta": { "name": "Legacy Full", "description": "All sections" },
+          "apps": {
+            "removePackages": ["Microsoft.BingWeather_8wekyb3d8bbwe"],
+            "addPackages": [
+              { "packagePath": "C:\\missing\\app.msix" }
+            ]
+          },
+          "features": {
+            "enable": [{ "name": "NetFx3" }],
+            "disable": ["WorkFolders-Client"],
+            "capabilitiesAdd": [{ "name": "OpenSSH.Client~~~~0.0.1.0" }],
+            "capabilitiesRemove": ["Browser.InternetExplorer~~~~0.0.11.0"]
+          },
+          "services": {
+            "changes": [{ "name": "DiagTrack", "startType": "disabled" }]
+          },
+          "updates": {
+            "items": [{ "path": "C:\\missing\\kb.msu", "isDirectory": false }],
+            "runComponentCleanup": true,
+            "cleanupResetBase": false
+          },
+          "drivers": {
+            "items": [{ "path": "C:\\missing\\drv" }],
+            "removePublishedNames": ["oem1.inf"]
+          },
+          "registry": {
+            "regFiles": [{ "path": "C:\\missing\\tweak.reg" }]
+          },
+          "files": {
+            "items": [{
+              "sourcePath": "C:\\missing\\tool.exe",
+              "isDirectory": false,
+              "target": "isoRoot",
+              "destinationPath": "Tools"
+            }]
+          },
+          "postSetup": {
+            "items": [{
+              "kind": "winget",
+              "phase": "firstLogon",
+              "wingetId": "7zip.7zip"
+            }],
+            "firstLogonMode": "runOnce"
+          },
+          "output": {
+            "target": "iso",
+            "installFormat": "wim",
+            "addGenericEiCfg": true,
+            "uefiNoPrompt": false,
+            "volumeLabel": "WIN11_PARITY"
+          }
+        }"#;
+        fs::write(&preset_file, raw_json).unwrap();
+
+        let imported = import_preset_from_file(&preset_file).unwrap();
+        assert_eq!(imported.preset.meta.target_arch, "x64");
+        assert!(imported.preset.features.enable[0].enable_all);
+        assert!(imported.preset.features.enable[0].limit_access);
+        assert!(imported.preset.features.capabilities_add[0].limit_access);
+        assert!(imported.preset.registry.reg_files[0].enabled);
+        assert!(imported.preset.post_setup.cleanup_temp_files);
+        assert!(imported.preset.post_setup.wait_for_network);
+        assert_eq!(imported.preset.files.items[0].target, FileTarget::IsoRoot);
+
+        // Re-serialize and confirm camelCase wire parity
+        let re_exported = base.join("reexported.json");
+        export_preset_to_file(&re_exported, imported.preset).unwrap();
+        let val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&re_exported).unwrap()).unwrap();
+        assert_eq!(val["schemaVersion"], "1.0");
+        assert_eq!(val["features"]["enable"][0]["limitAccess"], true);
+        assert_eq!(val["updates"]["runComponentCleanup"], true);
+        assert_eq!(val["files"]["items"][0]["target"], "isoRoot");
+        assert_eq!(val["postSetup"]["items"][0]["wingetId"], "7zip.7zip");
+        assert_eq!(val["output"]["volumeLabel"], "WIN11_PARITY");
 
         let _ = fs::remove_dir_all(&base);
     }

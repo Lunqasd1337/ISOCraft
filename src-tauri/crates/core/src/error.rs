@@ -425,5 +425,61 @@ mod tests {
         let text = err.to_string();
         assert!(text.starts_with("DISM failed\nHint: "));
         assert!(text.contains("0x800f0806"));
+
+        // Does not duplicate hint if raw already ends with "\nHint: ..."
+        let already_hinted = ApiError::new(
+            ErrorCode::FailedWaitProcess,
+            "DISM failed\nHint: Custom hint",
+        )
+        .with_hint(ErrorCode::DismHintPendingCbs);
+        assert_eq!(already_hinted.to_string().matches("\nHint: ").count(), 1);
+    }
+
+    #[test]
+    fn api_error_contracts_roundtrip_nested_list_and_cancelled() {
+        assert!(ApiError::cancelled().is_cancelled());
+        assert!(!ApiError::unknown("boom").is_cancelled());
+        assert!(!ApiError::new(ErrorCode::CancelTimeout, "timeout").is_cancelled());
+
+        let from_str: ApiError = "plain str error".into();
+        assert_eq!(from_str.code, ErrorCode::Unknown);
+        assert_eq!(from_str.raw, "plain str error");
+        let from_string: ApiError = String::from("owned string error").into();
+        assert_eq!(from_string.code, ErrorCode::Unknown);
+        assert_eq!(from_string.raw, "owned string error");
+
+        let reg_err = ApiError::new(ErrorCode::RegLinePrefix, "Line 2: Protected")
+            .with_param("line", 2i64)
+            .with_nested(
+                "message",
+                ApiError::new(ErrorCode::RegProtectedRootDelete, "Protected root")
+                    .with_param("key", r"HKLM\SOFTWARE")
+                    .with_param("hive", "SOFTWARE"),
+            );
+        let outer = ApiError::new(ErrorCode::RegSyntaxErrors, "Registry syntax errors")
+            .with_nested_list("errors", vec![reg_err]);
+
+        let serialized = serde_json::to_string(&outer).unwrap();
+        let deserialized: ApiError = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(deserialized, outer);
+
+        let uint_err =
+            ApiError::new(ErrorCode::RegLinePrefix, "Line 2: Protected").with_param("line", 2usize);
+        let uint_json = serde_json::to_string(&uint_err).unwrap();
+        let uint_back: ApiError = serde_json::from_str(&uint_json).unwrap();
+        assert_eq!(
+            serde_json::to_value(&uint_back).unwrap(),
+            serde_json::to_value(&uint_err).unwrap()
+        );
+
+        assert!(ErrorCode::DismHintCheckpoint.dism_hint_english().is_some());
+        assert!(
+            ErrorCode::DismHintNotApplicable
+                .dism_hint_english()
+                .is_some()
+        );
+        assert!(ErrorCode::DismHintSsuRequired.dism_hint_english().is_some());
+        assert!(ErrorCode::DismHintPendingCbs.dism_hint_english().is_some());
+        assert!(ErrorCode::Unknown.dism_hint_english().is_none());
     }
 }

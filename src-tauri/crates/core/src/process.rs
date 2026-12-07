@@ -1238,19 +1238,74 @@ mod tests {
     async fn wait_until_idle_never_misses_wakeup_under_contention() {
         let guard = Arc::new(ProcessGuard::new());
         for _ in 0..200 {
-            let scope = guard.try_enter_busy().unwrap();
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let g_hold = Arc::clone(&guard);
+            let holder = std::thread::spawn(move || {
+                let scope = g_hold.try_enter_busy().unwrap();
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                drop(scope);
+            });
+            entered_rx.recv().unwrap();
+
             let g1 = Arc::clone(&guard);
             let g2 = Arc::clone(&guard);
             let w1 = tokio::spawn(async move { g1.wait_until_idle().await });
             let w2 = tokio::spawn(async move { g2.wait_until_idle().await });
             tokio::task::yield_now().await;
-            drop(scope);
+            let _ = release_tx.send(());
             tokio::time::timeout(Duration::from_secs(5), async {
                 w1.await.unwrap();
                 w2.await.unwrap();
             })
             .await
             .expect("lost wakeup detected in wait_until_idle");
+            holder.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn cancel_operation_kind_is_race_free_under_concurrency() {
+        let guard = Arc::new(ProcessGuard::new());
+        for _ in 0..100 {
+            let scope = guard
+                .try_enter_busy_for(OperationKind::Build)
+                .expect("Build entry must succeed");
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let g1 = Arc::clone(&guard);
+            let b1 = Arc::clone(&barrier);
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                for _ in 0..8 {
+                    assert!(!g1.cancel_operation_kind(OperationKind::CatalogDownload));
+                    std::thread::yield_now();
+                }
+            });
+            let g2 = Arc::clone(&guard);
+            let b2 = Arc::clone(&barrier);
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                for _ in 0..8 {
+                    assert!(!g2.cancel_operation_kind(OperationKind::CatalogLoad));
+                    std::thread::yield_now();
+                }
+            });
+            barrier.wait();
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert!(!guard.is_cancel_requested());
+
+            // Matching cancellation across an OS thread cancels Build cleanly and leaves no stale PIDs.
+            let g_match = Arc::clone(&guard);
+            let matching =
+                std::thread::spawn(move || g_match.cancel_operation_kind(OperationKind::Build));
+            assert!(matching.join().unwrap());
+            assert!(guard.is_cancel_requested());
+            drop(scope);
+            assert_eq!(guard.tracked_pid_count(), 0);
+            assert!(!guard.is_busy());
+            assert!(!guard.is_cancel_requested());
         }
     }
 

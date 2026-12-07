@@ -885,6 +885,28 @@ mod tests {
                 .as_deref(),
             Some("https://www.catalog.update.microsoft.com/ф")
         );
+        // 4-byte UTF-8 emoji straddling byte index 7/8
+        assert_eq!(
+            resolve_redirect_url(
+                "https://www.catalog.update.microsoft.com/Search.aspx",
+                "abcdef🎉"
+            )
+            .as_deref(),
+            Some("https://www.catalog.update.microsoft.com/abcdef🎉")
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                "https://www.catalog.update.microsoft.com/Search.aspx",
+                "abcdefg🎉"
+            )
+            .as_deref(),
+            Some("https://www.catalog.update.microsoft.com/abcdefg🎉")
+        );
+        let non_ascii_loc = "HTTP/1.1 302 Found\r\nLocation: /Обновление/файл.msu\r\n\r\n";
+        assert_eq!(
+            extract_redirect_location(non_ascii_loc).as_deref(),
+            Some("/Обновление/файл.msu")
+        );
 
         // Case-insensitive schemes
         assert_eq!(
