@@ -1,14 +1,33 @@
 import i18n from "../i18n";
 
-export function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024 * 1024) {
-    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ${i18n.t("common.units.gb")}`;
+const KB = 1024;
+const MB = 1024 * 1024;
+const GB = 1024 * 1024 * 1024;
+
+type ByteUnitKey =
+  | "common.units.b"
+  | "common.units.kb"
+  | "common.units.mb"
+  | "common.units.gb";
+
+export function formatBytes(
+  bytes: number,
+  t: (key: ByteUnitKey) => string = (k) => i18n.t(k)
+): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return `0 ${t("common.units.b")}`;
   }
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} ${i18n.t("common.units.mb")}`;
+  const roundedBytes = Math.round(bytes);
+  if (roundedBytes < KB) {
+    return `${roundedBytes} ${t("common.units.b")}`;
   }
-  if (bytes >= 1024) {
-    return `${(bytes / 1024).toFixed(0)} ${i18n.t("common.units.kb")}`;
+  const roundedKb = Math.round(bytes / KB);
+  if (roundedKb < KB) {
+    return `${roundedKb} ${t("common.units.kb")}`;
   }
-  return `${bytes} ${i18n.t("common.units.b")}`;
+  const mb = bytes / MB;
+  if (Number(mb.toFixed(1)) < KB) {
+    return `${mb.toFixed(1)} ${t("common.units.mb")}`;
+  }
+  return `${(bytes / GB).toFixed(2)} ${t("common.units.gb")}`;
 }

@@ -553,10 +553,7 @@ export function ImageSessionProvider({
   ]);
 
   const imageBaseName = useMemo(
-    () =>
-      selectedImagePath
-        ? selectedImagePath.split(/[\\/]/).pop() || selectedImagePath
-        : null,
+    () => (selectedImagePath ? getBaseName(selectedImagePath) || selectedImagePath : null),
     [selectedImagePath]
   );
 

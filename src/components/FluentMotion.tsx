@@ -13,6 +13,11 @@ import {
 const FALLBACK_READY_REF: MutableRefObject<boolean> = { current: true };
 const ScreenRevealReadyContext =
   createContext<MutableRefObject<boolean>>(FALLBACK_READY_REF);
+const ScreenActiveContext = createContext<boolean>(true);
+
+export function useScreenActive(): boolean {
+  return useContext(ScreenActiveContext);
+}
 
 interface ScreenTransitionProps {
   children: ReactNode;
@@ -65,16 +70,18 @@ export function ScreenPanel({
   }, []);
 
   return (
-    <ScreenRevealReadyContext.Provider value={readyRef}>
-      <div
-        aria-hidden={!isActive || undefined}
-        className={
-          isActive ? `animate-fluent-screen ${className}`.trim() : "hidden"
-        }
-      >
-        {children}
-      </div>
-    </ScreenRevealReadyContext.Provider>
+    <ScreenActiveContext.Provider value={isActive}>
+      <ScreenRevealReadyContext.Provider value={readyRef}>
+        <div
+          aria-hidden={!isActive || undefined}
+          className={
+            isActive ? `animate-fluent-screen ${className}`.trim() : "hidden"
+          }
+        >
+          {children}
+        </div>
+      </ScreenRevealReadyContext.Provider>
+    </ScreenActiveContext.Provider>
   );
 }
 
@@ -112,6 +119,7 @@ interface FluentSegmentedControlProps<T extends string> {
   variant?: "accent" | "surface";
   size?: "xs" | "sm" | "md";
   fullWidth?: boolean;
+  disabled?: boolean;
   ariaLabel?: string;
   className?: string;
 }
@@ -128,6 +136,7 @@ export function FluentSegmentedControl<T extends string>({
   variant = "accent",
   size = "sm",
   fullWidth = false,
+  disabled = false,
   ariaLabel,
   className = "",
 }: FluentSegmentedControlProps<T>) {
@@ -231,6 +240,7 @@ export function FluentSegmentedControl<T extends string>({
 
       {options.map((option) => {
         const active = option.value === value;
+        const optDisabled = disabled || Boolean(option.disabled);
         const textClass = active
           ? variant === "accent"
             ? "text-accent-fg"
@@ -244,10 +254,12 @@ export function FluentSegmentedControl<T extends string>({
               buttonRefs.current[option.value] = el;
             }}
             type="button"
-            disabled={option.disabled}
+            disabled={optDisabled}
             title={option.title}
             aria-pressed={active}
-            onClick={() => onChange(option.value)}
+            onClick={() => {
+              if (!optDisabled) onChange(option.value);
+            }}
             className={`relative z-10 ${
               fullWidth ? "flex-1" : ""
             } ${sizeButton} ${textClass} transition-colors duration-150 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap`}

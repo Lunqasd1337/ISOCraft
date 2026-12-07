@@ -3,26 +3,32 @@ import {
   useCallback,
   useDeferredValue,
   useMemo,
+  useRef,
   useState,
   type Dispatch,
   type SetStateAction,
 } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  AlertTriangle,
   ChevronDown,
   Cog,
-  Loader2,
   Lock,
+  RefreshCw,
   RotateCcw,
-  Search,
   Users,
   Zap,
 } from "lucide-react";
-import { FluentModal, useAnimatedModalClose } from "../FluentModal";
-import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
+import { FluentSegmentedControl } from "../FluentMotion";
+import { AlertBanner } from "../ui/AlertBanner";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { FluentButton } from "../ui/FluentButton";
+import { LoadingStateCard } from "../ui/LoadingStateCard";
+import { SearchInput } from "../ui/SearchInput";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
+import { useVariableVirtualList } from "../../hooks/useVariableVirtualList";
+import { localizeApiError } from "../../utils/backendErrors";
 import type {
+  BackendErrorValue,
   ImageCatalog,
   ServiceCategory,
   ServiceRiskLevel,
@@ -127,6 +133,8 @@ interface ServiceRowProps {
   isChanged: boolean;
   isExpanded: boolean;
   isBuilding: boolean;
+  showTopBorder: boolean;
+  measureRef: (el: HTMLElement | null) => void;
   onToggleExpand: (name: string) => void;
   onSelectStartType: (service: WindowsServiceInfo, target: ServiceStartType) => void;
   onRevertService: (name: string) => void;
@@ -138,6 +146,8 @@ const ServiceRow = memo(function ServiceRow({
   isChanged,
   isExpanded,
   isBuilding,
+  showTopBorder,
+  measureRef,
   onToggleExpand,
   onSelectStartType,
   onRevertService,
@@ -155,9 +165,10 @@ const ServiceRow = memo(function ServiceRow({
 
   return (
     <div
+      ref={measureRef}
       className={`px-4 py-2.5 transition-colors duration-150 ${
-        isChanged ? "bg-subtle" : "hover:bg-subtle"
-      }`}
+        showTopBorder ? "border-t border-border-subtle " : ""
+      }${isChanged ? "bg-subtle" : "hover:bg-subtle"}`}
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <button
@@ -283,15 +294,8 @@ const ServiceRow = memo(function ServiceRow({
         </div>
       </div>
 
-      {/* Smooth Fluent CSS-grid accordion for service details */}
-      <div
-        className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out ${
-          isExpanded
-            ? "grid-rows-[1fr] opacity-100 mt-2.5"
-            : "grid-rows-[0fr] opacity-0 pointer-events-none"
-        }`}
-      >
-        <div className="overflow-hidden">
+      {isExpanded && (
+        <div className="pt-2.5 animate-fluent-item">
           <div className="px-3.5 py-2.5 rounded-md bg-canvas border border-border-subtle space-y-2 text-[12px]">
             <p className="text-text-primary leading-relaxed select-text">
               {service.description || t("screens.services.noDescription")}
@@ -329,7 +333,7 @@ const ServiceRow = memo(function ServiceRow({
             </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 });
@@ -337,6 +341,8 @@ const ServiceRow = memo(function ServiceRow({
 interface ServicesScreenProps {
   catalog: ImageCatalog | null;
   catalogLoading: boolean;
+  catalogError?: BackendErrorValue | null;
+  onReloadCatalog?: () => void;
   isBuilding?: boolean;
   servicesQueue: ServicesQueueState;
   onChangeServicesQueue: Dispatch<SetStateAction<ServicesQueueState>>;
@@ -345,6 +351,8 @@ interface ServicesScreenProps {
 export function ServicesScreen({
   catalog,
   catalogLoading,
+  catalogError = null,
+  onReloadCatalog,
   isBuilding = false,
   servicesQueue,
   onChangeServicesQueue,
@@ -360,14 +368,6 @@ export function ServicesScreen({
   const [confirmDisable, setConfirmDisable] =
     useState<WindowsServiceInfo | null>(null);
 
-  const handleCloseConfirm = useCallback(() => {
-    setConfirmDisable(null);
-  }, []);
-  const { isClosing: closingConfirm, requestClose: requestCloseConfirm } =
-    useAnimatedModalClose(handleCloseConfirm, {
-      enabled: Boolean(confirmDisable),
-    });
-
   const allServices = useMemo(
     () => catalog?.services ?? [],
     [catalog]
@@ -381,17 +381,23 @@ export function ServicesScreen({
     return map;
   }, [servicesQueue.changes]);
 
+  const changeMapRef = useRef(changeMap);
+  changeMapRef.current = changeMap;
+
   const availableCategories = useMemo(() => {
     const present = new Set(allServices.map((s) => s.category));
     return CATEGORY_ORDER.filter((c) => present.has(c));
   }, [allServices]);
 
+  const changedFilterMap = filter === "changed" ? changeMap : null;
+
   const filteredServices = useMemo(() => {
     if (allServices.length === 0) return [];
     const q = deferredSearch.trim().toLowerCase();
     return allServices.filter((svc) => {
-      const changed = changeMap.has(svc.name.toLowerCase());
-      if (filter === "changed" && !changed) return false;
+      if (changedFilterMap && !changedFilterMap.has(svc.name.toLowerCase())) {
+        return false;
+      }
       if (
         filter !== "all" &&
         filter !== "changed" &&
@@ -410,7 +416,22 @@ export function ServicesScreen({
         svc.group.toLowerCase().includes(q)
       );
     });
-  }, [allServices, categoryFilter, changeMap, deferredSearch, filter]);
+  }, [allServices, categoryFilter, changedFilterMap, deferredSearch, filter]);
+
+  const {
+    listRef,
+    startIndex,
+    endIndex,
+    topSpacerHeight,
+    bottomSpacerHeight,
+    measureElement,
+  } = useVariableVirtualList({
+    count: filteredServices.length,
+    estimateSize: 62,
+    overscan: 8,
+    threshold: 40,
+    getItemKey: (idx) => filteredServices[idx]?.name ?? idx,
+  });
 
   const applyServiceChange = useCallback(
     (svc: WindowsServiceInfo, target: ServiceStartType) => {
@@ -435,7 +456,7 @@ export function ServicesScreen({
       if (isBuilding) return;
       if (svc.isLockedCritical && target === "disabled") return;
       const currentEffective =
-        changeMap.get(svc.name.toLowerCase()) ?? svc.startType;
+        changeMapRef.current.get(svc.name.toLowerCase()) ?? svc.startType;
       if (currentEffective === target) return;
 
       if (
@@ -448,7 +469,7 @@ export function ServicesScreen({
 
       applyServiceChange(svc, target);
     },
-    [applyServiceChange, changeMap, isBuilding]
+    [applyServiceChange, isBuilding]
   );
 
   const handleRevertService = useCallback(
@@ -486,6 +507,8 @@ export function ServicesScreen({
         )
       : null;
 
+  const visibleServices = filteredServices.slice(startIndex, endIndex);
+
   return (
     <div className="space-y-4">
       <ScreenHeader
@@ -493,32 +516,48 @@ export function ServicesScreen({
         subtitle={t("screens.services.subtitle")}
         actions={
           catalog && servicesQueue.changes.length > 0 ? (
-            <button
-              type="button"
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={RotateCcw}
               disabled={isBuilding}
               onClick={handleResetQueue}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+              className="text-text-secondary hover:text-text-primary"
             >
-              <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.7} />
-              <span>{t("screens.services.resetQueueBtn")}</span>
-            </button>
+              {t("screens.services.resetQueueBtn")}
+            </FluentButton>
           ) : undefined
         }
       />
 
       {catalogLoading && (
-        <FluentReveal className="bg-surface border border-border-subtle rounded-lg px-6 py-10 flex flex-col items-center gap-3 text-center">
-          <Loader2
-            className="w-6 h-6 animate-spin text-accent"
-            strokeWidth={1.7}
-          />
-          <div className="text-[13.5px] font-medium text-text-primary">
-            {t("screens.services.loading")}
-          </div>
-        </FluentReveal>
+        <LoadingStateCard message={t("screens.services.loading")} />
       )}
 
-      {!catalogLoading && !catalog && (
+      {!catalogLoading && catalogError && (
+        <AlertBanner
+          variant="danger"
+          action={
+            onReloadCatalog ? (
+              <FluentButton
+                variant="secondary"
+                size="xs"
+                icon={RefreshCw}
+                disabled={isBuilding}
+                onClick={onReloadCatalog}
+              >
+                {t("common.retry")}
+              </FluentButton>
+            ) : undefined
+          }
+        >
+          {t("screens.image.catalogError", {
+            error: localizeApiError(catalogError, t),
+          })}
+        </AlertBanner>
+      )}
+
+      {!catalogLoading && !catalogError && !catalog && (
         <EmptyStateCard
           icon={Cog}
           title={t("screens.services.emptyTitle")}
@@ -531,6 +570,19 @@ export function ServicesScreen({
           icon={Cog}
           title={t("screens.services.noCatalogServicesTitle")}
           description={t("screens.services.noCatalogServicesDesc")}
+          action={
+            onReloadCatalog ? (
+              <FluentButton
+                variant="primary"
+                size="md"
+                icon={RefreshCw}
+                disabled={isBuilding}
+                onClick={onReloadCatalog}
+              >
+                {t("screens.image.reloadCatalog")}
+              </FluentButton>
+            ) : undefined
+          }
         />
       )}
 
@@ -538,37 +590,34 @@ export function ServicesScreen({
         <>
           {/* Search + Risk Filter */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="relative flex-1 min-w-[220px]">
-              <Search
-                className="w-4 h-4 text-text-secondary absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                strokeWidth={1.6}
-              />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder={t("screens.services.searchPlaceholder")}
-                className="w-full pl-9 pr-3 py-1.5 rounded-md bg-surface border border-border-subtle text-[13px] text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent"
+            <SearchInput
+              value={search}
+              onChange={setSearch}
+              placeholder={t("screens.services.searchPlaceholder")}
+              size="md"
+              surface="surface"
+              className="flex-1 min-w-[220px]"
+            />
+
+            <div className="max-w-full overflow-x-auto pb-0.5">
+              <FluentSegmentedControl<ServicesFilter>
+                value={filter}
+                onChange={setFilter}
+                variant="accent"
+                size="sm"
+                options={[
+                  { value: "all", label: t("screens.services.filterAll") },
+                  { value: "changed", label: t("screens.services.filterChanged") },
+                  { value: "safe", label: t("screens.services.risks.safe") },
+                  { value: "medium", label: t("screens.services.risks.medium") },
+                  { value: "high", label: t("screens.services.risks.high") },
+                  {
+                    value: "critical",
+                    label: t("screens.services.risks.critical"),
+                  },
+                ]}
               />
             </div>
-
-            <FluentSegmentedControl<ServicesFilter>
-              value={filter}
-              onChange={setFilter}
-              variant="accent"
-              size="sm"
-              options={[
-                { value: "all", label: t("screens.services.filterAll") },
-                { value: "changed", label: t("screens.services.filterChanged") },
-                { value: "safe", label: t("screens.services.risks.safe") },
-                { value: "medium", label: t("screens.services.risks.medium") },
-                { value: "high", label: t("screens.services.risks.high") },
-                {
-                  value: "critical",
-                  label: t("screens.services.risks.critical"),
-                },
-              ]}
-            />
           </div>
 
           {/* Category filter chips + count */}
@@ -613,12 +662,19 @@ export function ServicesScreen({
           </div>
 
           {filteredServices.length === 0 ? (
-            <FluentReveal className="bg-surface border border-border-subtle rounded-lg px-6 py-8 text-center text-[13px] text-text-secondary">
+            <div className="bg-surface border border-border-subtle rounded-lg px-6 py-8 text-center text-[13px] text-text-secondary">
               {t("screens.services.noMatches")}
-            </FluentReveal>
+            </div>
           ) : (
-            <div className="bg-surface border border-border-subtle rounded-lg divide-y divide-border-subtle overflow-hidden">
-              {filteredServices.map((svc) => {
+            <div
+              ref={listRef}
+              className="bg-surface border border-border-subtle rounded-lg overflow-hidden"
+            >
+              {topSpacerHeight > 0 && (
+                <div style={{ height: topSpacerHeight }} aria-hidden="true" />
+              )}
+              {visibleServices.map((svc, idx) => {
+                const actualIndex = startIndex + idx;
                 const overridden = changeMap.get(svc.name.toLowerCase());
                 const effectiveStart = overridden ?? svc.startType;
                 const isChanged =
@@ -631,41 +687,34 @@ export function ServicesScreen({
                     isChanged={isChanged}
                     isExpanded={expandedNames.has(svc.name)}
                     isBuilding={isBuilding}
+                    showTopBorder={actualIndex > 0}
+                    measureRef={measureElement(actualIndex, svc.name)}
                     onToggleExpand={handleToggleExpand}
                     onSelectStartType={handleSelectStartType}
                     onRevertService={handleRevertService}
                   />
                 );
               })}
+              {bottomSpacerHeight > 0 && (
+                <div style={{ height: bottomSpacerHeight }} aria-hidden="true" />
+              )}
             </div>
           )}
         </>
       )}
 
       {confirmDisable && (
-        <FluentModal
-          isClosing={closingConfirm}
-          onRequestClose={requestCloseConfirm}
+        <ConfirmDialog
+          title={t("screens.services.disableConfirmTitle")}
+          description={t("screens.services.disableConfirmDesc", {
+            name: confirmDisable.displayName,
+            serviceName: confirmDisable.name,
+          })}
+          cancelLabel={t("screens.services.cancel")}
+          confirmLabel={t("screens.services.confirmDisableAnyway")}
           maxWidthClass="max-w-[460px]"
-          backdropClass="bg-black/50"
-        >
-          <div className="p-5 flex items-start gap-3.5">
-            <div className="w-9 h-9 rounded-full bg-status-warning-bg text-status-warning flex items-center justify-center shrink-0">
-              <AlertTriangle
-                className="animate-fluent-icon-pop w-5 h-5"
-                strokeWidth={1.75}
-              />
-            </div>
-            <div className="space-y-1.5 min-w-0">
-              <h3 className="text-[15px] font-semibold text-text-primary">
-                {t("screens.services.disableConfirmTitle")}
-              </h3>
-              <p className="text-[13px] text-text-secondary leading-relaxed">
-                {t("screens.services.disableConfirmDesc", {
-                  name: confirmDisable.displayName,
-                  serviceName: confirmDisable.name,
-                })}
-              </p>
+          extraContent={
+            <>
               {confirmReasonText && (
                 <p className="text-[12px] text-status-warning font-medium">
                   {confirmReasonText}
@@ -681,28 +730,14 @@ export function ServicesScreen({
                   </div>
                 </div>
               )}
-            </div>
-          </div>
-          <div className="px-5 py-3 border-t border-border-subtle bg-sidebar flex items-center justify-end gap-2">
-            <button
-              type="button"
-              onClick={requestCloseConfirm}
-              className="px-3.5 py-1.5 rounded-md text-[13px] font-medium bg-surface border border-border-subtle text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.98]"
-            >
-              {t("screens.services.cancel")}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                applyServiceChange(confirmDisable, "disabled");
-                requestCloseConfirm();
-              }}
-              className="px-3.5 py-1.5 rounded-md text-[13px] font-semibold bg-status-danger text-white hover:opacity-90 transition-all duration-150 active:scale-[0.98]"
-            >
-              {t("screens.services.confirmDisableAnyway")}
-            </button>
-          </div>
-        </FluentModal>
+            </>
+          }
+          onCancel={() => setConfirmDisable(null)}
+          onConfirm={() => {
+            applyServiceChange(confirmDisable, "disabled");
+            setConfirmDisable(null);
+          }}
+        />
       )}
     </div>
   );

@@ -184,15 +184,15 @@ npm run build
 
 ## Фаза 5. Производительность UI, кастомный виртуализатор и консистентность UX
 
-- [ ] Реализовать собственный лёгкий виртуализатор с переменной высотой строк `src/hooks/useVariableVirtualList.ts` (`ResizeObserver` + prefix-sums + rAF scroll throttling, без новых npm-зависимостей).
-- [ ] Подключить виртуализацию и оптимизировать рендер тяжёлых списков:
+- [x] Реализовать собственный лёгкий виртуализатор с переменной высотой строк `src/hooks/useVariableVirtualList.ts` (`ResizeObserver` + prefix-sums + rAF scroll throttling, без новых npm-зависимостей).
+- [x] Подключить виртуализацию и оптимизировать рендер тяжёлых списков:
   - [`LogDrawer.tsx`](src/components/LogDrawer.tsx): вынести подписку `useLogs()` во внутренний `LogDrawerContent` (0 ререндеров в закрытом состоянии), отслеживать автоскролл по `lastEntryId` вместо `filteredLogs.length`, отключать кнопку «Копировать» при `filteredLogs.length === 0`, добавить защиту от повторного вызова `handleExport` и очистку таймеров;
   - [`ServicesScreen.tsx`](src/components/screens/ServicesScreen.tsx): читать `changeMap` через `ref` в `handleSelectStartType` (восстанавливая `React.memo(ServiceRow)`), рендерить блок деталей только для раскрытых строк, подключить виртуализацию;
   - [`FeaturesScreen.tsx`](src/components/screens/FeaturesScreen.tsx) (фильтровать только активную вкладку + дедупликация JSX списков), [`RegistryScreen.tsx`](src/components/screens/RegistryScreen.tsx), [`AppsScreen.tsx`](src/components/screens/AppsScreen.tsx), [`DriversScreen.tsx`](src/components/screens/DriversScreen.tsx), [`ExportHostDriversModal.tsx`](src/components/screens/ExportHostDriversModal.tsx);
   - [`BuildScreen.tsx`](src/components/screens/BuildScreen.tsx#L205-L379): обернуть вычисление 8 сводок очереди в `useMemo` (устранить пересчёт на каждый тик `build-progress`).
-- [ ] Разделить [`SettingsModal.tsx`](src/components/SettingsModal.tsx) (745 строк) на 4 подкомпонента (`WorkspaceSettingsSection`, `ToolsStatusSection`, `AppUpdatesSection`, `StorageSection`), подключить `appUpdaterStore`, добавить проверки `mountedRef`/`clearingTarget`/`refreshingRef`/`isClosing` и `try/catch` в `handleRefresh`.
-- [ ] Выделить переиспользуемые UI-примитивы (`FluentButton`, `AlertBanner`, `LoadingStateCard`, `ConfirmDialog`, `SearchInput` с кнопкой очистки), унифицировать фон футеров всех модалок (`bg-sidebar`), дедуплицировать карточки драйверов (`DriversScreen`/`ExportHostDriversModal`), `makeItemId` и `getBaseName`.
-- [ ] Устранить неконсистентности UX:
+- [x] Разделить [`SettingsModal.tsx`](src/components/SettingsModal.tsx) (745 строк) на 4 подкомпонента (`WorkspaceSettingsSection`, `ToolsStatusSection`, `AppUpdatesSection`, `StorageSection`), подключить `appUpdaterStore`, добавить проверки `mountedRef`/`clearingTarget`/`refreshingRef`/`isClosing` и `try/catch` в `handleRefresh`.
+- [x] Выделить переиспользуемые UI-примитивы (`FluentButton`, `AlertBanner`, `LoadingStateCard`, `ConfirmDialog`, `SearchInput` с кнопкой очистки), унифицировать фон футеров всех модалок (`bg-sidebar`), дедуплицировать карточки драйверов (`DriversScreen`/`ExportHostDriversModal`), `makeItemId` и `getBaseName`.
+- [x] Устранить неконсистентности UX:
   - пробрасывать `catalogError` и кнопку повторной загрузки в [`AppsScreen.tsx`](src/components/screens/AppsScreen.tsx), [`FeaturesScreen.tsx`](src/components/screens/FeaturesScreen.tsx), [`ServicesScreen.tsx`](src/components/screens/ServicesScreen.tsx) и [`DriversScreen.tsx`](src/components/screens/DriversScreen.tsx);
   - прокинуть `isBuilding`/`isBusy` в `EmptyStateCard`-кнопки, в `FluentSegmentedControl` (`FilesScreen`, `PostSetupScreen`), пробросить `recovering`/`cancellingBuild` в `BuildScreen` ([`App.tsx`](src/App.tsx#L1163)) и `presetLoading` во все экраны;
   - корректно отображать `0.0 GB` и `lowSpaceWarning` при нулевом свободном месте (не скрывать проверкой `> 0` в `StatusBar` и `SettingsModal`);
@@ -202,7 +202,7 @@ npm run build
   - убрать дублирующуюся иконку `RotateCcw` рядом с `Keep` в [`AppsScreen.tsx`](src/components/screens/AppsScreen.tsx);
   - добавить индикаторы загрузки и накопление ошибок при пакетном добавлении файлов, уточнить текст и доступность основной кнопки в [`StatusBar.tsx`](src/components/StatusBar.tsx), локализовать `scanError` в [`AddAppxModal.tsx`](src/components/screens/AddAppxModal.tsx#L249) и заменить нативный `<select>` на Fluent dropdown;
   - добавить очистку таймера копирования в [`PostSetupPreviewModal.tsx`](src/components/screens/PostSetupPreviewModal.tsx) и заменить некорректный `aria-label={t("logDrawer.close")}` на баннерах в [`BuildScreen.tsx`](src/components/screens/BuildScreen.tsx#L468) и [`#L582`](src/components/screens/BuildScreen.tsx#L582).
-- [ ] Закрыть edge cases в утилитах [`format.ts`](src/utils/format.ts), [`win11Version.ts`](src/utils/win11Version.ts), [`driverCategories.ts`](src/utils/driverCategories.ts), [`destinationValidation.ts`](src/utils/destinationValidation.ts), [`contextMenu.ts`](src/utils/contextMenu.ts).
+- [x] Закрыть edge cases в утилитах [`format.ts`](src/utils/format.ts), [`win11Version.ts`](src/utils/win11Version.ts), [`driverCategories.ts`](src/utils/driverCategories.ts), [`destinationValidation.ts`](src/utils/destinationValidation.ts), [`contextMenu.ts`](src/utils/contextMenu.ts).
 
 **Проверка фазы 5:**
 ```powershell

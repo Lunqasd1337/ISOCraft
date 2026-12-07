@@ -1,20 +1,32 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
-  AlertTriangle,
   CheckSquare,
   FolderOpen,
   HardDriveDownload,
   Loader2,
   RefreshCw,
-  Search,
   Square,
   X,
 } from "lucide-react";
 import { FluentModal, useAnimatedModalClose } from "../FluentModal";
+import { DriverInfoContent } from "./DriverInfoContent";
+import { AlertBanner } from "../ui/AlertBanner";
+import { FluentButton } from "../ui/FluentButton";
+import { LoadingStateCard } from "../ui/LoadingStateCard";
+import { SearchInput } from "../ui/SearchInput";
+import { useVariableVirtualList } from "../../hooks/useVariableVirtualList";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import { driverCategoryLabelKey } from "../../utils/driverCategories";
 import type {
@@ -24,10 +36,49 @@ import type {
   InstalledDriverInfo,
 } from "../../types/studio";
 
+interface ExportDriverRowProps {
+  driver: InstalledDriverInfo;
+  checked: boolean;
+  exporting: boolean;
+  showTopBorder: boolean;
+  measureRef: (el: HTMLElement | null) => void;
+  onToggle: (publishedName: string) => void;
+}
+
+const ExportDriverRow = memo(function ExportDriverRow({
+  driver,
+  checked,
+  exporting,
+  showTopBorder,
+  measureRef,
+  onToggle,
+}: ExportDriverRowProps) {
+  return (
+    <label
+      ref={measureRef}
+      className={`px-5 py-2.5 flex items-start gap-3 transition-colors ${
+        showTopBorder ? "border-t border-border-subtle " : ""
+      }${exporting ? "cursor-not-allowed opacity-70" : "cursor-pointer hover:bg-subtle"}`}
+    >
+      <input
+        type="checkbox"
+        disabled={exporting}
+        checked={checked}
+        onChange={() => onToggle(driver.publishedName)}
+        className="accent-accent mt-1 shrink-0"
+      />
+      <DriverInfoContent driver={driver} titleSizeClass="text-[13px]" />
+    </label>
+  );
+});
+
 interface ExportHostDriversModalProps {
   workspaceDir: string;
   canInjectBootWim: boolean;
-  onExported: (result: HostDriverExportResult, injectStorageToBootWim: boolean) => void;
+  onExported: (
+    result: HostDriverExportResult,
+    injectStorageToBootWim: boolean
+  ) => void;
   onClose: () => void;
 }
 
@@ -72,15 +123,18 @@ export function ExportHostDriversModal({
   const [destinationDir, setDestinationDir] = useState<string>(() =>
     buildDefaultExportDir(workspaceDir)
   );
-  const [autoSplitStorage, setAutoSplitStorage] = useState<boolean>(canInjectBootWim);
+  const [autoSplitStorage, setAutoSplitStorage] =
+    useState<boolean>(canInjectBootWim);
 
   const [exporting, setExporting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
-  const [exportProgress, setExportProgress] = useState<DriverExportProgress | null>(null);
+  const [exportProgress, setExportProgress] =
+    useState<DriverExportProgress | null>(null);
   const [exportError, setExportError] = useState<BackendErrorValue | null>(null);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   const { isClosing, requestClose } = useAnimatedModalClose(onClose, {
     locked: exporting,
@@ -115,10 +169,13 @@ export function ExportHostDriversModal({
 
   useEffect(() => {
     let active = true;
-    const unlisten = listen<DriverExportProgress>("driver-export-progress", (event) => {
-      if (!active) return;
-      setExportProgress(event.payload);
-    });
+    const unlisten = listen<DriverExportProgress>(
+      "driver-export-progress",
+      (event) => {
+        if (!active) return;
+        setExportProgress(event.payload);
+      }
+    );
     return () => {
       active = false;
       unlisten.then((fn) => fn()).catch(() => {});
@@ -152,16 +209,36 @@ export function ExportHostDriversModal({
     });
   }, [categoryFilter, deferredSearch, drivers]);
 
-  const toggleDriver = (publishedName: string) => {
-    if (exporting) return;
-    const key = publishedName.toLowerCase();
-    setSelectedNames((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
+  const {
+    listRef,
+    startIndex,
+    endIndex,
+    topSpacerHeight,
+    bottomSpacerHeight,
+    measureElement,
+  } = useVariableVirtualList({
+    count: filteredDrivers.length,
+    estimateSize: 58,
+    overscan: 8,
+    threshold: 40,
+    scrollContainerRef,
+    enabled: !loading && !loadError && filteredDrivers.length > 0,
+    getItemKey: (idx) => filteredDrivers[idx]?.publishedName ?? idx,
+  });
+
+  const toggleDriver = useCallback(
+    (publishedName: string) => {
+      if (exporting) return;
+      const key = publishedName.toLowerCase();
+      setSelectedNames((prev) => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      });
+    },
+    [exporting]
+  );
 
   const handleSelectVisible = () => {
     if (exporting) return;
@@ -186,11 +263,14 @@ export function ExportHostDriversModal({
         directory: true,
         multiple: false,
       });
+      if (!mountedRef.current) return;
       if (typeof selected === "string" && selected.trim()) {
         setDestinationDir(selected);
       }
     } catch (err) {
-      setExportError(toBackendError(err));
+      if (mountedRef.current) {
+        setExportError(toBackendError(err));
+      }
     }
   };
 
@@ -234,14 +314,21 @@ export function ExportHostDriversModal({
     try {
       await invoke("cancel_driver_export");
     } catch (err) {
-      setExportError(toBackendError(err));
+      if (mountedRef.current) {
+        setExportError(toBackendError(err));
+      }
     }
   };
 
   const progressPct =
     exportProgress && exportProgress.total > 0
-      ? Math.min(100, Math.round((exportProgress.current / exportProgress.total) * 100))
+      ? Math.min(
+          100,
+          Math.round((exportProgress.current / exportProgress.total) * 100)
+        )
       : null;
+
+  const visibleDrivers = filteredDrivers.slice(startIndex, endIndex);
 
   return (
     <FluentModal
@@ -255,7 +342,10 @@ export function ExportHostDriversModal({
       <div className="px-5 py-4 border-b border-border-subtle flex items-start justify-between gap-4">
         <div className="min-w-0">
           <h2 className="text-[15.5px] font-semibold text-text-primary flex items-center gap-2">
-            <HardDriveDownload className="w-4 h-4 text-accent shrink-0" strokeWidth={1.75} />
+            <HardDriveDownload
+              className="w-4 h-4 text-accent shrink-0"
+              strokeWidth={1.75}
+            />
             <span>{t("screens.drivers.hostExportModal.title")}</span>
           </h2>
           <p className="text-[12px] text-text-secondary mt-0.5">
@@ -276,38 +366,36 @@ export function ExportHostDriversModal({
       {/* Filter & Search Bar */}
       <div className="px-5 py-3 border-b border-border-subtle space-y-2.5 bg-canvas">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 min-w-[200px]">
-            <Search
-              className="w-3.5 h-3.5 text-text-secondary absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-              strokeWidth={1.6}
-            />
-            <input
-              type="text"
-              disabled={loading || exporting}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={t("screens.drivers.hostExportModal.searchPlaceholder")}
-              className="w-full pl-8 pr-3 py-1.5 rounded-md bg-surface border border-border-subtle text-[12.5px] text-text-primary focus:outline-none focus:border-accent transition-colors duration-150 disabled:opacity-50"
-            />
-          </div>
-          <button
-            type="button"
+          <SearchInput
+            value={search}
+            onChange={setSearch}
+            disabled={loading || exporting}
+            placeholder={t(
+              "screens.drivers.hostExportModal.searchPlaceholder"
+            )}
+            size="sm"
+            surface="surface"
+            className="flex-1 min-w-[200px]"
+          />
+          <FluentButton
+            variant="secondary"
+            size="xs"
+            icon={CheckSquare}
             disabled={loading || exporting || filteredDrivers.length === 0}
             onClick={handleSelectVisible}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <CheckSquare className="w-3.5 h-3.5" strokeWidth={1.6} />
-            <span>{t("screens.drivers.hostExportModal.selectVisible")}</span>
-          </button>
-          <button
-            type="button"
+            {t("screens.drivers.hostExportModal.selectVisible")}
+          </FluentButton>
+          <FluentButton
+            variant="secondary"
+            size="xs"
+            icon={Square}
             disabled={loading || exporting || selectedNames.size === 0}
             onClick={handleClearSelection}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
+            className="text-text-secondary hover:text-text-primary"
           >
-            <Square className="w-3.5 h-3.5" strokeWidth={1.6} />
-            <span>{t("screens.drivers.hostExportModal.clearSelection")}</span>
-          </button>
+            {t("screens.drivers.hostExportModal.clearSelection")}
+          </FluentButton>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -333,101 +421,82 @@ export function ExportHostDriversModal({
       </div>
 
       {/* Driver List */}
-      <div className="flex-1 overflow-y-auto divide-y divide-border-subtle min-h-[220px]">
+      <div
+        ref={scrollContainerRef}
+        className="flex-1 overflow-y-auto min-h-[220px]"
+      >
         {loading ? (
-          <div className="py-12 flex flex-col items-center justify-center gap-2.5 text-[13px] text-text-secondary">
-            <Loader2 className="w-5 h-5 animate-spin text-accent" strokeWidth={1.8} />
-            <span>{t("screens.drivers.hostExportModal.loading")}</span>
-          </div>
+          <LoadingStateCard
+            compact
+            message={t("screens.drivers.hostExportModal.loading")}
+            className="border-0 rounded-none bg-transparent"
+          />
         ) : loadError ? (
           <div className="p-6 flex flex-col items-center text-center gap-3">
-            <div className="px-4 py-2.5 rounded-lg bg-status-danger-bg text-status-danger text-[12.5px] flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-              <span>{localizeApiError(loadError)}</span>
-            </div>
-            <button
-              type="button"
+            <AlertBanner variant="danger" animate={false}>
+              {localizeApiError(loadError, t)}
+            </AlertBanner>
+            <FluentButton
+              variant="secondary"
+              size="sm"
+              icon={RefreshCw}
               onClick={() => void loadDrivers()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
             >
-              <RefreshCw className="w-3.5 h-3.5" strokeWidth={1.6} />
-              <span>{t("screens.drivers.hostExportModal.retry")}</span>
-            </button>
+              {t("screens.drivers.hostExportModal.retry")}
+            </FluentButton>
           </div>
         ) : filteredDrivers.length === 0 ? (
           <div className="py-10 text-center text-[13px] text-text-secondary">
             {t("screens.drivers.hostExportModal.noMatches")}
           </div>
         ) : (
-          filteredDrivers.map((drv) => {
-            const key = drv.publishedName.toLowerCase();
-            const checked = selectedNames.has(key);
-            return (
-              <label
-                key={drv.publishedName}
-                className={`px-5 py-2.5 flex items-start gap-3 transition-colors ${
-                  exporting ? "cursor-not-allowed opacity-70" : "cursor-pointer hover:bg-subtle"
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  disabled={exporting}
+          <div ref={listRef}>
+            {topSpacerHeight > 0 && (
+              <div style={{ height: topSpacerHeight }} aria-hidden="true" />
+            )}
+            {visibleDrivers.map((drv, idx) => {
+              const actualIndex = startIndex + idx;
+              const key = drv.publishedName.toLowerCase();
+              const checked = selectedNames.has(key);
+              return (
+                <ExportDriverRow
+                  key={drv.publishedName}
+                  driver={drv}
                   checked={checked}
-                  onChange={() => toggleDriver(drv.publishedName)}
-                  className="accent-accent mt-1 shrink-0"
+                  exporting={exporting}
+                  showTopBorder={actualIndex > 0}
+                  measureRef={measureElement(actualIndex, drv.publishedName)}
+                  onToggle={toggleDriver}
                 />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[13px] font-semibold text-text-primary truncate">
-                      {drv.originalFileName}
-                    </span>
-                    <span className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-subtle text-text-secondary shrink-0">
-                      {drv.publishedName}
-                    </span>
-                    <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-canvas border border-border-subtle text-text-secondary shrink-0">
-                      {drv.className || t(driverCategoryLabelKey(drv.category))}
-                    </span>
-                    {drv.bootCritical && (
-                      <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-status-warning-bg text-status-warning shrink-0">
-                        {t("screens.drivers.bootCriticalBadge")}
-                      </span>
-                    )}
-                  </div>
-                  <div className="text-[11.5px] text-text-secondary flex flex-wrap items-center gap-x-2.5 mt-0.5">
-                    {drv.providerName && <span>{drv.providerName}</span>}
-                    {drv.version && <span className="font-mono">v{drv.version}</span>}
-                    {drv.date && <span className="font-mono">{drv.date}</span>}
-                  </div>
-                </div>
-              </label>
-            );
-          })
+              );
+            })}
+            {bottomSpacerHeight > 0 && (
+              <div style={{ height: bottomSpacerHeight }} aria-hidden="true" />
+            )}
+          </div>
         )}
       </div>
 
       {/* Footer / Destination & Export Progress */}
-      <div className="px-5 py-4 border-t border-border-subtle bg-canvas space-y-3">
+      <div className="px-5 py-4 border-t border-border-subtle bg-sidebar space-y-3">
         {exportError && (
-          <div className="animate-fluent-item flex items-center justify-between gap-2 px-3 py-2 rounded-md bg-status-danger-bg text-status-danger text-[12px]">
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-              <span className="break-words">{localizeApiError(exportError)}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setExportError(null)}
-              className="p-0.5 rounded hover:bg-subtle shrink-0"
-            >
-              <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-            </button>
-          </div>
+          <AlertBanner
+            variant="danger"
+            onDismiss={() => setExportError(null)}
+            className="px-3 py-2 text-[12px]"
+          >
+            {localizeApiError(exportError, t)}
+          </AlertBanner>
         )}
 
         {exporting ? (
           <div className="animate-fluent-item space-y-2.5">
             <div className="flex items-center justify-between gap-3 text-[12.5px]">
               <div className="flex items-center gap-2 text-text-primary font-medium min-w-0">
-                <Loader2 className="w-4 h-4 animate-spin text-accent shrink-0" strokeWidth={1.8} />
+                <Loader2
+                  className="w-4 h-4 animate-spin text-accent shrink-0"
+                  strokeWidth={1.8}
+                />
                 <span className="truncate">
                   {exportProgress
                     ? t("screens.drivers.hostExportModal.exportProgress", {
@@ -455,16 +524,16 @@ export function ExportHostDriversModal({
               )}
             </div>
             <div className="flex justify-end">
-              <button
-                type="button"
+              <FluentButton
+                variant="danger"
+                size="sm"
                 disabled={cancelling}
-                onClick={handleCancelExport}
-                className="px-3 py-1.5 rounded-md text-[12.5px] font-semibold bg-status-danger text-white hover:opacity-90 transition-all duration-150 active:scale-[0.98] disabled:opacity-50"
+                onClick={() => void handleCancelExport()}
               >
                 {cancelling
                   ? t("screens.drivers.hostExportModal.cancelling")
                   : t("screens.drivers.hostExportModal.cancelExport")}
-              </button>
+              </FluentButton>
             </div>
           </div>
         ) : (
@@ -480,14 +549,14 @@ export function ExportHostDriversModal({
                   onChange={(e) => setDestinationDir(e.target.value)}
                   className="flex-1 px-3 py-1.5 rounded-md bg-surface border border-border-subtle text-[12px] font-mono text-text-primary focus:outline-none focus:border-accent transition-colors duration-150"
                 />
-                <button
-                  type="button"
-                  onClick={handleBrowseDestination}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] shrink-0"
+                <FluentButton
+                  variant="secondary"
+                  size="sm"
+                  icon={FolderOpen}
+                  onClick={() => void handleBrowseDestination()}
                 >
-                  <FolderOpen className="w-3.5 h-3.5" strokeWidth={1.6} />
-                  <span>{t("screens.drivers.hostExportModal.browse")}</span>
-                </button>
+                  {t("screens.drivers.hostExportModal.browse")}
+                </FluentButton>
               </div>
             </div>
 
@@ -515,36 +584,40 @@ export function ExportHostDriversModal({
               </label>
 
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
+                <FluentButton
+                  variant="secondary"
+                  size="sm"
                   onClick={requestClose}
-                  className="px-3 py-1.5 rounded-md text-[12.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
                 >
                   {t("screens.drivers.hostExportModal.close")}
-                </button>
-                <button
-                  type="button"
-                  disabled={loading || drivers.length === 0 || !destinationDir.trim()}
+                </FluentButton>
+                <FluentButton
+                  variant="secondary"
+                  size="sm"
+                  disabled={
+                    loading || drivers.length === 0 || !destinationDir.trim()
+                  }
                   onClick={() => void runExport(true)}
-                  className="px-3 py-1.5 rounded-md text-[12.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {t("screens.drivers.hostExportModal.exportAllBtn", {
                     count: drivers.length,
                   })}
-                </button>
-                <button
-                  type="button"
-                  disabled={loading || selectedNames.size === 0 || !destinationDir.trim()}
+                </FluentButton>
+                <FluentButton
+                  variant="primary"
+                  size="sm"
+                  icon={HardDriveDownload}
+                  disabled={
+                    loading ||
+                    selectedNames.size === 0 ||
+                    !destinationDir.trim()
+                  }
                   onClick={() => void runExport(false)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-[12.5px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  <HardDriveDownload className="w-3.5 h-3.5" strokeWidth={1.7} />
-                  <span>
-                    {t("screens.drivers.hostExportModal.exportSelectedBtn", {
-                      count: selectedNames.size,
-                    })}
-                  </span>
-                </button>
+                  {t("screens.drivers.hostExportModal.exportSelectedBtn", {
+                    count: selectedNames.size,
+                  })}
+                </FluentButton>
               </div>
             </div>
           </>

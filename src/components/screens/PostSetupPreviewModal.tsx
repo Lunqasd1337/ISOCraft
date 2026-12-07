@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, Check, Copy, FileCode2, Loader2, X } from "lucide-react";
+import { Check, Copy, FileCode2, X } from "lucide-react";
 import { FluentModal, useAnimatedModalClose } from "../FluentModal";
 import { FluentSegmentedControl } from "../FluentMotion";
+import { AlertBanner } from "../ui/AlertBanner";
+import { FluentButton } from "../ui/FluentButton";
+import { LoadingStateCard } from "../ui/LoadingStateCard";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
 import type {
   BackendErrorValue,
@@ -38,8 +41,20 @@ export function PostSetupPreviewModal({
   const [preview, setPreview] = useState<PostSetupPreview | null>(null);
   const [activeTab, setActiveTab] = useState<PreviewTabId>("beforeLogon");
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   const { isClosing, requestClose } = useAnimatedModalClose(onClose);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -119,12 +134,30 @@ export function PostSetupPreviewModal({
 
   const currentTab = tabs.find((tb) => tb.value === activeTab) ?? tabs[0] ?? null;
 
+  const handleTabChange = (nextTab: PreviewTabId) => {
+    setActiveTab(nextTab);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopied(false);
+  };
+
   const handleCopy = async () => {
     if (!currentTab) return;
     try {
       await navigator.clipboard.writeText(currentTab.content);
+      if (!mountedRef.current) return;
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (mountedRef.current) {
+          setCopied(false);
+        }
+      }, 1400);
     } catch {
       // ignore clipboard errors
     }
@@ -141,7 +174,10 @@ export function PostSetupPreviewModal({
       <div className="px-5 py-4 border-b border-border-subtle flex items-start justify-between gap-4">
         <div className="min-w-0">
           <h2 className="text-[15.5px] font-semibold text-text-primary flex items-center gap-2">
-            <FileCode2 className="w-4 h-4 text-accent shrink-0" strokeWidth={1.75} />
+            <FileCode2
+              className="w-4 h-4 text-accent shrink-0"
+              strokeWidth={1.75}
+            />
             <span>{t("screens.postSetup.previewModal.title")}</span>
           </h2>
           <p className="text-[12px] text-text-secondary mt-0.5">
@@ -160,15 +196,15 @@ export function PostSetupPreviewModal({
 
       <div className="p-5 flex-1 overflow-y-auto space-y-3">
         {loading ? (
-          <div className="py-12 flex flex-col items-center justify-center gap-2.5 text-[13px] text-text-secondary">
-            <Loader2 className="w-5 h-5 animate-spin text-accent" strokeWidth={1.8} />
-            <span>{t("screens.postSetup.previewModal.loading")}</span>
-          </div>
+          <LoadingStateCard
+            compact
+            message={t("screens.postSetup.previewModal.loading")}
+            className="border-0 bg-transparent"
+          />
         ) : error ? (
-          <div className="px-4 py-3 rounded-lg bg-status-danger-bg text-status-danger text-[12.5px] flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-            <span className="break-words">{localizeApiError(error)}</span>
-          </div>
+          <AlertBanner variant="danger" animate={false}>
+            {localizeApiError(error, t)}
+          </AlertBanner>
         ) : tabs.length === 0 ? (
           <div className="py-10 text-center text-[13px] text-text-secondary">
             {t("screens.postSetup.previewModal.empty")}
@@ -176,21 +212,23 @@ export function PostSetupPreviewModal({
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <FluentSegmentedControl<PreviewTabId>
-                value={currentTab?.value ?? tabs[0].value}
-                onChange={setActiveTab}
-                variant="accent"
-                size="sm"
-                options={tabs.map((tb) => ({
-                  value: tb.value,
-                  label: tb.label,
-                }))}
-              />
+              <div className="min-w-0 flex-1 overflow-x-auto pb-0.5">
+                <FluentSegmentedControl<PreviewTabId>
+                  value={currentTab?.value ?? tabs[0].value}
+                  onChange={handleTabChange}
+                  variant="accent"
+                  size="sm"
+                  options={tabs.map((tb) => ({
+                    value: tb.value,
+                    label: tb.label,
+                  }))}
+                />
+              </div>
               {currentTab && (
                 <button
                   type="button"
                   onClick={() => void handleCopy()}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] shrink-0"
                 >
                   {copied ? (
                     <Check
@@ -218,14 +256,10 @@ export function PostSetupPreviewModal({
         )}
       </div>
 
-      <div className="px-5 py-3 border-t border-border-subtle bg-canvas flex justify-end">
-        <button
-          type="button"
-          onClick={requestClose}
-          className="px-3.5 py-1.5 rounded-md text-[12.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
-        >
+      <div className="px-5 py-3 border-t border-border-subtle bg-sidebar flex justify-end">
+        <FluentButton variant="secondary" size="sm" onClick={requestClose}>
           {t("screens.postSetup.previewModal.close")}
-        </button>
+        </FluentButton>
       </div>
     </FluentModal>
   );

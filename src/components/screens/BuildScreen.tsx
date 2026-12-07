@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -17,11 +17,12 @@ import {
   SlidersHorizontal,
   Terminal,
   Upload,
-  X,
   XCircle,
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
 import { FluentReveal, FluentSegmentedControl } from "../FluentMotion";
+import { AlertBanner } from "../ui/AlertBanner";
+import { FluentButton } from "../ui/FluentButton";
 import { MissingPresetPathsCard } from "./build/MissingPresetPathsCard";
 import { BuildSummaryCard, type BuildSummaryRow } from "./build/BuildSummaryCard";
 import { BuildProgressCard, type DiagStatus } from "./build/BuildProgressCard";
@@ -63,6 +64,7 @@ interface BuildScreenProps {
   onNavigate: (section: SectionId) => void;
   isBuilding: boolean;
   isBusy?: boolean;
+  recovering?: boolean;
   cancellingBuild?: boolean;
   cancelError?: BackendErrorValue | null;
   buildStartedAt?: number | null;
@@ -95,6 +97,7 @@ export function BuildScreen({
   onNavigate,
   isBuilding,
   isBusy = false,
+  recovering = false,
   cancellingBuild = false,
   cancelError = null,
   buildStartedAt = null,
@@ -147,8 +150,11 @@ export function BuildScreen({
   }, [output.autounattendPath]);
 
   const canBuildIso = inspection?.sourceKind === "iso";
+  const formDisabled =
+    isBuilding || isBusy || recovering || cancellingBuild || presetLoading;
 
   const handleBrowseOutput = async () => {
+    if (formDisabled) return;
     const ext =
       output.target === "iso"
         ? "iso"
@@ -171,6 +177,7 @@ export function BuildScreen({
   };
 
   const handleBrowseAutounattend = async () => {
+    if (formDisabled) return;
     try {
       const selected = await open({
         multiple: false,
@@ -205,183 +212,221 @@ export function BuildScreen({
     }
   };
 
-  const appsSummary =
-    appsQueue.removeFamilies.length > 0 || appsQueue.addPackages.length > 0
-      ? t("screens.build.summaryAppsCount", {
-          remove: appsQueue.removeFamilies.length,
-          add: appsQueue.addPackages.length,
-        })
-      : t("screens.build.noQueuedItems");
+  const summaryRows = useMemo<BuildSummaryRow[]>(() => {
+    const appsSummary =
+      appsQueue.removeFamilies.length > 0 || appsQueue.addPackages.length > 0
+        ? t("screens.build.summaryAppsCount", {
+            remove: appsQueue.removeFamilies.length,
+            add: appsQueue.addPackages.length,
+          })
+        : t("screens.build.noQueuedItems");
 
-  const featEnableTotal =
-    featuresQueue.enableFeatures.length + featuresQueue.addCapabilities.length;
-  const featDisableTotal =
-    featuresQueue.disableFeatures.length + featuresQueue.removeCapabilities.length;
-  const featuresSummary =
-    featEnableTotal > 0 || featDisableTotal > 0
-      ? t("screens.build.summaryFeaturesCount", {
-          enable: featEnableTotal,
-          disable: featDisableTotal,
-        })
-      : t("screens.build.noQueuedItems");
+    const featEnableTotal =
+      featuresQueue.enableFeatures.length + featuresQueue.addCapabilities.length;
+    const featDisableTotal =
+      featuresQueue.disableFeatures.length +
+      featuresQueue.removeCapabilities.length;
+    const featuresSummary =
+      featEnableTotal > 0 || featDisableTotal > 0
+        ? t("screens.build.summaryFeaturesCount", {
+            enable: featEnableTotal,
+            disable: featDisableTotal,
+          })
+        : t("screens.build.noQueuedItems");
 
-  const totalUpdatePkgs = updatesQueue.items.reduce(
-    (sum, item) => sum + item.packageCount,
-    0
-  );
-  const updatesSummary =
-    updatesQueue.items.length > 0
-      ? [
-          t("screens.build.summaryUpdatesCount", {
-            count: updatesQueue.items.length,
-            pkgs: totalUpdatePkgs,
-          }),
-          updatesQueue.runComponentCleanup
-            ? t("screens.build.summaryUpdatesCleanup")
-            : null,
-        ]
-          .filter(Boolean)
-          .join(" • ")
-      : updatesQueue.runComponentCleanup
-      ? t("screens.build.summaryUpdatesCleanup")
-      : t("screens.build.noQueuedItems");
+    const totalUpdatePkgs = updatesQueue.items.reduce(
+      (sum, item) => sum + item.packageCount,
+      0
+    );
+    const updatesSummary =
+      updatesQueue.items.length > 0
+        ? [
+            t("screens.build.summaryUpdatesCount", {
+              count: updatesQueue.items.length,
+              pkgs: totalUpdatePkgs,
+            }),
+            updatesQueue.runComponentCleanup
+              ? t("screens.build.summaryUpdatesCleanup")
+              : null,
+          ]
+            .filter(Boolean)
+            .join(" • ")
+        : updatesQueue.runComponentCleanup
+        ? t("screens.build.summaryUpdatesCleanup")
+        : t("screens.build.noQueuedItems");
 
-  const totalDriverInfs = driversQueue.items.reduce(
-    (sum, item) => sum + item.infCount,
-    0
-  );
-  const removedDriversCount = driversQueue.removePublishedNames.length;
-  const hasBootWimDrivers = driversQueue.items.some(
-    (d) => d.injectToBootWim && output.target === "iso"
-  );
-  const driversSummary =
-    driversQueue.items.length > 0 || removedDriversCount > 0
-      ? [
-          driversQueue.items.length > 0
-            ? t("screens.build.summaryDriversCount", {
-                count: driversQueue.items.length,
-                infs: totalDriverInfs,
-              })
-            : null,
-          removedDriversCount > 0
-            ? t("screens.build.summaryDriversRemoved", {
-                count: removedDriversCount,
-              })
-            : null,
-          hasBootWimDrivers ? t("screens.build.summaryDriversBootBadge") : null,
-        ]
-          .filter(Boolean)
-          .join(" • ")
-      : t("screens.build.noQueuedItems");
+    const totalDriverInfs = driversQueue.items.reduce(
+      (sum, item) => sum + item.infCount,
+      0
+    );
+    const removedDriversCount = driversQueue.removePublishedNames.length;
+    const hasBootWimDrivers = driversQueue.items.some(
+      (d) => d.injectToBootWim && output.target === "iso"
+    );
+    const driversSummary =
+      driversQueue.items.length > 0 || removedDriversCount > 0
+        ? [
+            driversQueue.items.length > 0
+              ? t("screens.build.summaryDriversCount", {
+                  count: driversQueue.items.length,
+                  infs: totalDriverInfs,
+                })
+              : null,
+            removedDriversCount > 0
+              ? t("screens.build.summaryDriversRemoved", {
+                  count: removedDriversCount,
+                })
+              : null,
+            hasBootWimDrivers ? t("screens.build.summaryDriversBootBadge") : null,
+          ]
+            .filter(Boolean)
+            .join(" • ")
+        : t("screens.build.noQueuedItems");
 
-  const summaryRows: BuildSummaryRow[] = [
-    {
-      id: "apps",
-      label: t("screens.build.summaryApps"),
-      icon: LayoutGrid,
-      summary: appsSummary,
-    },
-    {
-      id: "features",
-      label: t("screens.build.summaryFeatures"),
-      icon: SlidersHorizontal,
-      summary: featuresSummary,
-    },
-    {
-      id: "services",
-      label: t("screens.build.summaryServices"),
-      icon: Cog,
-      summary: (() => {
-        const total = servicesQueue.changes.length;
-        if (total === 0) return t("screens.build.noQueuedItems");
-        const disabledCount = servicesQueue.changes.filter(
-          (c) => c.startType === "disabled"
-        ).length;
-        const base = t("screens.build.summaryServicesCount", { count: total });
-        return disabledCount > 0
+    const servicesTotal = servicesQueue.changes.length;
+    let servicesSummary: string;
+    if (servicesTotal === 0) {
+      servicesSummary = t("screens.build.noQueuedItems");
+    } else {
+      const disabledCount = servicesQueue.changes.filter(
+        (c) => c.startType === "disabled"
+      ).length;
+      const base = t("screens.build.summaryServicesCount", {
+        count: servicesTotal,
+      });
+      servicesSummary =
+        disabledCount > 0
           ? `${base} • ${t("screens.build.summaryServicesDisabled", {
               count: disabledCount,
             })}`
           : base;
-      })(),
-    },
-    {
-      id: "updates",
-      label: t("screens.build.summaryUpdates"),
-      icon: RefreshCw,
-      summary: updatesSummary,
-    },
-    {
-      id: "drivers",
-      label: t("screens.build.summaryDrivers"),
-      icon: Cpu,
-      summary: driversSummary,
-    },
-    {
-      id: "registry",
-      label: t("screens.build.summaryRegistry"),
-      icon: FileCode2,
-      summary: (() => {
-        const enabledRegs = registryQueue.regFiles.filter((r) => r.enabled);
-        if (enabledRegs.length === 0) return t("screens.build.noQueuedItems");
-        const set = enabledRegs.reduce((s, r) => s + r.preview.totalSet, 0);
-        const del = enabledRegs.reduce((s, r) => s + r.preview.totalDelete, 0);
-        const hasErr = enabledRegs.some((r) => !r.preview.valid);
-        const base = t("screens.build.summaryRegistryCount", {
-          count: enabledRegs.length,
-          set,
-          del,
-        });
-        return hasErr
-          ? `${base} • ${t("screens.build.summaryRegistryErrors")}`
-          : base;
-      })(),
-    },
-    {
-      id: "files",
-      label: t("screens.build.summaryFiles"),
-      icon: FolderPlus,
-      summary: (() => {
-        const activeFiles = filesQueue.items.filter(
-          (f) => f.target !== "isoRoot" || output.target === "iso"
-        );
-        if (activeFiles.length === 0) return t("screens.build.noQueuedItems");
-        const hasIsoFiles = activeFiles.some((f) => f.target === "isoRoot");
-        const base = t("screens.build.summaryFilesCount", {
-          count: activeFiles.length,
-        });
-        return hasIsoFiles
-          ? `${base} ${t("screens.build.summaryFilesIsoBadge")}`
-          : base;
-      })(),
-    },
-    {
-      id: "postSetup",
-      label: t("screens.build.summaryPostSetup"),
-      icon: Terminal,
-      summary: (() => {
-        const enabled = postSetupQueue.items.filter((i) => i.enabled);
-        if (enabled.length === 0) return t("screens.build.noQueuedItems");
-        const before = enabled.filter((i) => i.phase === "beforeLogon").length;
-        const first = enabled.filter((i) => i.phase === "firstLogon").length;
-        const winget = enabled.filter((i) => i.kind === "winget").length;
-        return [
-          t("screens.build.summaryPostSetupCount", {
-            count: enabled.length,
-            before,
-            first,
-          }),
-          winget > 0
-            ? t("screens.build.summaryPostSetupWinget", { count: winget })
-            : null,
-        ]
-          .filter(Boolean)
-          .join(" • ");
-      })(),
-    },
-  ];
+    }
+
+    const enabledRegs = registryQueue.regFiles.filter((r) => r.enabled);
+    let registrySummary: string;
+    if (enabledRegs.length === 0) {
+      registrySummary = t("screens.build.noQueuedItems");
+    } else {
+      const set = enabledRegs.reduce((s, r) => s + r.preview.totalSet, 0);
+      const del = enabledRegs.reduce((s, r) => s + r.preview.totalDelete, 0);
+      const hasErr = enabledRegs.some((r) => !r.preview.valid);
+      const base = t("screens.build.summaryRegistryCount", {
+        count: enabledRegs.length,
+        set,
+        del,
+      });
+      registrySummary = hasErr
+        ? `${base} • ${t("screens.build.summaryRegistryErrors")}`
+        : base;
+    }
+
+    const activeFiles = filesQueue.items.filter(
+      (f) => f.target !== "isoRoot" || output.target === "iso"
+    );
+    let filesSummary: string;
+    if (activeFiles.length === 0) {
+      filesSummary = t("screens.build.noQueuedItems");
+    } else {
+      const hasIsoFiles = activeFiles.some((f) => f.target === "isoRoot");
+      const base = t("screens.build.summaryFilesCount", {
+        count: activeFiles.length,
+      });
+      filesSummary = hasIsoFiles
+        ? `${base} ${t("screens.build.summaryFilesIsoBadge")}`
+        : base;
+    }
+
+    const enabledPostSetup = postSetupQueue.items.filter((i) => i.enabled);
+    let postSetupSummary: string;
+    if (enabledPostSetup.length === 0) {
+      postSetupSummary = t("screens.build.noQueuedItems");
+    } else {
+      const before = enabledPostSetup.filter(
+        (i) => i.phase === "beforeLogon"
+      ).length;
+      const first = enabledPostSetup.filter(
+        (i) => i.phase === "firstLogon"
+      ).length;
+      const winget = enabledPostSetup.filter((i) => i.kind === "winget").length;
+      postSetupSummary = [
+        t("screens.build.summaryPostSetupCount", {
+          count: enabledPostSetup.length,
+          before,
+          first,
+        }),
+        winget > 0
+          ? t("screens.build.summaryPostSetupWinget", { count: winget })
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" • ");
+    }
+
+    return [
+      {
+        id: "apps",
+        label: t("screens.build.summaryApps"),
+        icon: LayoutGrid,
+        summary: appsSummary,
+      },
+      {
+        id: "features",
+        label: t("screens.build.summaryFeatures"),
+        icon: SlidersHorizontal,
+        summary: featuresSummary,
+      },
+      {
+        id: "services",
+        label: t("screens.build.summaryServices"),
+        icon: Cog,
+        summary: servicesSummary,
+      },
+      {
+        id: "updates",
+        label: t("screens.build.summaryUpdates"),
+        icon: RefreshCw,
+        summary: updatesSummary,
+      },
+      {
+        id: "drivers",
+        label: t("screens.build.summaryDrivers"),
+        icon: Cpu,
+        summary: driversSummary,
+      },
+      {
+        id: "registry",
+        label: t("screens.build.summaryRegistry"),
+        icon: FileCode2,
+        summary: registrySummary,
+      },
+      {
+        id: "files",
+        label: t("screens.build.summaryFiles"),
+        icon: FolderPlus,
+        summary: filesSummary,
+      },
+      {
+        id: "postSetup",
+        label: t("screens.build.summaryPostSetup"),
+        icon: Terminal,
+        summary: postSetupSummary,
+      },
+    ];
+  }, [
+    appsQueue,
+    driversQueue,
+    featuresQueue,
+    filesQueue,
+    output.target,
+    postSetupQueue,
+    registryQueue,
+    servicesQueue,
+    t,
+    updatesQueue,
+  ]);
 
   const handleTargetChange = (target: "iso" | "image") => {
+    if (formDisabled) return;
     let nextPath = output.outputPath;
     if (nextPath) {
       const ext =
@@ -396,6 +441,7 @@ export function BuildScreen({
   };
 
   const handleFormatChange = (installFormat: InstallOutputFormat) => {
+    if (formDisabled) return;
     let nextPath = output.outputPath;
     if (nextPath && output.target === "image") {
       nextPath = nextPath.replace(/\.(wim|esd)$/i, `.${installFormat}`);
@@ -414,91 +460,75 @@ export function BuildScreen({
         subtitle={t("screens.build.subtitle")}
         actions={
           <>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding || isBusy || presetLoading}
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={Upload}
+              disabled={!hasValidImage || formDisabled}
               onClick={onLoadPreset}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
             >
-              <Upload className="w-3.5 h-3.5" strokeWidth={1.7} />
-              <span>{t("screens.build.loadPreset")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={!hasValidImage || isBuilding || isBusy || presetLoading}
+              {t("screens.build.loadPreset")}
+            </FluentButton>
+            <FluentButton
+              variant="secondary"
+              size="md"
+              icon={Download}
+              disabled={!hasValidImage || formDisabled}
               onClick={onSavePreset}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-[13px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
             >
-              <Download className="w-3.5 h-3.5" strokeWidth={1.7} />
-              <span>{t("screens.build.savePreset")}</span>
-            </button>
+              {t("screens.build.savePreset")}
+            </FluentButton>
           </>
         }
       />
 
       {presetBanner && (
-        <FluentReveal
-          className={`flex items-start justify-between gap-3 px-4 py-2.5 rounded-lg text-[12.5px] ${
+        <AlertBanner
+          variant={
             presetBanner.ok
               ? presetBanner.scanWarnings && presetBanner.scanWarnings.length > 0
-                ? "bg-status-warning-bg text-status-warning"
-                : "bg-status-success-bg text-status-success"
-              : "bg-status-danger-bg text-status-danger"
-          }`}
+                ? "warning"
+                : "success"
+              : "danger"
+          }
+          onDismiss={onDismissPresetBanner}
         >
-          <div className="flex items-start gap-2 min-w-0">
-            {presetBanner.ok &&
-            (!presetBanner.scanWarnings ||
-              presetBanner.scanWarnings.length === 0) ? (
-              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
-            ) : (
-              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
-            )}
-            <div className="min-w-0 space-y-1">
-              <div className="break-all">
-                {presetBanner.ok
-                  ? presetBanner.kind === "saved"
-                    ? t("screens.build.presetSaved", { path: presetBanner.path })
-                    : presetBanner.kind === "loadedWithMissing"
-                    ? t("screens.build.presetLoadedWithMissing", {
-                        path: presetBanner.path,
-                        count: presetBanner.count,
-                      })
-                    : t("screens.build.presetLoaded", { path: presetBanner.path })
-                  : t("screens.build.presetError", {
-                      error: localizeApiError(presetBanner.error, t),
-                    })}
-              </div>
-              {presetBanner.ok &&
-                presetBanner.scanWarnings &&
-                presetBanner.scanWarnings.length > 0 && (
-                  <div className="text-[11.5px] space-y-0.5 pt-0.5">
-                    <div className="font-semibold">
-                      {t("screens.build.presetScanWarnings", {
-                        count: presetBanner.scanWarnings.length,
-                      })}
-                    </div>
-                    <ul className="list-disc pl-4 space-y-0.5">
-                      {presetBanner.scanWarnings.map((w, idx) => (
-                        <li key={`${w.kind}-${w.path}-${idx}`} className="break-all">
-                          <span className="font-mono">{w.path}</span>:{" "}
-                          {localizeApiError(w.error, t)}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
+          <div className="space-y-1">
+            <div className="break-all">
+              {presetBanner.ok
+                ? presetBanner.kind === "saved"
+                  ? t("screens.build.presetSaved", { path: presetBanner.path })
+                  : presetBanner.kind === "loadedWithMissing"
+                  ? t("screens.build.presetLoadedWithMissing", {
+                      path: presetBanner.path,
+                      count: presetBanner.count,
+                    })
+                  : t("screens.build.presetLoaded", { path: presetBanner.path })
+                : t("screens.build.presetError", {
+                    error: localizeApiError(presetBanner.error, t),
+                  })}
             </div>
+            {presetBanner.ok &&
+              presetBanner.scanWarnings &&
+              presetBanner.scanWarnings.length > 0 && (
+                <div className="text-[11.5px] space-y-0.5 pt-0.5">
+                  <div className="font-semibold">
+                    {t("screens.build.presetScanWarnings", {
+                      count: presetBanner.scanWarnings.length,
+                    })}
+                  </div>
+                  <ul className="list-disc pl-4 space-y-0.5">
+                    {presetBanner.scanWarnings.map((w, idx) => (
+                      <li key={`${w.kind}-${w.path}-${idx}`} className="break-all">
+                        <span className="font-mono">{w.path}</span>:{" "}
+                        {localizeApiError(w.error, t)}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
           </div>
-          <button
-            type="button"
-            onClick={onDismissPresetBanner}
-            aria-label={t("logDrawer.close")}
-            className="p-1 rounded hover:bg-subtle transition-colors shrink-0"
-          >
-            <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-          </button>
-        </FluentReveal>
+        </AlertBanner>
       )}
 
       {!hasValidImage ? (
@@ -509,7 +539,7 @@ export function BuildScreen({
         />
       ) : (
         <>
-          {!isBuilding && !isBusy && !presetLoading && missingPresetPaths.length > 0 && (
+          {!formDisabled && missingPresetPaths.length > 0 && (
             <MissingPresetPathsCard
               missingPresetPaths={missingPresetPaths}
               onRelinkMissingPath={onRelinkMissingPath}
@@ -587,12 +617,10 @@ export function BuildScreen({
               )}
 
               {diagStatus && (
-                <FluentReveal
-                  className={`flex items-center justify-between gap-2 px-3.5 py-2 rounded-md text-[12px] ${
-                    diagStatus.ok
-                      ? "bg-status-success-bg text-status-success"
-                      : "bg-status-danger-bg text-status-danger"
-                  }`}
+                <AlertBanner
+                  variant={diagStatus.ok ? "success" : "danger"}
+                  onDismiss={() => setDiagStatus(null)}
+                  className="px-3.5 py-2 text-[12px]"
                 >
                   <span className="break-all">
                     {diagStatus.ok
@@ -600,18 +628,10 @@ export function BuildScreen({
                           path: diagStatus.path,
                         })
                       : t("screens.build.diagnosticsExportError", {
-                          error: localizeApiError(diagStatus.error),
+                          error: localizeApiError(diagStatus.error, t),
                         })}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setDiagStatus(null)}
-                    aria-label={t("logDrawer.close")}
-                    className="p-0.5 rounded hover:bg-subtle transition-colors shrink-0"
-                  >
-                    <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-                  </button>
-                </FluentReveal>
+                </AlertBanner>
               )}
 
               {/* Target container */}
@@ -622,6 +642,7 @@ export function BuildScreen({
                   </label>
                   <FluentSegmentedControl<"iso" | "image">
                     value={output.target}
+                    disabled={formDisabled}
                     onChange={handleTargetChange}
                     variant="surface"
                     size="md"
@@ -652,6 +673,7 @@ export function BuildScreen({
                   </label>
                   <FluentSegmentedControl<InstallOutputFormat>
                     value={output.installFormat}
+                    disabled={formDisabled}
                     onChange={handleFormatChange}
                     variant="surface"
                     size="md"
@@ -672,21 +694,23 @@ export function BuildScreen({
                 <div className="flex items-center gap-2">
                   <input
                     type="text"
+                    disabled={formDisabled}
                     value={output.outputPath}
                     placeholder={t("screens.build.outputPathPlaceholder")}
                     onChange={(e) =>
                       onChangeOutput({ ...output, outputPath: e.target.value })
                     }
-                    className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent"
+                    className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-50"
                   />
-                  <button
-                    type="button"
-                    onClick={handleBrowseOutput}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] shrink-0"
+                  <FluentButton
+                    variant="secondary"
+                    size="sm"
+                    icon={FolderOpen}
+                    disabled={formDisabled}
+                    onClick={() => void handleBrowseOutput()}
                   >
-                    <FolderOpen className="w-3.5 h-3.5" strokeWidth={1.6} />
                     {t("screens.build.browse")}
-                  </button>
+                  </FluentButton>
                 </div>
               </div>
 
@@ -729,6 +753,7 @@ export function BuildScreen({
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
+                        disabled={formDisabled}
                         value={output.autounattendPath ?? ""}
                         placeholder={t("screens.build.autounattendPlaceholder")}
                         onChange={(e) =>
@@ -737,25 +762,27 @@ export function BuildScreen({
                             autounattendPath: e.target.value.trim() ? e.target.value : null,
                           })
                         }
-                        className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent"
+                        className="flex-1 px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-50"
                       />
-                      <button
-                        type="button"
-                        onClick={handleBrowseAutounattend}
-                        className="px-3 py-1.5 rounded-md text-[12.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98] shrink-0"
+                      <FluentButton
+                        variant="secondary"
+                        size="sm"
+                        disabled={formDisabled}
+                        onClick={() => void handleBrowseAutounattend()}
                       >
                         {t("screens.build.browse")}
-                      </button>
+                      </FluentButton>
                       {output.autounattendPath && (
-                        <button
-                          type="button"
+                        <FluentButton
+                          variant="ghost"
+                          size="sm"
+                          disabled={formDisabled}
                           onClick={() =>
                             onChangeOutput({ ...output, autounattendPath: null })
                           }
-                          className="px-2.5 py-1.5 rounded-md text-[12px] text-text-secondary hover:text-text-primary hover:bg-subtle transition-all duration-150 active:scale-[0.98]"
                         >
                           {t("common.clear")}
-                        </button>
+                        </FluentButton>
                       )}
                     </div>
                   </div>
@@ -768,11 +795,12 @@ export function BuildScreen({
                       <input
                         type="text"
                         maxLength={32}
+                        disabled={formDisabled}
                         value={output.volumeLabel}
                         onChange={(e) =>
                           onChangeOutput({ ...output, volumeLabel: e.target.value })
                         }
-                        className="w-full px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent"
+                        className="w-full px-3 py-1.5 rounded-md bg-canvas border border-border-subtle text-[12.5px] font-mono text-text-primary transition-colors duration-150 focus:outline-none focus:border-accent disabled:opacity-50"
                       />
                     </div>
 
@@ -780,22 +808,24 @@ export function BuildScreen({
                       <label className="flex items-center gap-2 text-[12.5px] text-text-primary cursor-pointer">
                         <input
                           type="checkbox"
+                          disabled={formDisabled}
                           checked={output.uefiNoPrompt}
                           onChange={(e) =>
                             onChangeOutput({ ...output, uefiNoPrompt: e.target.checked })
                           }
-                          className="rounded border-border-subtle accent-accent"
+                          className="rounded border-border-subtle accent-accent disabled:opacity-50"
                         />
                         <span>{t("screens.build.uefiNoPrompt")}</span>
                       </label>
                       <label className="flex items-center gap-2 text-[12.5px] text-text-primary cursor-pointer">
                         <input
                           type="checkbox"
+                          disabled={formDisabled}
                           checked={output.addGenericEiCfg}
                           onChange={(e) =>
                             onChangeOutput({ ...output, addGenericEiCfg: e.target.checked })
                           }
-                          className="rounded border-border-subtle accent-accent"
+                          className="rounded border-border-subtle accent-accent disabled:opacity-50"
                         />
                         <span>{t("screens.build.addGenericEiCfg")}</span>
                       </label>
@@ -809,6 +839,7 @@ export function BuildScreen({
                 <label className="flex items-center gap-2 text-[12.5px] text-text-primary cursor-pointer">
                   <input
                     type="checkbox"
+                    disabled={formDisabled}
                     checked={updatesQueue.runComponentCleanup}
                     onChange={(e) =>
                       onChangeUpdatesQueue({
@@ -819,7 +850,7 @@ export function BuildScreen({
                           : false,
                       })
                     }
-                    className="rounded border-border-subtle accent-accent"
+                    className="rounded border-border-subtle accent-accent disabled:opacity-50"
                   />
                   <span>{t("screens.build.cleanupLabel")}</span>
                 </label>
@@ -829,6 +860,7 @@ export function BuildScreen({
                     <label className="flex items-center gap-2 text-[12px] text-text-secondary cursor-pointer">
                       <input
                         type="checkbox"
+                        disabled={formDisabled}
                         checked={updatesQueue.cleanupResetBase}
                         onChange={(e) =>
                           onChangeUpdatesQueue({
@@ -836,7 +868,7 @@ export function BuildScreen({
                             cleanupResetBase: e.target.checked,
                           })
                         }
-                        className="rounded border-border-subtle accent-accent"
+                        className="rounded border-border-subtle accent-accent disabled:opacity-50"
                       />
                       <span>{t("screens.build.cleanupResetBaseLabel")}</span>
                     </label>

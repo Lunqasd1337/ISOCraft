@@ -1,4 +1,7 @@
 import {
+  memo,
+  useCallback,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -15,20 +18,95 @@ import {
   FileCode2,
   Plus,
   Trash2,
-  X,
   XCircle,
 } from "lucide-react";
 import { EmptyStateCard, ScreenHeader } from "./ScreenShell";
-import { FluentReveal } from "../FluentMotion";
+import { FluentReveal, useScreenActive } from "../FluentMotion";
+import { AlertBanner } from "../ui/AlertBanner";
+import { FluentButton } from "../ui/FluentButton";
+import { useVariableVirtualList } from "../../hooks/useVariableVirtualList";
 import { prefersReducedMotion } from "../../utils/motion";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
+import { getBaseName } from "../../utils/destinationValidation";
 import type {
   BackendErrorValue,
   RegFilePreview,
   RegOperationKind,
+  RegPreviewOperation,
   RegQueueItem,
   RegistryQueueState,
 } from "../../types/studio";
+
+function opBadgeClass(kind: RegOperationKind): string {
+  if (kind === "delete_key" || kind === "delete_value") {
+    return "bg-status-danger-bg text-status-danger";
+  }
+  if (kind === "set_value") {
+    return "bg-status-success-bg text-status-success";
+  }
+  return "bg-subtle text-text-secondary";
+}
+
+interface RegOperationRowProps {
+  op: RegPreviewOperation;
+  opLabelText: string;
+  defaultValueText: string;
+  rootKeyText: string;
+  showTopBorder: boolean;
+  measureRef: (el: HTMLElement | null) => void;
+}
+
+const RegOperationRow = memo(function RegOperationRow({
+  op,
+  opLabelText,
+  defaultValueText,
+  rootKeyText,
+  showTopBorder,
+  measureRef,
+}: RegOperationRowProps) {
+  const valLabel =
+    op.valueName === null
+      ? ""
+      : op.valueName === ""
+      ? defaultValueText
+      : op.valueName;
+
+  return (
+    <div
+      ref={measureRef}
+      className={`grid grid-cols-12 gap-2 px-3 py-2 text-[11.5px] items-start hover:bg-subtle ${
+        showTopBorder ? "border-t border-border-subtle" : ""
+      }`}
+    >
+      <div className="col-span-2">
+        <span
+          className={`inline-block px-1.5 py-0.5 rounded text-[10.5px] font-medium ${opBadgeClass(
+            op.kind
+          )}`}
+        >
+          {opLabelText}
+        </span>
+      </div>
+      <div className="col-span-3 font-mono text-text-secondary break-all">
+        {op.hiveDisplay}
+      </div>
+      <div className="col-span-4 font-mono text-text-primary break-all">
+        <div>{op.targetPath || rootKeyText}</div>
+        {valLabel && <div className="text-text-secondary">{valLabel}</div>}
+      </div>
+      <div className="col-span-3 font-mono text-text-secondary break-all">
+        {op.valueType && (
+          <span className="text-[10.5px] opacity-80 block">
+            {op.valueType}
+          </span>
+        )}
+        {op.valuePreview && (
+          <span className="text-text-primary">{op.valuePreview}</span>
+        )}
+      </div>
+    </div>
+  );
+});
 
 interface RegistryScreenProps {
   hasValidImage: boolean;
@@ -44,14 +122,27 @@ export function RegistryScreen({
   onChangeRegistryQueue,
 }: RegistryScreenProps) {
   const { t } = useTranslation();
+  const screenActive = useScreenActive();
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  const [scanError, setScanError] = useState<BackendErrorValue | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanErrors, setScanErrors] = useState<
+    { path: string; error: BackendErrorValue }[]
+  >([]);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevTopsRef = useRef<Map<string, number>>(new Map());
+  const operationsScrollRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleAddRegFiles = async () => {
-    if (isBuilding) return;
-    setScanError(null);
+    if (isBuilding || scanning) return;
+    setScanErrors([]);
     let selected: string | string[] | null = null;
     try {
       selected = await open({
@@ -59,41 +150,57 @@ export function RegistryScreen({
         filters: [{ name: t("dialogs.registryFiles"), extensions: ["reg"] }],
       });
     } catch (err) {
-      setScanError(toBackendError(err));
+      if (mountedRef.current) {
+        setScanErrors([{ path: "", error: toBackendError(err) }]);
+      }
       return;
     }
-    if (!Array.isArray(selected) || selected.length === 0) return;
-
-    const added: RegQueueItem[] = [];
-    for (const p of selected) {
-      try {
-        const preview = await invoke<RegFilePreview>("preview_reg_file", {
-          path: p,
-        });
-        added.push({
-          path: p,
-          enabled: true,
-          missingFile: false,
-          preview,
-        });
-      } catch (err) {
-        setScanError(toBackendError(err));
-      }
+    if (!mountedRef.current || !Array.isArray(selected) || selected.length === 0) {
+      return;
     }
 
-    if (added.length > 0) {
-      onChangeRegistryQueue((prev) => {
-        const existing = new Map(
-          prev.regFiles.map((item) => [item.path.toLowerCase(), item])
-        );
-        for (const item of added) {
-          existing.set(item.path.toLowerCase(), item);
+    setScanning(true);
+    const added: RegQueueItem[] = [];
+    const errors: { path: string; error: BackendErrorValue }[] = [];
+
+    try {
+      for (const p of selected) {
+        try {
+          const preview = await invoke<RegFilePreview>("preview_reg_file", {
+            path: p,
+          });
+          added.push({
+            path: p,
+            enabled: true,
+            missingFile: false,
+            preview,
+          });
+        } catch (err) {
+          errors.push({ path: p, error: toBackendError(err) });
         }
-        return {
-          regFiles: Array.from(existing.values()),
-        };
-      });
-      setSelectedPath(added[added.length - 1].path);
+      }
+      if (!mountedRef.current) return;
+      if (errors.length > 0) {
+        setScanErrors(errors);
+      }
+      if (added.length > 0) {
+        onChangeRegistryQueue((prev) => {
+          const existing = new Map(
+            prev.regFiles.map((item) => [item.path.toLowerCase(), item])
+          );
+          for (const item of added) {
+            existing.set(item.path.toLowerCase(), item);
+          }
+          return {
+            regFiles: Array.from(existing.values()),
+          };
+        });
+        setSelectedPath(added[added.length - 1].path);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setScanning(false);
+      }
     }
   };
 
@@ -123,7 +230,10 @@ export function RegistryScreen({
     if (moved.length === 0) return;
     moved[0].getBoundingClientRect();
 
-    const cleanups: Array<{ el: HTMLDivElement; onEnd: (ev: TransitionEvent) => void }> = [];
+    const cleanups: Array<{
+      el: HTMLDivElement;
+      onEnd: (ev: TransitionEvent) => void;
+    }> = [];
     for (const el of moved) {
       el.style.transition = "transform 200ms cubic-bezier(0.22, 1, 0.36, 1)";
       el.style.transform = "translate3d(0, 0, 0)";
@@ -193,28 +303,53 @@ export function RegistryScreen({
     registryQueue.regFiles[0] ??
     null;
 
-  const opLabel = (kind: RegOperationKind) => {
-    switch (kind) {
-      case "create_key":
-        return t("screens.registry.opCreateKey");
-      case "delete_key":
-        return t("screens.registry.opDeleteKey");
-      case "set_value":
-        return t("screens.registry.opSetValue");
-      case "delete_value":
-        return t("screens.registry.opDeleteValue");
-    }
-  };
+  const operations = activeItem?.preview.operations ?? [];
 
-  const opBadgeClass = (kind: RegOperationKind) => {
-    if (kind === "delete_key" || kind === "delete_value") {
-      return "bg-status-danger-bg text-status-danger";
+  useEffect(() => {
+    if (operationsScrollRef.current) {
+      operationsScrollRef.current.scrollTop = 0;
     }
-    if (kind === "set_value") {
-      return "bg-status-success-bg text-status-success";
-    }
-    return "bg-subtle text-text-secondary";
-  };
+  }, [activeItem?.path]);
+
+  const {
+    listRef: opsListRef,
+    startIndex: opsStartIndex,
+    endIndex: opsEndIndex,
+    topSpacerHeight: opsTopSpacer,
+    bottomSpacerHeight: opsBottomSpacer,
+    measureElement: measureOpElement,
+  } = useVariableVirtualList({
+    count: operations.length,
+    estimateSize: 44,
+    overscan: 10,
+    threshold: 40,
+    scrollContainerRef: operationsScrollRef,
+    enabled: screenActive && operations.length > 0,
+    getItemKey: (idx) => {
+      const op = operations[idx];
+      return `${activeItem?.path ?? ""}:${op?.line ?? idx}:${idx}`;
+    },
+  });
+
+  const opLabel = useCallback(
+    (kind: RegOperationKind) => {
+      switch (kind) {
+        case "create_key":
+          return t("screens.registry.opCreateKey");
+        case "delete_key":
+          return t("screens.registry.opDeleteKey");
+        case "set_value":
+          return t("screens.registry.opSetValue");
+        case "delete_value":
+          return t("screens.registry.opDeleteValue");
+      }
+    },
+    [t]
+  );
+
+  const visibleOperations = operations.slice(opsStartIndex, opsEndIndex);
+  const defaultValueText = t("screens.registry.defaultValueName");
+  const rootKeyText = t("screens.registry.rootKey");
 
   return (
     <div className="space-y-4">
@@ -222,15 +357,16 @@ export function RegistryScreen({
         title={t("screens.registry.title")}
         subtitle={t("screens.registry.subtitle")}
         actions={
-          <button
-            type="button"
-            disabled={!hasValidImage || isBuilding}
-            onClick={handleAddRegFiles}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100"
+          <FluentButton
+            variant="primary"
+            size="md"
+            icon={Plus}
+            loading={scanning}
+            disabled={!hasValidImage || isBuilding || scanning}
+            onClick={() => void handleAddRegFiles()}
           >
-            <Plus className="w-4 h-4" strokeWidth={1.7} />
-            <span>{t("screens.registry.addBtn")}</span>
-          </button>
+            {t("screens.registry.addBtn")}
+          </FluentButton>
         }
       />
 
@@ -242,24 +378,33 @@ export function RegistryScreen({
         />
       ) : (
         <>
-          {scanError && (
-            <FluentReveal className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-lg bg-status-danger-bg text-status-danger text-[12.5px]">
-              <div className="flex items-center gap-2 min-w-0">
-                <AlertTriangle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                <span className="break-words">
-                  {t("screens.registry.scanError", {
-                    error: localizeApiError(scanError),
-                  })}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setScanError(null)}
-                className="p-1 rounded hover:bg-subtle transition-colors shrink-0"
-              >
-                <X className="w-3.5 h-3.5" strokeWidth={1.7} />
-              </button>
-            </FluentReveal>
+          {scanErrors.length > 0 && (
+            <AlertBanner
+              variant="danger"
+              onDismiss={() => setScanErrors([])}
+            >
+              {scanErrors.length === 1 ? (
+                t("screens.registry.scanError", {
+                  error: localizeApiError(scanErrors[0].error, t),
+                })
+              ) : (
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {scanErrors.map((item, idx) => (
+                    <li key={`${item.path}-${idx}`}>
+                      {item.path ? (
+                        <>
+                          <span className="font-mono">
+                            {getBaseName(item.path) || item.path}
+                          </span>
+                          {": "}
+                        </>
+                      ) : null}
+                      {localizeApiError(item.error, t)}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </AlertBanner>
           )}
 
           {registryQueue.regFiles.length === 0 ? (
@@ -268,14 +413,16 @@ export function RegistryScreen({
               title={t("screens.registry.emptyTitle")}
               description={t("screens.registry.emptyDesc")}
               action={
-                <button
-                  type="button"
-                  onClick={handleAddRegFiles}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md text-[13px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98]"
+                <FluentButton
+                  variant="primary"
+                  size="md"
+                  icon={Plus}
+                  loading={scanning}
+                  disabled={isBuilding || scanning}
+                  onClick={() => void handleAddRegFiles()}
                 >
-                  <Plus className="w-4 h-4" strokeWidth={1.7} />
-                  <span>{t("screens.registry.addBtn")}</span>
-                </button>
+                  {t("screens.registry.addBtn")}
+                </FluentButton>
               }
             />
           ) : (
@@ -283,7 +430,7 @@ export function RegistryScreen({
               {/* Queue list */}
               <div className="bg-surface border border-border-subtle rounded-lg divide-y divide-border-subtle overflow-hidden">
                 {registryQueue.regFiles.map((item, idx) => {
-                  const baseName = item.path.split(/[\\/]/).pop() || item.path;
+                  const baseName = getBaseName(item.path) || item.path;
                   const isSelected = activeItem?.path === item.path;
 
                   return (
@@ -327,7 +474,10 @@ export function RegistryScreen({
                             )}
                             {item.preview.warnings.length > 0 && (
                               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium bg-status-warning-bg text-status-warning shrink-0">
-                                <AlertTriangle className="w-3 h-3" strokeWidth={1.75} />
+                                <AlertTriangle
+                                  className="w-3 h-3"
+                                  strokeWidth={1.75}
+                                />
                                 {t("screens.registry.warningsBadge", {
                                   count: item.preview.warnings.length,
                                 })}
@@ -367,7 +517,10 @@ export function RegistryScreen({
                         </button>
                         <button
                           type="button"
-                          disabled={isBuilding || idx === registryQueue.regFiles.length - 1}
+                          disabled={
+                            isBuilding ||
+                            idx === registryQueue.regFiles.length - 1
+                          }
                           onClick={() => moveItem(idx, 1)}
                           title={t("screens.registry.moveDown")}
                           className="p-1.5 rounded hover:bg-canvas text-text-secondary hover:text-text-primary transition-all duration-150 active:scale-[0.94] disabled:opacity-35 disabled:cursor-not-allowed disabled:active:scale-100"
@@ -399,7 +552,7 @@ export function RegistryScreen({
                     <div className="text-[13.5px] font-semibold text-text-primary">
                       {t("screens.registry.previewTitle")} —{" "}
                       <span className="font-mono text-[12.5px] font-normal text-text-secondary">
-                        {activeItem.path.split(/[\\/]/).pop()}
+                        {getBaseName(activeItem.path)}
                       </span>
                     </div>
                     <span className="text-[12px] font-mono text-text-secondary">
@@ -411,10 +564,14 @@ export function RegistryScreen({
                   </div>
 
                   <div className="p-4 space-y-3">
-                    {(activeItem.missingFile || activeItem.preview.errors.length > 0) && (
+                    {(activeItem.missingFile ||
+                      activeItem.preview.errors.length > 0) && (
                       <div className="rounded-md bg-status-danger-bg text-status-danger p-3 space-y-1 text-[12px]">
                         <div className="font-semibold flex items-center gap-1.5">
-                          <XCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} />
+                          <XCircle
+                            className="w-4 h-4 shrink-0"
+                            strokeWidth={1.75}
+                          />
                           {t("screens.registry.errorsTitle")}
                         </div>
                         <ul className="list-disc pl-5 space-y-0.5 font-mono">
@@ -422,7 +579,7 @@ export function RegistryScreen({
                             <li>{t("screens.registry.fileNotFound")}</li>
                           )}
                           {activeItem.preview.errors.map((err, i) => (
-                            <li key={i}>{localizeApiError(err)}</li>
+                            <li key={i}>{localizeApiError(err, t)}</li>
                           ))}
                         </ul>
                       </div>
@@ -439,72 +596,67 @@ export function RegistryScreen({
                         </div>
                         <ul className="list-disc pl-5 space-y-0.5 font-mono">
                           {activeItem.preview.warnings.map((w, i) => (
-                            <li key={i}>{localizeApiError(w)}</li>
+                            <li key={i}>{localizeApiError(w, t)}</li>
                           ))}
                         </ul>
                       </div>
                     )}
 
-                    {activeItem.preview.operations.length === 0 ? (
+                    {operations.length === 0 ? (
                       <div className="text-[12.5px] text-text-secondary py-4 text-center">
                         {t("screens.registry.previewEmptyOps")}
                       </div>
                     ) : (
-                      <div className="max-h-[320px] overflow-y-auto border border-border-subtle rounded-md divide-y divide-border-subtle">
-                        <div className="grid grid-cols-12 gap-2 px-3 py-1.5 bg-sidebar text-[11px] font-semibold text-text-secondary sticky top-0 border-b border-border-subtle">
-                          <div className="col-span-2">{t("screens.registry.colOp")}</div>
-                          <div className="col-span-3">{t("screens.registry.colHive")}</div>
-                          <div className="col-span-4">{t("screens.registry.colPath")}</div>
-                          <div className="col-span-3">{t("screens.registry.colValue")}</div>
+                      <div
+                        ref={operationsScrollRef}
+                        className="max-h-[320px] overflow-y-auto border border-border-subtle rounded-md"
+                      >
+                        <div className="grid grid-cols-12 gap-2 px-3 py-1.5 bg-sidebar text-[11px] font-semibold text-text-secondary sticky top-0 z-10 border-b border-border-subtle">
+                          <div className="col-span-2">
+                            {t("screens.registry.colOp")}
+                          </div>
+                          <div className="col-span-3">
+                            {t("screens.registry.colHive")}
+                          </div>
+                          <div className="col-span-4">
+                            {t("screens.registry.colPath")}
+                          </div>
+                          <div className="col-span-3">
+                            {t("screens.registry.colValue")}
+                          </div>
                         </div>
-                        {activeItem.preview.operations.map((op, i) => {
-                          const valLabel =
-                            op.valueName === null
-                              ? ""
-                              : op.valueName === ""
-                              ? t("screens.registry.defaultValueName")
-                              : op.valueName;
-
-                          return (
+                        <div ref={opsListRef}>
+                          {opsTopSpacer > 0 && (
                             <div
-                              key={`${op.line}-${i}`}
-                              className="grid grid-cols-12 gap-2 px-3 py-2 text-[11.5px] items-start hover:bg-subtle"
-                            >
-                              <div className="col-span-2">
-                                <span
-                                  className={`inline-block px-1.5 py-0.5 rounded text-[10.5px] font-medium ${opBadgeClass(
-                                    op.kind
-                                  )}`}
-                                >
-                                  {opLabel(op.kind)}
-                                </span>
-                              </div>
-                              <div className="col-span-3 font-mono text-text-secondary break-all">
-                                {op.hiveDisplay}
-                              </div>
-                              <div className="col-span-4 font-mono text-text-primary break-all">
-                                <div>
-                                  {op.targetPath || t("screens.registry.rootKey")}
-                                </div>
-                                {valLabel && (
-                                  <div className="text-text-secondary">{valLabel}</div>
+                              style={{ height: opsTopSpacer }}
+                              aria-hidden="true"
+                            />
+                          )}
+                          {visibleOperations.map((op, i) => {
+                            const actualIndex = opsStartIndex + i;
+                            const rowKey = `${activeItem.path}:${op.line}:${actualIndex}`;
+                            return (
+                              <RegOperationRow
+                                key={rowKey}
+                                op={op}
+                                opLabelText={opLabel(op.kind)}
+                                defaultValueText={defaultValueText}
+                                rootKeyText={rootKeyText}
+                                showTopBorder={actualIndex > 0}
+                                measureRef={measureOpElement(
+                                  actualIndex,
+                                  rowKey
                                 )}
-                              </div>
-                              <div className="col-span-3 font-mono text-text-secondary break-all">
-                                {op.valueType && (
-                                  <span className="text-[10.5px] opacity-80 block">
-                                    {op.valueType}
-                                  </span>
-                                )}
-                                {op.valuePreview && (
-                                  <span className="text-text-primary">
-                                    {op.valuePreview}
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
+                              />
+                            );
+                          })}
+                          {opsBottomSpacer > 0 && (
+                            <div
+                              style={{ height: opsBottomSpacer }}
+                              aria-hidden="true"
+                            />
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>

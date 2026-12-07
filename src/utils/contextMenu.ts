@@ -298,6 +298,14 @@ export interface ClampedMenuPosition {
   originY: "top" | "bottom";
 }
 
+function sanitizeCoord(val: number): number {
+  return Number.isFinite(val) ? val : 0;
+}
+
+function sanitizePositive(val: number): number {
+  return Number.isFinite(val) && val > 0 ? val : 0;
+}
+
 /**
  * Clamps and flips a floating context menu within the viewport bounds.
  */
@@ -310,30 +318,40 @@ export function clampMenuPosition(
   viewportHeight: number,
   margin = 8
 ): ClampedMenuPosition {
-  let left = anchorX;
+  const safeMargin = sanitizePositive(margin);
+  const safeAnchorX = sanitizeCoord(anchorX);
+  const safeAnchorY = sanitizeCoord(anchorY);
+  const safeMenuW = sanitizePositive(menuWidth);
+  const safeMenuH = sanitizePositive(menuHeight);
+  const safeViewportW = sanitizePositive(viewportWidth);
+  const safeViewportH = sanitizePositive(viewportHeight);
+
+  const maxLeft = Math.max(safeMargin, safeViewportW - safeMenuW - safeMargin);
+  let left = safeAnchorX;
   let originX: "left" | "right" = "left";
-  if (anchorX + menuWidth + margin > viewportWidth) {
-    if (anchorX - menuWidth >= margin) {
-      left = anchorX - menuWidth;
+  if (safeAnchorX + safeMenuW + safeMargin > safeViewportW) {
+    if (safeAnchorX - safeMenuW >= safeMargin) {
+      left = Math.min(safeAnchorX - safeMenuW, maxLeft);
       originX = "right";
     } else {
-      left = Math.max(margin, viewportWidth - menuWidth - margin);
+      left = maxLeft;
     }
-  } else if (left < margin) {
-    left = margin;
+  } else if (left < safeMargin) {
+    left = safeMargin;
   }
 
-  let top = anchorY;
+  const maxTop = Math.max(safeMargin, safeViewportH - safeMenuH - safeMargin);
+  let top = safeAnchorY;
   let originY: "top" | "bottom" = "top";
-  if (anchorY + menuHeight + margin > viewportHeight) {
-    if (anchorY - menuHeight >= margin) {
-      top = anchorY - menuHeight;
+  if (safeAnchorY + safeMenuH + safeMargin > safeViewportH) {
+    if (safeAnchorY - safeMenuH >= safeMargin) {
+      top = Math.min(safeAnchorY - safeMenuH, maxTop);
       originY = "bottom";
     } else {
-      top = Math.max(margin, viewportHeight - menuHeight - margin);
+      top = maxTop;
     }
-  } else if (top < margin) {
-    top = margin;
+  } else if (top < safeMargin) {
+    top = safeMargin;
   }
 
   return { left, top, originX, originY };

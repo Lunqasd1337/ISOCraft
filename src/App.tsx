@@ -46,6 +46,7 @@ import {
   ImageSessionProvider,
   useImageSession,
 } from "./contexts/ImageSessionContext";
+import { MainScrollProvider } from "./contexts/MainScrollContext";
 import type { SectionId } from "./types/studio";
 
 const SettingsModal = lazy(() =>
@@ -100,6 +101,7 @@ function AppShell({
     handleAddAppxPackage,
     handleRemoveAddedPackage,
     hasCustomOutputOptions,
+    hasInvalidFileDestinations,
     sidebarBadgesWithBuild,
     totalQueuedCount,
     editionResetCount,
@@ -196,6 +198,15 @@ function AppShell({
     inspection?.isValidWin11ClientX64 && selectedIndex !== null
   );
   const screenBusy = isGlobalBusy;
+  const buildDisabledReason = !hasValidImage
+    ? t("statusBar.disabledNoImage")
+    : isGlobalBusy
+    ? t("statusBar.disabledBusy")
+    : envStatus?.hasDirtyWorkspace
+    ? t("statusBar.disabledDirtyWorkspace")
+    : hasInvalidFileDestinations
+    ? t("statusBar.disabledInvalidFiles")
+    : null;
 
   const renderSection = (section: SectionId) => {
     switch (section) {
@@ -222,6 +233,8 @@ function AppShell({
           <AppsScreen
             catalog={catalog}
             catalogLoading={catalogLoading}
+            catalogError={catalogError}
+            onReloadCatalog={handleReloadCatalog}
             isBuilding={screenBusy}
             appsQueue={appsQueue}
             onToggleRemoveFamily={handleToggleRemoveFamily}
@@ -237,6 +250,8 @@ function AppShell({
             inspection={inspection}
             catalog={catalog}
             catalogLoading={catalogLoading}
+            catalogError={catalogError}
+            onReloadCatalog={handleReloadCatalog}
             isBuilding={screenBusy}
             featuresQueue={featuresQueue}
             onChangeFeaturesQueue={setFeaturesQueue}
@@ -247,6 +262,8 @@ function AppShell({
           <ServicesScreen
             catalog={catalog}
             catalogLoading={catalogLoading}
+            catalogError={catalogError}
+            onReloadCatalog={handleReloadCatalog}
             isBuilding={screenBusy}
             servicesQueue={servicesQueue}
             onChangeServicesQueue={setServicesQueue}
@@ -272,6 +289,8 @@ function AppShell({
             )}
             catalog={catalog}
             catalogLoading={catalogLoading}
+            catalogError={catalogError}
+            onReloadCatalog={handleReloadCatalog}
             workspaceDir={settings.workspaceDir}
             isBuilding={screenBusy}
             driversQueue={driversQueue}
@@ -332,6 +351,7 @@ function AppShell({
             onNavigate={onNavigate}
             isBuilding={isBuilding}
             isBusy={isGlobalBusy}
+            recovering={recovering}
             cancellingBuild={cancellingBuild}
             cancelError={cancelError}
             buildStartedAt={buildStartedAt}
@@ -418,11 +438,13 @@ function AppShell({
               </div>
             )}
 
-            {visitedSections.map((sec) => (
-              <ScreenPanel key={sec} isActive={activeSection === sec}>
-                {renderSection(sec)}
-              </ScreenPanel>
-            ))}
+            <MainScrollProvider value={mainScrollRef}>
+              {visitedSections.map((sec) => (
+                <ScreenPanel key={sec} isActive={activeSection === sec}>
+                  {renderSection(sec)}
+                </ScreenPanel>
+              ))}
+            </MainScrollProvider>
           </div>
         </main>
       </div>
@@ -433,6 +455,8 @@ function AppShell({
       />
 
       <StatusBar
+        activeSection={activeSection}
+        hasValidImage={hasValidImage}
         imageLabel={imageBaseName}
         editionLabel={selectedEdition?.name ?? null}
         queuedCount={totalQueuedCount}
@@ -442,6 +466,7 @@ function AppShell({
         onToggleLog={() => setIsLogOpen((v) => !v)}
         onPrimaryBuildClick={handlePrimaryBuildClick}
         buildDisabled={!canBuild}
+        buildDisabledReason={buildDisabledReason}
         isBuilding={isBuilding}
       />
 

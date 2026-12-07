@@ -18,11 +18,17 @@ export const PROTECTED_ISO_FILES = new Set([
   "efi\\microsoft\\boot\\efisys_noprompt.bin",
   "bootmgr",
   "bootmgr.efi",
+  "efi\\boot\\bootx64.efi",
+  "boot\\bcd",
+  "efi\\microsoft\\boot\\bcd",
 ]);
 
-export function getBaseName(fullPath: string): string {
-  const parts = fullPath.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? fullPath;
+export function getBaseName(fullPath: string | null | undefined): string {
+  if (!fullPath) return "";
+  const trimmed = fullPath.trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? "";
 }
 
 export function defaultDestinationForScan(scan: FileScanResult): string {
@@ -96,17 +102,31 @@ export function validateDestinationClient(
   if (target === "installWim") {
     if (
       norm === "windows\\system32\\config" ||
-      norm.startsWith("windows\\system32\\config\\") ||
-      norm === "users\\default\\ntuser.dat" ||
-      norm.startsWith("users\\default\\ntuser.dat\\")
+      norm.startsWith("windows\\system32\\config\\")
     ) {
       return { errorKey: "invalidDestProtected", cleanDir: stripped };
     }
+    if (norm.startsWith("users\\default\\")) {
+      const after = norm.slice("users\\default\\".length);
+      const firstSeg = after.split("\\")[0] ?? "";
+      if (
+        firstSeg === "ntuser.dat" ||
+        firstSeg.startsWith("ntuser.dat.log") ||
+        firstSeg.endsWith(".blf") ||
+        firstSeg.endsWith(".regtrans-ms")
+      ) {
+        return { errorKey: "invalidDestProtected", cleanDir: stripped };
+      }
+    }
   } else {
-    if (
-      PROTECTED_ISO_FILES.has(norm) ||
-      /^sources\\install[^\\]*\.swm$/i.test(norm)
-    ) {
+    let isProtectedIso = false;
+    for (const p of PROTECTED_ISO_FILES) {
+      if (norm === p || norm.startsWith(`${p}\\`)) {
+        isProtectedIso = true;
+        break;
+      }
+    }
+    if (isProtectedIso || /^sources\\install[^\\]*\.swm(\\|$)/i.test(norm)) {
       return { errorKey: "invalidDestProtected", cleanDir: stripped };
     }
   }

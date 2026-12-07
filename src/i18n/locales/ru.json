@@ -5,6 +5,9 @@
   },
   "common": {
     "clear": "Сбросить",
+    "dismiss": "Закрыть",
+    "clearSearch": "Очистить поиск",
+    "retry": "Повторить",
     "units": {
       "b": "Б",
       "kb": "КБ",
@@ -57,9 +60,14 @@
     "noImage": "Образ не выбран",
     "queuedChanges": "Изменений в очереди: {{count}}",
     "logs": "Лог",
+    "goToBuild": "К сборке",
     "buildImage": "Собрать образ",
     "building": "Сборка... {{percent}}%",
-    "freeSpace": "Свободно: {{gb}} ГБ"
+    "freeSpace": "Свободно: {{gb}} ГБ",
+    "disabledNoImage": "Сначала откройте образ Windows 11 x64 и выберите редакцию",
+    "disabledBusy": "Дождитесь завершения текущей операции",
+    "disabledDirtyWorkspace": "Очистите незавершённую сессию рабочей директории перед сборкой",
+    "disabledInvalidFiles": "Исправьте некорректные пути назначения в разделе «Файлы»"
   },
   "logDrawer": {
     "title": "Журнал сессии и DISM",
@@ -230,7 +238,6 @@
       "cancel": "Отмена",
       "removeFilteredBtn": "Удалить видимые ({{count}})",
       "resetQueueBtn": "Сбросить очередь",
-      "revertOneBtn": "Сбросить изменение этого приложения",
       "modal": {
         "title": "Добавить AppX / MSIX пакет",
         "packageLabel": "Файл пакета (.appx, .appxbundle, .msix, .msixbundle)",
@@ -252,6 +259,7 @@
         "stubUseStub": "UseStub",
         "stubUsePreference": "UsePreference",
         "regionAll": "Установить для всех регионов (/Region:all)",
+        "scanError": "Ошибка сканирования зависимостей: {{error}}",
         "add": "Добавить в очередь"
       }
     },
@@ -591,6 +599,7 @@
         "searching": "Поиск пакетов...",
         "emptyPromptTitle": "Введите название или ID приложения",
         "emptyPromptHint": "Быстрый поиск:",
+        "minQueryHint": "Введите не менее 2 символов для поиска",
         "noResults": "По запросу «{{query}}» ничего не найдено.",
         "retryBtn": "Повторить",
         "resultsCount_one": "Найдено: {{count}}",

@@ -10,12 +10,14 @@ import {
   Loader2,
   Plus,
   RefreshCw,
-  Search,
   X,
 } from "lucide-react";
 import { FluentModal, useAnimatedModalClose } from "../FluentModal";
 import { FluentSegmentedControl } from "../FluentMotion";
+import { FluentButton } from "../ui/FluentButton";
+import { SearchInput } from "../ui/SearchInput";
 import { localizeApiError, toBackendError } from "../../utils/backendErrors";
+import { makeItemId } from "../../utils/id";
 import type {
   BackendErrorValue,
   PostSetupItem,
@@ -49,12 +51,6 @@ const WINGET_ID_RE = /^[A-Za-z0-9._+-]{1,128}$/;
 function isValidWingetIdClient(raw: string): boolean {
   const trimmed = raw.trim();
   return Boolean(trimmed) && !trimmed.startsWith("-") && WINGET_ID_RE.test(trimmed);
-}
-
-function makeItemId(seed: string): string {
-  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `${seed}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 function entryKey(entry: Pick<WingetSearchEntry, "source" | "id">): string {
@@ -384,29 +380,16 @@ export function AddWingetModal({
         {/* Search bar + refresh index */}
         <div className="space-y-1.5">
           <form onSubmit={handleSearchSubmit} className="flex items-center gap-2">
-            <div className="relative flex-1 min-w-0">
-              <Search
-                className="w-4 h-4 text-text-secondary absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                strokeWidth={1.65}
-              />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t("screens.postSetup.wingetModal.searchPlaceholder")}
-                className="w-full pl-9 pr-8 py-2 rounded-md bg-canvas border border-border-subtle text-[13px] text-text-primary focus:outline-none focus:border-accent transition-colors duration-150"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery("")}
-                  aria-label={t("screens.postSetup.wingetModal.clearSearchAria")}
-                  className="w-6 h-6 rounded flex items-center justify-center text-text-secondary hover:text-text-primary hover:bg-subtle absolute right-1.5 top-1/2 -translate-y-1/2 transition-colors duration-150"
-                >
-                  <X className="w-3.5 h-3.5" strokeWidth={1.75} />
-                </button>
-              )}
-            </div>
+            <SearchInput
+              value={searchQuery}
+              onChange={setSearchQuery}
+              placeholder={t("screens.postSetup.wingetModal.searchPlaceholder")}
+              clearLabel={t("screens.postSetup.wingetModal.clearSearchAria")}
+              size="md"
+              surface="canvas"
+              className="flex-1 min-w-0"
+              inputClassName="py-2"
+            />
 
             {wingetSource === "winget" && (
               <button
@@ -533,6 +516,12 @@ export function AddWingetModal({
                   ))}
                 </div>
               </div>
+            </div>
+          ) : searchQuery.trim().length === 1 && !hasSearched ? (
+            <div className="flex-1 flex items-center justify-center text-center px-4">
+              <span className="text-[12.5px] text-text-secondary">
+                {t("screens.postSetup.wingetModal.minQueryHint")}
+              </span>
             </div>
           ) : hasSearched && results.length === 0 ? (
             <div className="flex-1 flex items-center justify-center text-center px-4">
@@ -712,25 +701,19 @@ export function AddWingetModal({
         </div>
       </div>
 
-      <div className="px-5 py-3.5 border-t border-border-subtle bg-canvas flex items-center justify-end gap-2">
-        <button
-          type="button"
-          onClick={requestClose}
-          className="px-3.5 py-1.5 rounded-md text-[12.5px] font-medium bg-surface border border-border-subtle hover:bg-subtle text-text-primary transition-all duration-150 active:scale-[0.98]"
-        >
+      <div className="px-5 py-3.5 border-t border-border-subtle bg-sidebar flex items-center justify-end gap-2">
+        <FluentButton variant="secondary" size="sm" onClick={requestClose}>
           {t("screens.postSetup.wingetModal.cancel")}
-        </button>
-        <button
-          type="button"
+        </FluentButton>
+        <FluentButton
+          variant="primary"
+          size="sm"
+          icon={Plus}
           disabled={totalToAdd === 0 || !manualValid}
           onClick={handleSubmit}
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md text-[12.5px] font-semibold bg-accent hover:bg-accent-hover text-accent-fg transition-all duration-150 active:scale-[0.98] disabled:opacity-50 disabled:cursor-not-allowed"
         >
-          <Plus className="w-3.5 h-3.5" strokeWidth={1.7} />
-          <span>
-            {t("screens.postSetup.wingetModal.addBtn", { count: totalToAdd })}
-          </span>
-        </button>
+          {t("screens.postSetup.wingetModal.addBtn", { count: totalToAdd })}
+        </FluentButton>
       </div>
     </FluentModal>
   );

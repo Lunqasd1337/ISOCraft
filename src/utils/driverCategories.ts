@@ -13,8 +13,11 @@ export const DRIVER_CATEGORY_KEYS = {
 export type DriverCategoryKey =
   (typeof DRIVER_CATEGORY_KEYS)[keyof typeof DRIVER_CATEGORY_KEYS];
 
-export function driverCategoryLabelKey(category: string): DriverCategoryKey {
-  return category in DRIVER_CATEGORY_KEYS
-    ? DRIVER_CATEGORY_KEYS[category as keyof typeof DRIVER_CATEGORY_KEYS]
+export function driverCategoryLabelKey(
+  category: string | null | undefined
+): DriverCategoryKey {
+  const key = (category ?? "").trim().toLowerCase();
+  return Object.hasOwn(DRIVER_CATEGORY_KEYS, key)
+    ? DRIVER_CATEGORY_KEYS[key as keyof typeof DRIVER_CATEGORY_KEYS]
     : DRIVER_CATEGORY_KEYS.other;
 }

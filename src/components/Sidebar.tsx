@@ -71,7 +71,7 @@ export function Sidebar({ activeSection, onSelectSection, badges = {} }: Sidebar
     const navRect = navEl.getBoundingClientRect();
     const btnRect = btnEl.getBoundingClientRect();
     return {
-      top: btnRect.top - navRect.top,
+      top: btnRect.top - navRect.top + navEl.scrollTop - navEl.clientTop,
       height: btnRect.height,
     };
   }, []);
@@ -151,7 +151,7 @@ export function Sidebar({ activeSection, onSelectSection, badges = {} }: Sidebar
   };
 
   return (
-    <aside className="w-[220px] shrink-0 bg-sidebar border-r border-border-subtle flex flex-col py-3 px-2.5 select-none">
+    <aside className="w-[220px] shrink-0 min-h-0 bg-sidebar border-r border-border-subtle flex flex-col py-3 px-2.5 select-none">
       <nav
         ref={navRef}
         onMouseEnter={() => {
@@ -169,7 +169,7 @@ export function Sidebar({ activeSection, onSelectSection, badges = {} }: Sidebar
             hideHover();
           }
         }}
-        className="relative flex flex-col gap-1 flex-1"
+        className="relative flex flex-col gap-1 flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
         aria-label={t("nav.ariaLabel")}
       >
         {/* Sliding hover highlight pill */}

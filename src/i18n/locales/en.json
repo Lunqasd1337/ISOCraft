@@ -5,6 +5,9 @@
   },
   "common": {
     "clear": "Reset",
+    "dismiss": "Dismiss",
+    "clearSearch": "Clear search",
+    "retry": "Retry",
     "units": {
       "b": "B",
       "kb": "KB",
@@ -57,9 +60,14 @@
     "noImage": "No image selected",
     "queuedChanges": "Queued changes: {{count}}",
     "logs": "Log",
+    "goToBuild": "Go to Build",
     "buildImage": "Build Image",
     "building": "Building... {{percent}}%",
-    "freeSpace": "Free: {{gb}} GB"
+    "freeSpace": "Free: {{gb}} GB",
+    "disabledNoImage": "Open a Windows 11 x64 image and select an edition first",
+    "disabledBusy": "Wait for the active operation to complete",
+    "disabledDirtyWorkspace": "Clean up unfinished workspace mounts before building",
+    "disabledInvalidFiles": "Fix invalid destination paths in the Files section"
   },
   "logDrawer": {
     "title": "Session & DISM Log",
@@ -227,7 +235,6 @@
       "cancel": "Cancel",
       "removeFilteredBtn": "Remove visible ({{count}})",
       "resetQueueBtn": "Reset queue",
-      "revertOneBtn": "Revert this app change",
       "modal": {
         "title": "Add AppX / MSIX Package",
         "packageLabel": "Package file (.appx, .appxbundle, .msix, .msixbundle)",
@@ -248,6 +255,7 @@
         "stubUseStub": "UseStub",
         "stubUsePreference": "UsePreference",
         "regionAll": "Install for all regions (/Region:all)",
+        "scanError": "Failed scanning dependencies: {{error}}",
         "add": "Add to Queue"
       }
     },
@@ -583,6 +591,7 @@
         "searching": "Searching packages...",
         "emptyPromptTitle": "Type an app name or package ID",
         "emptyPromptHint": "Quick searches:",
+        "minQueryHint": "Enter at least 2 characters to search",
         "noResults": "No packages found for \"{{query}}\".",
         "retryBtn": "Retry",
         "resultsCount_one": "Found: {{count}}",
