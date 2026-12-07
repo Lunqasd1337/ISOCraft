@@ -1051,9 +1051,13 @@ mod tests {
 
         #[cfg(windows)]
         {
-            // Unicode case-insensitive match on existing directory
+            // Unicode case-insensitive match on existing directory and direct non-ASCII verbatim path
             let upper_cyr = dir.join("SAFE_ПАПКА").join("future.exe");
             assert!(is_path_strictly_within_dir(&upper_cyr, &safe_dir));
+            let clean_safe = strip_windows_verbatim_prefix(&safe_dir);
+            let verbatim_non_ascii =
+                PathBuf::from(format!(r"\\?\{}\sub\future.exe", clean_safe.display()));
+            assert!(is_path_strictly_within_dir(&verbatim_non_ascii, &safe_dir));
 
             // Junction inside safe_dir pointing to outside_dir must fail strict check
             // (both for existing and non-existent targets) while overlapping catches lexical match
@@ -1119,6 +1123,7 @@ mod tests {
         assert!(is_unc_or_device_path(Path::new(r"\/server/share/a")));
         assert!(is_unc_or_device_path(Path::new("//./PhysicalDrive0")));
         assert!(is_unc_or_device_path(Path::new(r"  \\?\GLOBALROOT\x  ")));
+        assert!(is_unc_or_device_path(Path::new(r"\\?\Глобал\Device")));
 
         assert!(!is_unc_or_device_path(Path::new(r"C:\ISOCraft\work")));
         assert!(!is_unc_or_device_path(Path::new(r"\\?\C:\ISOCraft\work")));
@@ -1166,6 +1171,11 @@ mod tests {
             h.join().unwrap();
         }
         assert!(target.exists());
+        let final_contents = fs::read_to_string(&target).unwrap();
+        assert!(
+            final_contents.starts_with('t') && final_contents.contains('-'),
+            "corrupted content after concurrent writes: {final_contents:?}"
+        );
 
         #[cfg(windows)]
         {

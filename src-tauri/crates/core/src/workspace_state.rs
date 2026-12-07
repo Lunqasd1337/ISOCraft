@@ -836,4 +836,47 @@ Status : Needs Remount\r\n";
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn recover_corrupted_state_ignores_live_mount_behind_junction_escape() {
+        let dir = make_temp_dir("corrupt_junction_escape");
+        let outside_dir = make_temp_dir("outside_target");
+        let junction = dir.join("session_current").join("junction_link");
+        fs::create_dir_all(junction.parent().unwrap()).unwrap();
+
+        let mklink_ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if mklink_ok {
+            let escaped_mount = junction.join("mount_install");
+            fs::create_dir_all(&escaped_mount).unwrap();
+            fs::write(dir.join("workspace_state.json"), b"{corrupt").unwrap();
+
+            let mut ops = FakeDismRecoveryOps::new(
+                vec![Some(vec![escaped_mount.to_string_lossy().to_string()])],
+                Ok(()),
+            );
+            let res = recover_workspace_with_ops(&dir, &mut ops, |_| Ok(()), |_| {}).await;
+            assert!(res.is_ok(), "unexpected error: {res:?}");
+            assert!(
+                ops.discarded_mounts.is_empty(),
+                "must not discard mount reached through NTFS junction: {:?}",
+                ops.discarded_mounts
+            );
+            let _ = fs::remove_dir(&junction);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
 }

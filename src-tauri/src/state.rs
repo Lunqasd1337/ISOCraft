@@ -211,3 +211,53 @@ pub(crate) fn apply_window_theme(app: &AppHandle, theme: &str) {
         let _ = win.set_theme(tauri_theme);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_minimal_build_config_with_camel_case_and_defaults() {
+        let json = r#"{
+          "sourcePath": "D:\\Win11.iso",
+          "sourceKind": "iso",
+          "selectedIndex": 1,
+          "target": "iso",
+          "installFormat": "wim",
+          "outputPath": "D:\\out.iso",
+          "autounattendPath": null,
+          "addGenericEiCfg": false,
+          "uefiNoPrompt": true,
+          "volumeLabel": "WIN11_CUSTOM"
+        }"#;
+        let cfg: BuildConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.source_path, r"D:\Win11.iso");
+        assert_eq!(cfg.source_kind, SourceKind::Iso);
+        assert_eq!(cfg.selected_index, 1);
+        assert!(cfg.apps.remove_families.is_empty());
+        assert!(cfg.features.enable.is_empty());
+        assert!(cfg.services.changes.is_empty());
+        assert!(!cfg.updates.run_component_cleanup);
+        assert!(cfg.drivers.items.is_empty());
+        assert!(cfg.registry.reg_files.is_empty());
+        assert!(cfg.files.items.is_empty());
+        assert!(cfg.post_setup.items.is_empty());
+    }
+
+    #[test]
+    fn serializes_build_progress_event_as_camel_case() {
+        let ev = BuildProgressEvent {
+            step: 3,
+            total_steps: 9,
+            phase_key: "step_mount_rw".to_string(),
+            percent: 26.5,
+            message: "Mounting...".to_string(),
+        };
+        let val = serde_json::to_value(&ev).unwrap();
+        assert_eq!(val["step"], 3);
+        assert_eq!(val["totalSteps"], 9);
+        assert_eq!(val["phaseKey"], "step_mount_rw");
+        assert_eq!(val["percent"], 26.5);
+        assert_eq!(val["message"], "Mounting...");
+    }
+}

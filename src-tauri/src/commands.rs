@@ -224,6 +224,15 @@ pub(crate) fn get_logs(state: State<AppState>) -> Vec<LogEntry> {
     state.logger.snapshot()
 }
 
+pub(crate) fn record_frontend_error(
+    logger: &SessionLogger,
+    message: &str,
+    component_stack: Option<&str>,
+) -> LogEntry {
+    let sanitized = sanitize_frontend_error_log(message, component_stack);
+    logger.record("error", sanitized)
+}
+
 #[tauri::command]
 pub(crate) fn log_frontend_error(
     app: AppHandle,
@@ -231,8 +240,8 @@ pub(crate) fn log_frontend_error(
     message: String,
     component_stack: Option<String>,
 ) {
-    let sanitized = sanitize_frontend_error_log(&message, component_stack.as_deref());
-    log_and_emit(&state, &app, "error", sanitized);
+    let entry = record_frontend_error(&state.logger, &message, component_stack.as_deref());
+    let _ = app.emit("app-log", &entry);
 }
 
 #[tauri::command]
@@ -909,16 +918,38 @@ pub(crate) async fn import_preset(
     Ok(res)
 }
 
+const ALLOWED_EXTERNAL_URLS: [&str; 5] = [
+    "https://www.microsoft.com/software-download/windows11",
+    "https://uupdump.net/",
+    "https://www.catalog.update.microsoft.com/",
+    "https://github.com/Lunqasd1337/ISOCraft",
+    "https://github.com/Lunqasd1337/ISOCraft/releases",
+];
+
+fn is_allowed_external_url(url: &str) -> bool {
+    ALLOWED_EXTERNAL_URLS.contains(&url)
+}
+
+fn validate_reveal_path_input(path: &str) -> CoreResult<String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty()
+        || trimmed.contains('"')
+        || trimmed.contains('\r')
+        || trimmed.contains('\n')
+        || trimmed.contains('\0')
+    {
+        return Err(ApiError::new(
+            ErrorCode::FilePathNotFound,
+            format!("Path does not exist: {trimmed}"),
+        )
+        .with_param("path", trimmed));
+    }
+    Ok(trimmed)
+}
+
 #[tauri::command]
 pub(crate) async fn open_external_url(url: String) -> CoreResult<()> {
-    const ALLOWED_URLS: [&str; 5] = [
-        "https://www.microsoft.com/software-download/windows11",
-        "https://uupdump.net/",
-        "https://www.catalog.update.microsoft.com/",
-        "https://github.com/Lunqasd1337/ISOCraft",
-        "https://github.com/Lunqasd1337/ISOCraft/releases",
-    ];
-    if !ALLOWED_URLS.contains(&url.as_str()) {
+    if !is_allowed_external_url(&url) {
         return Err(ApiError::new(
             ErrorCode::UnsupportedExternalUrl,
             "Unsupported external URL.",
@@ -952,19 +983,7 @@ pub(crate) async fn open_external_url(url: String) -> CoreResult<()> {
 
 #[tauri::command]
 pub(crate) async fn reveal_in_explorer(path: String) -> CoreResult<()> {
-    let trimmed = path.trim().to_string();
-    if trimmed.is_empty()
-        || trimmed.contains('"')
-        || trimmed.contains('\r')
-        || trimmed.contains('\n')
-        || trimmed.contains('\0')
-    {
-        return Err(ApiError::new(
-            ErrorCode::FilePathNotFound,
-            format!("Path does not exist: {trimmed}"),
-        )
-        .with_param("path", trimmed));
-    }
+    let trimmed = validate_reveal_path_input(&path)?;
     tokio::task::spawn_blocking(move || -> CoreResult<()> {
         let target = Path::new(&trimmed);
         if !target.exists() {
@@ -1395,4 +1414,71 @@ pub(crate) async fn force_cancel_and_close(
 
     app.exit(0);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isocraft_core::error::ErrorParam;
+    use isocraft_core::logger::MAX_FRONTEND_ERROR_LOG_BYTES;
+
+    #[test]
+    fn record_frontend_error_sanitizes_caps_8kib_and_records_entry() {
+        let logger = SessionLogger::new();
+        let long_msg = "Ошибка_".repeat(2000);
+        let entry = record_frontend_error(
+            &logger,
+            &format!("\x1b[31m{long_msg}\x00"),
+            Some("  at App\x07\r\n  at Root  "),
+        );
+        assert_eq!(entry.level, "error");
+        assert!(entry.message.len() <= MAX_FRONTEND_ERROR_LOG_BYTES);
+        assert!(entry.message.ends_with(" [truncated]"));
+        assert!(!entry.message.contains('\x1b'));
+        assert!(!entry.message.contains('\x00'));
+
+        let empty_entry = record_frontend_error(&logger, "   \r\n\t ", None);
+        assert_eq!(empty_entry.level, "error");
+        assert!(empty_entry.message.contains("empty message"));
+        assert_eq!(logger.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn external_url_allowlist_and_reveal_path_validation() {
+        for url in ALLOWED_EXTERNAL_URLS {
+            assert!(is_allowed_external_url(url), "expected allowed: {url}");
+        }
+        assert!(!is_allowed_external_url("http://uupdump.net/"));
+        assert!(!is_allowed_external_url("https://uupdump.net/extra"));
+        assert!(!is_allowed_external_url("https://evil.example.com"));
+
+        assert_eq!(
+            validate_reveal_path_input("  C:\\out\\win11.iso  ").unwrap(),
+            "C:\\out\\win11.iso"
+        );
+        for bad in [
+            "",
+            "   ",
+            "C:\\bad\"path",
+            "C:\\a\rb",
+            "C:\\a\nb",
+            "C:\\a\0b",
+        ] {
+            let err = validate_reveal_path_input(bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::FilePathNotFound);
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_appx_dependencies_rejects_unc_path() {
+        let unc = r"\\server\share\dep.appx";
+        let err = scan_appx_dependencies(vec![unc.to_string()])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::UncPathNotAllowed);
+        assert_eq!(
+            err.params.get("path"),
+            Some(&ErrorParam::Text(unc.to_string()))
+        );
+    }
 }

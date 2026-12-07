@@ -87,6 +87,33 @@ fn prepare_clean_session_dir(
     Ok(())
 }
 
+fn needs_install_rw_mount(config: &BuildConfig) -> bool {
+    !config.apps.remove_families.is_empty()
+        || !config.apps.add_packages.is_empty()
+        || !config.features.enable.is_empty()
+        || !config.features.disable.is_empty()
+        || !config.features.capabilities_add.is_empty()
+        || !config.features.capabilities_remove.is_empty()
+        || !config.updates.items.is_empty()
+        || config.updates.run_component_cleanup
+        || config.drivers.items.iter().any(|d| d.inject_to_install_wim)
+        || !config.drivers.remove_published_names.is_empty()
+        || !config.services.changes.is_empty()
+        || config.registry.reg_files.iter().any(|r| r.enabled)
+        || config
+            .files
+            .items
+            .iter()
+            .any(|f| f.target == FileTarget::InstallWim)
+        || config.post_setup.has_enabled_items()
+}
+
+fn needs_boot_wim_mount(config: &BuildConfig) -> bool {
+    config.target == "iso"
+        && config.source_kind == SourceKind::Iso
+        && config.drivers.items.iter().any(|d| d.inject_to_boot_wim)
+}
+
 pub(crate) async fn run_build_pipeline(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -137,28 +164,9 @@ pub(crate) async fn run_build_pipeline(
     let mount_boot = session_dir.join("mount_boot");
     let dism_log = workspace_dir.join("dism.log");
 
-    let needs_install_rw_mount = !config.apps.remove_families.is_empty()
-        || !config.apps.add_packages.is_empty()
-        || !config.features.enable.is_empty()
-        || !config.features.disable.is_empty()
-        || !config.features.capabilities_add.is_empty()
-        || !config.features.capabilities_remove.is_empty()
-        || !config.updates.items.is_empty()
-        || config.updates.run_component_cleanup
-        || config.drivers.items.iter().any(|d| d.inject_to_install_wim)
-        || !config.drivers.remove_published_names.is_empty()
-        || !config.services.changes.is_empty()
-        || config.registry.reg_files.iter().any(|r| r.enabled)
-        || config
-            .files
-            .items
-            .iter()
-            .any(|f| f.target == FileTarget::InstallWim)
-        || config.post_setup.has_enabled_items();
+    let needs_install_rw_mount = needs_install_rw_mount(&config);
 
-    let needs_boot_wim_mount = config.target == "iso"
-        && config.source_kind == SourceKind::Iso
-        && config.drivers.items.iter().any(|d| d.inject_to_boot_wim);
+    let needs_boot_wim_mount = needs_boot_wim_mount(&config);
 
     let ctx = BuildContext {
         app: &app,
@@ -232,4 +240,153 @@ pub(crate) async fn run_build_pipeline(
         log_and_emit(&state, &app, "error", format!("Build failed: {e}"));
     }
     build_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{AppsBuildPlan, FeaturesBuildPlan};
+    use isocraft_core::drivers::{DriverQueueItem, DriversBuildPlan};
+    use isocraft_core::files::{ConflictPolicy, FileInjectionItem, FilesBuildPlan};
+    use isocraft_core::post_setup::{
+        PostSetupBuildPlan, PostSetupItem, PostSetupItemKind, PostSetupPhase, WingetScope,
+        WingetSource,
+    };
+    use isocraft_core::registry::{RegQueueEntry, RegistryBuildPlan};
+    use isocraft_core::services::ServicesBuildPlan;
+    use isocraft_core::updates::UpdatesBuildPlan;
+    use isocraft_core::wim::InstallOutputFormat;
+
+    fn empty_config() -> BuildConfig {
+        BuildConfig {
+            source_path: r"C:\iso\win11.iso".to_string(),
+            source_kind: SourceKind::Iso,
+            selected_index: 1,
+            target: "iso".to_string(),
+            install_format: InstallOutputFormat::Wim,
+            output_path: r"C:\out\win11.iso".to_string(),
+            autounattend_path: None,
+            add_generic_ei_cfg: false,
+            uefi_no_prompt: true,
+            volume_label: "WIN11".to_string(),
+            apps: AppsBuildPlan::default(),
+            features: FeaturesBuildPlan::default(),
+            services: ServicesBuildPlan::default(),
+            updates: UpdatesBuildPlan::default(),
+            drivers: DriversBuildPlan::default(),
+            registry: RegistryBuildPlan::default(),
+            files: FilesBuildPlan::default(),
+            post_setup: PostSetupBuildPlan::default(),
+        }
+    }
+
+    #[test]
+    fn mount_requirement_helpers_detect_install_and_boot_triggers() {
+        let base = empty_config();
+        assert!(!needs_install_rw_mount(&base));
+        assert!(!needs_boot_wim_mount(&base));
+
+        // Disabled reg file, isoRoot-only file, disabled post-setup, and boot-only driver do not mount install.wim
+        let mut no_install = empty_config();
+        no_install.registry.reg_files.push(RegQueueEntry {
+            path: r"C:\reg\tweak.reg".into(),
+            enabled: false,
+        });
+        no_install.files.items.push(FileInjectionItem {
+            source_path: r"C:\tools\a.exe".into(),
+            is_directory: false,
+            target: FileTarget::IsoRoot,
+            destination_path: "Tools".into(),
+            conflict_policy: ConflictPolicy::Overwrite,
+        });
+        no_install.post_setup.items.push(PostSetupItem {
+            id: "1".into(),
+            kind: PostSetupItemKind::Winget,
+            phase: PostSetupPhase::FirstLogon,
+            enabled: false,
+            source_path: None,
+            args: String::new(),
+            winget_id: Some("7zip.7zip".into()),
+            display_name: None,
+            winget_source: WingetSource::Winget,
+            winget_scope: WingetScope::Default,
+        });
+        no_install.drivers.items.push(DriverQueueItem {
+            path: r"C:\drv".into(),
+            is_directory: true,
+            recurse: true,
+            force_unsigned: false,
+            inject_to_install_wim: false,
+            inject_to_boot_wim: true,
+        });
+        assert!(!needs_install_rw_mount(&no_install));
+        assert!(needs_boot_wim_mount(&no_install));
+
+        // boot.wim mount is ignored for non-ISO targets or WIM sources
+        let mut non_iso_target = no_install.clone();
+        non_iso_target.target = "image".into();
+        assert!(!needs_boot_wim_mount(&non_iso_target));
+        let mut wim_source = no_install;
+        wim_source.source_kind = SourceKind::Wim;
+        assert!(!needs_boot_wim_mount(&wim_source));
+
+        // Each active queue triggers install.wim mount
+        let mut c1 = empty_config();
+        c1.apps.remove_families.push("Clipchamp.Clipchamp".into());
+        assert!(needs_install_rw_mount(&c1));
+
+        let mut c2 = empty_config();
+        c2.updates.run_component_cleanup = true;
+        assert!(needs_install_rw_mount(&c2));
+
+        let mut c3 = empty_config();
+        c3.registry.reg_files.push(RegQueueEntry {
+            path: r"C:\reg\tweak.reg".into(),
+            enabled: true,
+        });
+        assert!(needs_install_rw_mount(&c3));
+
+        let mut c4 = empty_config();
+        c4.files.items.push(FileInjectionItem {
+            source_path: r"C:\tools\a.exe".into(),
+            is_directory: false,
+            target: FileTarget::InstallWim,
+            destination_path: "Tools".into(),
+            conflict_policy: ConflictPolicy::Overwrite,
+        });
+        assert!(needs_install_rw_mount(&c4));
+    }
+
+    #[test]
+    fn prepare_clean_session_dir_creates_session_and_clears_stale_readonly_subdirs() {
+        let base = std::env::temp_dir().join(format!(
+            "isocraft_pipeline_session_clean_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let session = base.join("session_current");
+        let iso_root = session.join("iso_root");
+        let work_dir = session.join("work");
+        let mount_install = session.join("mount_install");
+        let mount_boot = session.join("mount_boot");
+
+        for d in [&iso_root, &work_dir, &mount_install, &mount_boot] {
+            std::fs::create_dir_all(d).unwrap();
+            let f = d.join("stale.txt");
+            std::fs::write(&f, b"old").unwrap();
+            let mut perms = std::fs::metadata(&f).unwrap().permissions();
+            perms.set_readonly(true);
+            std::fs::set_permissions(&f, perms).unwrap();
+        }
+
+        prepare_clean_session_dir(&session, &iso_root, &work_dir, &mount_install, &mount_boot)
+            .unwrap();
+        assert!(session.is_dir());
+        assert!(!iso_root.exists());
+        assert!(!work_dir.exists());
+        assert!(!mount_install.exists());
+        assert!(!mount_boot.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -631,6 +631,30 @@ mod tests {
             classify_appx_arch(Path::new(r"C:\Deps\VCLibs_arm64.appx")),
             "arm64"
         );
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\App_x86_x64.appxbundle")),
+            "x64"
+        );
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\App_x64_x86_arm64.msix")),
+            "x64"
+        );
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\Tool_win32_x86.appx")),
+            "x86"
+        );
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\Tool_win32_x64.appx")),
+            "x64"
+        );
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\Runtime_X64.APPX")),
+            "x64"
+        );
+        assert_eq!(
+            classify_appx_arch(Path::new(r"C:\Deps\Runtime_ARM64.MSIX")),
+            "arm64"
+        );
     }
 
     #[test]
