@@ -238,6 +238,8 @@ pub struct PresetPostSetup {
     pub cleanup_temp_files: bool,
     #[serde(default = "default_true")]
     pub wait_for_network: bool,
+    #[serde(default = "default_true")]
+    pub elevate_first_logon: bool,
 }
 
 impl Default for PresetPostSetup {
@@ -247,6 +249,7 @@ impl Default for PresetPostSetup {
             first_logon_mode: FirstLogonMode::RunOnce,
             cleanup_temp_files: true,
             wait_for_network: true,
+            elevate_first_logon: true,
         }
     }
 }
@@ -1367,6 +1370,46 @@ mod tests {
                 assert!(!path_exists_matching(&link_reg.to_string_lossy(), false));
             }
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn defaults_elevate_first_logon_for_legacy_presets_and_preserves_explicit_false() {
+        let base = make_temp_dir("isocraft_preset_elevate");
+        let legacy_file = base.join("legacy.json");
+        fs::write(
+            &legacy_file,
+            r#"{
+              "schemaVersion": "1.0",
+              "postSetup": {
+                "items": [{ "kind": "winget", "phase": "firstLogon", "wingetId": "7zip.7zip" }],
+                "firstLogonMode": "runOnce",
+                "cleanupTempFiles": true,
+                "waitForNetwork": false
+              }
+            }"#,
+        )
+        .unwrap();
+        let legacy_res = import_preset_from_file(&legacy_file).unwrap();
+        assert!(legacy_res.preset.post_setup.elevate_first_logon);
+        assert!(!legacy_res.preset.post_setup.wait_for_network);
+
+        let explicit_false_file = base.join("false.json");
+        fs::write(
+            &explicit_false_file,
+            r#"{
+              "schemaVersion": "1.0",
+              "postSetup": {
+                "items": [],
+                "firstLogonMode": "runOnce",
+                "elevateFirstLogon": false
+              }
+            }"#,
+        )
+        .unwrap();
+        let false_res = import_preset_from_file(&explicit_false_file).unwrap();
+        assert!(!false_res.preset.post_setup.elevate_first_logon);
 
         let _ = fs::remove_dir_all(&base);
     }

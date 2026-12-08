@@ -470,6 +470,7 @@ export interface PostSetupQueueState {
   firstLogonMode: FirstLogonMode;
   cleanupTempFiles: boolean;
   waitForNetwork: boolean;
+  elevateFirstLogon: boolean;
 }
 
 export interface PostSetupFileScanResult {

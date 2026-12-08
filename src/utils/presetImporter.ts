@@ -385,6 +385,7 @@ export async function importPresetQueues(
             : "runOnce",
         cleanupTempFiles: p.postSetup?.cleanupTempFiles ?? true,
         waitForNetwork: p.postSetup?.waitForNetwork ?? true,
+        elevateFirstLogon: p.postSetup?.elevateFirstLogon ?? true,
       },
       output: {
         target: finalTarget,

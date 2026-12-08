@@ -157,13 +157,13 @@ ISOCraft не держит образ постоянно смонтирован�
 - **Две фазы выполнения:**
   - **Before Logon (`SYSTEM`)** — выполняется до первого входа пользователя через `Windows\Setup\Scripts\SetupComplete.cmd`, вызывающий `%SystemRoot%\Setup\ISOCraft\before_logon.cmd` (журнал: `%SystemRoot%\Setup\ISOCraft\before_logon.log`).
   - **First Logon (User)** — выполняется при первом входе пользователя через `C:\ProgramData\ISOCraft\PostSetup\first_logon.cmd` и `first_logon.ps1` (журнал: `post_setup_first_logon.log`). Способ запуска задаётся переключателем:
-    - **`RunOnce`** — запись `ISOCraftPostSetup` в куст `Users\Default\NTUSER.DAT`;
-    - **`autounattend.xml`** — добавление `<FirstLogonCommands>` в проход `oobeSystem` (доступно только при сборке ISO; безопасно сливается с указанным `autounattend.xml` или формирует минимальный файл ответов).
+    - **`RunOnce`** — запись `ISOCraftPostSetup` в куст `Users\Default\NTUSER.DAT`; при включённом `elevateFirstLogon` (по умолчанию `true`) `first_logon.ps1` при первом входе запрашивает права администратора одним окном UAC на всю очередь и работает на любом оборудовании (включая ПК с OEM-ключом и сборку в `.wim`/`.esd`);
+    - **`autounattend.xml`** — добавление `<FirstLogonCommands>` в проход `oobeSystem` (доступно только при сборке ISO; выполняется с правами администратора без окна UAC; безопасно сливается с указанным `autounattend.xml` или формирует минимальный файл ответов).
 - **Три типа задач:**
   - **Установщики** (`.exe`, `.msi`) — быстрые пресеты тихих флагов (`/qn /norestart`, `/qb! /norestart`, `/S`, `/VERYSILENT /NORESTART`, `/quiet`, `--silent`); по умолчанию добавляются в фазу `Before Logon`.
   - **Скрипты** (`.ps1`, `.cmd`, `.bat`) — по умолчанию добавляются в фазу `First Logon`.
   - **Пакеты Winget / Microsoft Store (`AddWingetModal`)** — поиск по локальному SQLite-индексу Winget (`source2.msix` с проверкой Authenticode и кешем на 24 часа в `<workspace>\cache\winget_index.db`), онлайн-поиск в Microsoft Store, быстрые подсказки или ручной ввод ID пакета, выбор области установки (`default` / `machine` / `user`) и дополнительных аргументов.
-- **Управление очередью и параметры:** задачи можно включать/отключать и переупорядочивать кнопками вверх/вниз; доступны переключатели **удаления временных дистрибутивов** (`cleanupTempFiles`) после выполнения и **ожидания сети и готовности Winget** (`waitForNetwork`).
+- **Управление очередью и параметры:** задачи можно включать/отключать и переупорядочивать кнопками вверх/вниз; доступны переключатели **удаления временных дистрибутивов** (`cleanupTempFiles`) после выполнения, **ожидания сети и готовности Winget** (`waitForNetwork`) и **запуска First Logon от имени администратора** (`elevateFirstLogon`, для режима `RunOnce`).
 - **Предпросмотр скриптов (`PostSetupPreviewModal`):** просмотр и копирование сгенерированных `SetupComplete.cmd`, `before_logon.cmd`, `first_logon.cmd`, `first_logon.ps1`, записи `RunOnce` и XML-фрагмента `autounattend.xml` до старта сборки.
 
 ### 3.10. Сборка и пресеты (`BuildScreen`)

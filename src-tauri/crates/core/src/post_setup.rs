@@ -96,6 +96,8 @@ pub struct PostSetupBuildPlan {
     pub cleanup_temp_files: bool,
     #[serde(default = "default_true")]
     pub wait_for_network: bool,
+    #[serde(default = "default_true")]
+    pub elevate_first_logon: bool,
 }
 
 impl Default for PostSetupBuildPlan {
@@ -105,6 +107,7 @@ impl Default for PostSetupBuildPlan {
             first_logon_mode: FirstLogonMode::RunOnce,
             cleanup_temp_files: true,
             wait_for_network: true,
+            elevate_first_logon: true,
         }
     }
 }
@@ -913,11 +916,37 @@ pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> CoreResult<Option<
         .iter()
         .any(|(_, i)| i.kind == PostSetupItemKind::Script);
 
-    let mut lines: Vec<String> = vec![
+    let should_self_elevate =
+        plan.first_logon_mode == FirstLogonMode::RunOnce && plan.elevate_first_logon;
+
+    let mut lines: Vec<String> = Vec::new();
+    if should_self_elevate {
+        lines.push("param([switch]$IsElevatedAttempt)".to_string());
+    }
+    lines.extend([
         "$ErrorActionPreference = 'Continue'".to_string(),
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8".to_string(),
         "$OutputEncoding = [System.Text.Encoding]::UTF8".to_string(),
         "try { $Host.UI.RawUI.WindowTitle = 'ISOCraft Post-Setup' } catch {}".to_string(),
+        "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)".to_string(),
+    ]);
+
+    if should_self_elevate {
+        lines.extend([
+            "$elevationNote = $null".to_string(),
+            "if (-not $isAdmin -and -not $IsElevatedAttempt) {".to_string(),
+            "    try {".to_string(),
+            "        $elevArgs = '-NoProfile -ExecutionPolicy Bypass -File \"' + $PSCommandPath + '\" -IsElevatedAttempt'".to_string(),
+            "        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $elevArgs -ErrorAction Stop".to_string(),
+            "        exit 0".to_string(),
+            "    } catch {".to_string(),
+            "        $elevationNote = 'Administrator elevation was declined or failed (' + $_.Exception.Message + '); continuing without elevation.'".to_string(),
+            "    }".to_string(),
+            "}".to_string(),
+        ]);
+    }
+
+    lines.extend([
         "$script:failedCount = 0".to_string(),
         "$logDir = Join-Path $env:LOCALAPPDATA 'ISOCraft'".to_string(),
         "New-Item -ItemType Directory -Path $logDir -Force | Out-Null".to_string(),
@@ -927,7 +956,7 @@ pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> CoreResult<Option<
         "    Add-Content -LiteralPath $logFile -Value \"[$ts] $msg\" -Encoding UTF8".to_string(),
         "    Write-Host \"[$ts] $msg\" -ForegroundColor $color".to_string(),
         "}".to_string(),
-    ];
+    ]);
 
     if has_scripts {
         lines.extend([
@@ -959,6 +988,19 @@ pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> CoreResult<Option<
         ]);
     }
 
+    if has_winget {
+        lines.extend([
+            "function Resolve-WingetPath {".to_string(),
+            "    $cmd = Get-Command winget -ErrorAction SilentlyContinue".to_string(),
+            "    if ($null -ne $cmd -and $cmd.Source) { return $cmd.Source }".to_string(),
+            "    $localAlias = Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\winget.exe'"
+                .to_string(),
+            "    if (Test-Path -LiteralPath $localAlias) { return $localAlias }".to_string(),
+            "    return $null".to_string(),
+            "}".to_string(),
+        ]);
+    }
+
     lines.extend([
         "Write-Host '============================================================' -ForegroundColor Cyan"
             .to_string(),
@@ -968,8 +1010,14 @@ pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> CoreResult<Option<
         "Write-Host ('  Log: ' + $logFile) -ForegroundColor DarkGray".to_string(),
         "Write-Host '============================================================' -ForegroundColor Cyan"
             .to_string(),
-        "Write-Log 'Starting ISOCraft First-Logon Post-Setup' 'Cyan'".to_string(),
+        "Write-Log ('Starting ISOCraft First-Logon Post-Setup (Elevated: ' + $isAdmin + ')') 'Cyan'"
+            .to_string(),
     ]);
+    if should_self_elevate {
+        lines.push(
+            "if ($null -ne $elevationNote) { Write-Log $elevationNote 'Yellow' }".to_string(),
+        );
+    }
 
     if has_msstore {
         lines.push("$msstoreNetAvailable = $true".to_string());
@@ -1029,7 +1077,9 @@ pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> CoreResult<Option<
             "                Add-AppxPackage -Path $bundlePath -ErrorAction Stop".to_string(),
             "            }".to_string(),
             "            Start-Sleep -Seconds 2".to_string(),
-            "            $wgVer = (& winget --version 2>&1 | Select-Object -First 1)".to_string(),
+            "            $wgExeVer = Resolve-WingetPath".to_string(),
+            "            if (-not $wgExeVer) { $wgExeVer = 'winget' }".to_string(),
+            "            $wgVer = (& $wgExeVer --version 2>&1 | Select-Object -First 1)".to_string(),
             "            Write-Log ('AppInstaller updated: ' + $wgVer) 'Green'".to_string(),
             "        } else {".to_string(),
             "            Write-Log ('Skipping AppInstaller update: download failed (exit ' + $bundleExit + ')') 'Yellow'"
@@ -1050,34 +1100,46 @@ pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> CoreResult<Option<
         ]);
     }
 
-    if has_winget && plan.wait_for_network {
-        let indent = if has_msstore { "    " } else { "" };
-        if has_msstore {
-            lines.push("if ($msstoreNetAvailable) {".to_string());
-        }
+    if has_winget {
         lines.extend([
-            format!("{indent}$waitLogged = $false"),
-            format!("{indent}$netReady = $false"),
-            format!("{indent}for ($i = 0; $i -lt 24; $i++) {{"),
-            format!(
-                "{indent}    $netOk = [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()"
-            ),
-            format!(
-                "{indent}    $wingetOk = [bool](Get-Command winget -ErrorAction SilentlyContinue)"
-            ),
-            format!("{indent}    if ($netOk -and $wingetOk) {{ $netReady = $true; break }}"),
-            format!(
-                "{indent}    if (-not $waitLogged) {{ Write-Log 'Waiting for network and winget...' 'DarkGray'; $waitLogged = $true }}"
-            ),
-            format!("{indent}    Start-Sleep -Seconds 5"),
-            format!("{indent}}}"),
-            format!(
-                "{indent}if ($netReady) {{ Write-Log 'Network and winget ready.' 'Green' }} else {{ Write-Log 'Timed out waiting for network/winget; continuing anyway.' 'Yellow' }}"
-            ),
+            "$wingetExe = Resolve-WingetPath".to_string(),
+            "if (-not $wingetExe) {".to_string(),
+            "    try { Add-AppxPackage -RegisterByFamilyName -MainPackage 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe' -ErrorAction SilentlyContinue } catch {}"
+                .to_string(),
+            "    $wingetExe = Resolve-WingetPath".to_string(),
+            "}".to_string(),
         ]);
-        if has_msstore {
-            lines.push("}".to_string());
+
+        if plan.wait_for_network {
+            let indent = if has_msstore { "    " } else { "" };
+            if has_msstore {
+                lines.push("if ($msstoreNetAvailable) {".to_string());
+            }
+            lines.extend([
+                format!("{indent}$waitLogged = $false"),
+                format!("{indent}$netReady = $false"),
+                format!("{indent}for ($i = 0; $i -lt 24; $i++) {{"),
+                format!(
+                    "{indent}    $netOk = [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()"
+                ),
+                format!("{indent}    $wingetExe = Resolve-WingetPath"),
+                format!("{indent}    $wingetOk = [bool]$wingetExe"),
+                format!("{indent}    if ($netOk -and $wingetOk) {{ $netReady = $true; break }}"),
+                format!(
+                    "{indent}    if (-not $waitLogged) {{ Write-Log 'Waiting for network and winget...' 'DarkGray'; $waitLogged = $true }}"
+                ),
+                format!("{indent}    Start-Sleep -Seconds 5"),
+                format!("{indent}}}"),
+                format!(
+                    "{indent}if ($netReady) {{ Write-Log 'Network and winget ready.' 'Green' }} else {{ Write-Log 'Timed out waiting for network/winget; continuing anyway.' 'Yellow' }}"
+                ),
+            ]);
+            if has_msstore {
+                lines.push("}".to_string());
+            }
         }
+
+        lines.push("if (-not $wingetExe) { $wingetExe = 'winget' }".to_string());
     }
 
     let total_steps = active.len();
@@ -1105,7 +1167,7 @@ pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> CoreResult<Option<
                 ]);
                 if extra_tokens.is_empty() {
                     lines.push(format!(
-                        "    $wingetOut = & winget install --id {} --exact --silent --accept-package-agreements --accept-source-agreements{source_flag}{scope_flag} 2>&1",
+                        "    $wingetOut = & $wingetExe install --id {} --exact --silent --accept-package-agreements --accept-source-agreements{source_flag}{scope_flag} 2>&1",
                         ps_single_quote(id)
                     ));
                 } else {
@@ -1116,14 +1178,14 @@ pub fn generate_first_logon_ps1(plan: &PostSetupBuildPlan) -> CoreResult<Option<
                         .join(", ");
                     lines.push(format!("    $extraArgs = @({quoted_tokens})"));
                     lines.push(format!(
-                        "    $wingetOut = & winget install --id {} --exact --silent --accept-package-agreements --accept-source-agreements{source_flag}{scope_flag} @extraArgs 2>&1",
+                        "    $wingetOut = & $wingetExe install --id {} --exact --silent --accept-package-agreements --accept-source-agreements{source_flag}{scope_flag} @extraArgs 2>&1",
                         ps_single_quote(id)
                     ));
                 }
                 lines.extend([
                     "    $wingetExit = $LASTEXITCODE".to_string(),
                     "    $wingetOut | ForEach-Object { $_.ToString() } | Where-Object { $_.Trim() -ne '' -and $_ -notmatch '^\\s*[-\\\\|/]\\s*$' -and $_ -notmatch '[\\u2580-\\u259F]{3,}' } | Add-Content -LiteralPath $logFile -Encoding UTF8".to_string(),
-                    "    if ($wingetExit -eq 0) { Write-Log 'Winget exit code: 0' 'Green' } else { $script:failedCount++; Write-Log ('Winget exit code: ' + $wingetExit) 'Yellow' }".to_string(),
+                    "    if ($wingetExit -eq 0) { Write-Log 'Winget exit code: 0' 'Green' } elseif ($wingetExit -eq -1978335146) { $script:failedCount++; Write-Log 'Winget exit code: -1978335146 (0x8A150056: package prohibits elevated/admin installation; use --scope machine or disable First Logon UAC elevation)' 'Yellow' } else { $script:failedCount++; Write-Log ('Winget exit code: ' + $wingetExit) 'Yellow' }".to_string(),
                     "} catch {".to_string(),
                     "    $script:failedCount++".to_string(),
                     "    Write-Log ('Winget error: ' + $_.Exception.Message) 'Red'".to_string(),
@@ -2145,6 +2207,7 @@ mod tests {
             first_logon_mode: FirstLogonMode::RunOnce,
             cleanup_temp_files: true,
             wait_for_network: true,
+            elevate_first_logon: true,
         };
 
         let before_cmd = generate_before_logon_cmd(&plan).unwrap().unwrap();
@@ -2173,7 +2236,7 @@ mod tests {
         assert!(first_ps1.contains("-Wait -PassThru"));
         assert!(first_ps1.contains("Exit code:"));
         assert!(!first_ps1.contains("Invoke-LoggedScript"));
-        assert!(first_ps1.contains("winget install --id '7zip.7zip' --exact --silent"));
+        assert!(first_ps1.contains("$wingetExe install --id '7zip.7zip' --exact --silent"));
         assert!(first_ps1.contains("--source winget"));
         assert!(first_ps1.contains("--scope machine"));
         assert!(!first_ps1.contains("aka.ms/getwinget"));
@@ -2237,6 +2300,7 @@ mod tests {
             first_logon_mode: FirstLogonMode::RunOnce,
             cleanup_temp_files: true,
             wait_for_network: true,
+            elevate_first_logon: true,
         };
 
         let before_cmd = generate_before_logon_cmd(&plan).unwrap().unwrap();
@@ -2326,6 +2390,7 @@ mod tests {
             first_logon_mode: FirstLogonMode::RunOnce,
             cleanup_temp_files: true,
             wait_for_network: false,
+            elevate_first_logon: true,
         };
 
         let before = generate_before_logon_cmd(&plan).unwrap().unwrap();
@@ -2439,6 +2504,7 @@ mod tests {
             first_logon_mode: FirstLogonMode::RunOnce,
             cleanup_temp_files: true,
             wait_for_network: true,
+            elevate_first_logon: true,
         };
         assert!(generate_first_logon_ps1(&disabled_plan).unwrap().is_none());
 
@@ -2458,6 +2524,7 @@ mod tests {
             first_logon_mode: FirstLogonMode::RunOnce,
             cleanup_temp_files: true,
             wait_for_network: true,
+            elevate_first_logon: true,
         };
         let ps1 = generate_first_logon_ps1(&enabled_plan).unwrap().unwrap();
         let update_pos = ps1
@@ -2467,7 +2534,7 @@ mod tests {
             .find("for ($i = 0; $i -lt 24; $i++)")
             .expect("expected 120s winget wait loop");
         let install_pos = ps1
-            .find("winget install --id '9NKSQGP7F2NH'")
+            .find("$wingetExe install --id '9NKSQGP7F2NH'")
             .expect("expected msstore winget install");
         assert!(update_pos < wait_winget_pos);
         assert!(wait_winget_pos < install_pos);
@@ -2741,6 +2808,7 @@ mod tests {
             first_logon_mode: FirstLogonMode::RunOnce,
             cleanup_temp_files: true,
             wait_for_network: true,
+            elevate_first_logon: true,
         };
 
         apply_post_setup_to_mount_cancellable(&mount, &ws, &plan, || false, |_| {}).unwrap();
@@ -2768,5 +2836,68 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generates_self_elevation_and_winget_resolution_according_to_mode() {
+        let base_item = PostSetupItem {
+            id: "1".into(),
+            kind: PostSetupItemKind::Winget,
+            phase: PostSetupPhase::FirstLogon,
+            enabled: true,
+            source_path: None,
+            args: String::new(),
+            winget_id: Some("7zip.7zip".into()),
+            display_name: Some("7-Zip".into()),
+            winget_source: WingetSource::Winget,
+            winget_scope: WingetScope::Machine,
+        };
+
+        // 1. RunOnce + elevate_first_logon: true -> param(...) immediately after BOM + -Verb RunAs + winget helpers
+        let plan_elevated = PostSetupBuildPlan {
+            items: vec![base_item.clone()],
+            first_logon_mode: FirstLogonMode::RunOnce,
+            cleanup_temp_files: true,
+            wait_for_network: false,
+            elevate_first_logon: true,
+        };
+        let ps1_elevated = generate_first_logon_ps1(&plan_elevated).unwrap().unwrap();
+        assert!(ps1_elevated.starts_with("\u{feff}param([switch]$IsElevatedAttempt)\r\n"));
+        assert!(ps1_elevated.contains("-Verb RunAs"));
+        assert!(ps1_elevated.contains("-IsElevatedAttempt"));
+        assert!(ps1_elevated.contains("Elevated: "));
+        assert!(ps1_elevated.contains("function Resolve-WingetPath"));
+        assert!(ps1_elevated.contains(
+            "Add-AppxPackage -RegisterByFamilyName -MainPackage 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe'"
+        ));
+        assert!(ps1_elevated.contains("& $wingetExe install"));
+        assert!(ps1_elevated.contains("-1978335146"));
+        assert!(ps1_elevated.contains("0x8A150056"));
+
+        // 2. RunOnce + elevate_first_logon: false -> no param(...) or -Verb RunAs
+        let plan_unelevated = PostSetupBuildPlan {
+            items: vec![base_item.clone()],
+            first_logon_mode: FirstLogonMode::RunOnce,
+            cleanup_temp_files: true,
+            wait_for_network: true,
+            elevate_first_logon: false,
+        };
+        let ps1_unelevated = generate_first_logon_ps1(&plan_unelevated).unwrap().unwrap();
+        assert!(!ps1_unelevated.contains("param([switch]$IsElevatedAttempt)"));
+        assert!(!ps1_unelevated.contains("-Verb RunAs"));
+        assert!(ps1_unelevated.contains("Elevated: "));
+
+        // 3. Autounattend + elevate_first_logon: true -> no param(...) or -Verb RunAs (already elevated)
+        let plan_unattend = PostSetupBuildPlan {
+            items: vec![base_item],
+            first_logon_mode: FirstLogonMode::Autounattend,
+            cleanup_temp_files: true,
+            wait_for_network: true,
+            elevate_first_logon: true,
+        };
+        let ps1_unattend = generate_first_logon_ps1(&plan_unattend).unwrap().unwrap();
+        assert!(!ps1_unattend.contains("param([switch]$IsElevatedAttempt)"));
+        assert!(!ps1_unattend.contains("-Verb RunAs"));
+        assert!(ps1_unattend.contains("Elevated: "));
     }
 }

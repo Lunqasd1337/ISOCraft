@@ -86,6 +86,7 @@ export const EMPTY_POST_SETUP_QUEUE: PostSetupQueueState = {
   firstLogonMode: "runOnce",
   cleanupTempFiles: true,
   waitForNetwork: true,
+  elevateFirstLogon: true,
 };
 
 export const DEFAULT_OUTPUT_OPTIONS: OutputOptions = {
