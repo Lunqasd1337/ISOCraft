@@ -1,6 +1,6 @@
 # Схема JSON-пресетов ISOCraft (версия `1.0`)
 
-Пресет сохраняет конфигурацию сборки (намерения изменений и параметры вывода) в переносимом JSON-формате без привязки к исходному `.iso`/`.wim`-файлу и временным путям рабочей директории. За импорт, экспорт и аудит локальных путей отвечает [`preset.rs`](../src-tauri/crates/core/src/preset.rs) и фронтенд-хук [`usePresetWorkflow.ts`](../src/hooks/usePresetWorkflow.ts).
+Пресет сохраняет конфигурацию сборки (намерения изменений и параметры вывода) в переносимом JSON-формате без привязки к исходному `.iso`/`.wim`-файлу и временным путям рабочей директории. За импорт, экспорт и аудит локальных путей отвечает [`preset.rs`](../src-tauri/crates/core/src/preset.rs), модули [`presetSerializer.ts`](../src/utils/presetSerializer.ts), [`presetImporter.ts`](../src/utils/presetImporter.ts), [`presetRelinker.ts`](../src/utils/presetRelinker.ts) и фронтенд-хук [`usePresetWorkflow.ts`](../src/hooks/usePresetWorkflow.ts).
 
 ---
 
@@ -12,7 +12,7 @@
 - **Совместимость:**
   - Неизвестные/устаревшие поля (например, `output.splitSizeMb`) безопасно игнорируются при десериализации.
   - Удалённый формат `output.installFormat: "swm"` отклоняется с ошибкой разбора.
-  - При экспорте и импорте `output.target` приводится к нижнему регистру (при пустом значении подставляется `"iso"`; любые значения, отличные от `"iso"` и `"image"`, отклоняются при импорте). В UI импорт ISO-пресета поверх открытого `.wim` или `.esd` приводит `output.target` к `"image"` и сбрасывает флаг `injectToBootWim` у драйверов.
+  - При экспорте и импорте `output.target` приводится к нижнему регистру (при пустом значении подставляется `"iso"`; любые значения, отличные от `"iso"` и `"image"`, отклоняются при импорте). В UI импорт ISO-пресета поверх открытого `.wim` или `.esd` приводит `output.target` к `"image"`, сбрасывает флаг `injectToBootWim` у драйверов и переводит `postSetup.firstLogonMode` с `"autounattend"` на `"runOnce"`.
 
 ---
 
@@ -80,13 +80,13 @@
 > [!NOTE]
 > При загрузке пресета в UI (`usePresetWorkflow.ts`) общий путь `customSxsPath` берётся из `defaultSxsPath` (или первого заданного `customSxsPath` среди `enable`/`capabilitiesAdd`), а индивидуальные настройки `enableAll`, `limitAccess` и `customSxsPath` сохраняются в `featureOverrides`/`capabilityOverrides` и воспроизводятся при следующем экспорте и сборке.
 
-### 3.4. `services` (`ServicesBuildPlan`, опциональный раздел)
+### 3.4. `services` (`PresetServices`, опциональный раздел)
 
 | Поле | Тип | По умолчанию | Описание |
 | :--- | :--- | :--- | :--- |
 | `changes` | `{ name: string, startType: "automatic" \| "delayedAuto" \| "manual" \| "disabled" }[]` | `[]` | Список изменений типа запуска Win32-служб в `SYSTEM\ControlSetNNN\Services`. Дубликаты имён и отключение заблокированных критических служб отклоняются при импорте и перед сборкой; службы, отсутствующие в целевой редакции, пропускаются с предупреждением. |
 
-### 3.5. `updates` (`UpdatesBuildPlan`)
+### 3.5. `updates` (`PresetUpdates`)
 
 | Поле | Тип | По умолчанию | Описание |
 | :--- | :--- | :--- | :--- |
@@ -94,9 +94,16 @@
 | `runComponentCleanup` | `boolean` | `false` | Выполнять ли `DISM /Cleanup-Image /StartComponentCleanup`. |
 | `cleanupResetBase` | `boolean` | `false` | Передавать ли `/ResetBase` (по умолчанию выключено). |
 
-### 3.5. `drivers` (`PresetDrivers`)
+### 3.6. `drivers` (`PresetDrivers`)
 
-Элементы массива `drivers.items` (`PresetDriverItem`) и список удаляемых OEM-драйверов `drivers.removePublishedNames`:
+Поля верхнего уровня `PresetDrivers`:
+
+| Поле | Тип | По умолчанию | Описание |
+| :--- | :--- | :--- | :--- |
+| `items` | `PresetDriverItem[]` | `[]` | Очередь драйверов для инъекции. |
+| `removePublishedNames` | `string[]` | `[]` | Список публикуемых имён OEM-драйверов (`oem<N>.inf`) для удаления из `install.wim` перед инъекцией новых. |
+
+Поля элемента массива `drivers.items` (`PresetDriverItem`):
 
 | Поле | Тип | По умолчанию | Описание |
 | :--- | :--- | :--- | :--- |
@@ -106,17 +113,16 @@
 | `forceUnsigned` | `boolean` | `false` | Флаг `/ForceUnsigned`. |
 | `injectToInstallWim` | `boolean` | `true` | Инъекция в целевой `install.wim`. |
 | `injectToBootWim` | `boolean` | `false` | Инъекция в `sources\boot.wim` (**Index 2 — Windows Setup**, только при `target == "iso"`). |
-| `removePublishedNames` | `string[]` | `[]` | Список публикуемых имён OEM-драйверов (`oem<N>.inf`) для удаления из `install.wim` перед инъекцией новых. |
 
-### 3.6. `registry` (`RegistryBuildPlan`)
+### 3.7. `registry` (`PresetRegistry`)
 
 | Поле | Тип | По умолчанию | Описание |
 | :--- | :--- | :--- | :--- |
-| `regFiles` | `{ path: string, enabled: boolean }[]` | `[]` | Упорядоченный список `.reg`-файлов и состояние их активности. Внутри каждого элемента оба поля (`path`, `enabled`) обязательны. |
+| `regFiles` | `{ path: string, enabled?: boolean }[]` | `[]` | Упорядоченный список `.reg`-файлов и состояние их активности. Внутри каждого элемента `PresetRegFile` обязательно поле `path`, а `enabled` по умолчанию равно `true`. |
 
-### 3.7. `files` (`FilesBuildPlan`, опциональный раздел)
+### 3.8. `files` (`PresetFiles`, опциональный раздел)
 
-Раздел `files` и массив `files.items` по умолчанию пусты (`[]`). Внутри каждого элемента `FileInjectionItem` обязательны поля `sourcePath`, `isDirectory`, `target`, `destinationPath`:
+Раздел `files` и массив `files.items` по умолчанию пусты (`[]`). Внутри каждого элемента `PresetFileItem` обязательны поля `sourcePath`, `isDirectory`, `target`, `destinationPath`:
 
 | Поле | Тип | По умолчанию | Описание |
 | :--- | :--- | :--- | :--- |
@@ -126,18 +132,18 @@
 | `destinationPath` | `string` | `—` (обязательно) | Относительный путь назначения (`""` — корень контейнера). |
 | `conflictPolicy` | `"overwrite" \| "skip"` | `"overwrite"` | Политика при совпадении пути существующего файла. |
 
-### 3.8. `postSetup` (`PostSetupBuildPlan`, опциональный раздел)
+### 3.9. `postSetup` (`PresetPostSetup`, опциональный раздел)
 
 | Поле | Тип | По умолчанию | Описание |
 | :--- | :--- | :--- | :--- |
-| `items` | `PostSetupItem[]` | `[]` | Упорядоченный список задач постустановки (`installer`, `script`, `winget`). |
+| `items` | `PresetPostSetupItem[]` | `[]` | Упорядоченный список задач постустановки (`installer`, `script`, `winget`). |
 | `firstLogonMode` | `"runOnce" \| "autounattend"` | `"runOnce"` | Способ запуска фазы `firstLogon` (`RunOnce` в `NTUSER.DAT` или `FirstLogonCommands` в `autounattend.xml`). |
 | `cleanupTempFiles` | `boolean` | `true` | Удалять временные дистрибутивы `Payload` после выполнения. |
 | `waitForNetwork` | `boolean` | `true` | Ожидать сеть и доступность `winget` перед установкой пакетов. |
 
-Каждый элемент `PostSetupItem`: `id`, `kind` (`"installer" \| "script" \| "winget"`), `phase` (`"beforeLogon" \| "firstLogon"`), `enabled` (`true`), `sourcePath`, `args`, `wingetId`, `displayName`, `wingetSource` (`"winget" \| "msstore"`), `wingetScope` (`"default" \| "machine" \| "user"`).
+Внутри каждого элемента `PresetPostSetupItem` обязательны только поля `kind` (`"installer" \| "script" \| "winget"`) и `phase` (`"beforeLogon" \| "firstLogon"`), а остальные поля имеют значения по умолчанию: `id` (`""`), `enabled` (`true`), `sourcePath` (`null`), `args` (`""`), `wingetId` (`null`), `displayName` (`null`), `wingetSource` (`"winget"`), `wingetScope` (`"default"`).
 
-### 3.9. `output` (`PresetOutput`)
+### 3.10. `output` (`PresetOutput`)
 
 | Поле | Тип | По умолчанию | Описание |
 | :--- | :--- | :--- | :--- |
@@ -221,6 +227,7 @@
       {
         "name": "NetFx3",
         "enableAll": true,
+        "limitAccess": true,
         "customSxsPath": null
       }
     ],
