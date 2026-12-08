@@ -1635,6 +1635,7 @@ await testAsync("Presets support full serialize->import round-trip, cancellation
       firstLogonMode: "runOnce",
       cleanupTempFiles: true,
       waitForNetwork: true,
+      elevateFirstLogon: false,
     },
     output: {
       target: "iso",
@@ -1714,8 +1715,39 @@ await testAsync("Presets support full serialize->import round-trip, cancellation
   assert.equal(imported.queues.filesQueue.items[0].target, "isoRoot");
   assert.equal(imported.queues.postSetupQueue.items[0].phase, "beforeLogon");
   assert.equal(imported.queues.postSetupQueue.items[1].wingetId, "7zip.7zip");
+  assert.equal(imported.queues.postSetupQueue.elevateFirstLogon, false);
   assert.equal(imported.queues.output.volumeLabel, "WIN11_RT");
   assert.equal(imported.queues.output.outputPath, "D:\\prev.iso");
+
+  const cfgFromImported = buildPlan.buildConfigFromQueues({
+    inspection,
+    selectedIndex: 1,
+    outputPath: "D:\\out.iso",
+    queues: imported.queues,
+  });
+  assert.equal(cfgFromImported.postSetup.elevateFirstLogon, false);
+
+  // Legacy preset omitting postSetup.elevateFirstLogon defaults to true
+  const legacyPreset = {
+    ...preset,
+    postSetup: {
+      items: preset.postSetup.items,
+      firstLogonMode: "runOnce",
+      cleanupTempFiles: true,
+      waitForNetwork: true,
+    },
+  };
+  const importedLegacy = await presetImporter.importPresetQueues(
+    { preset: legacyPreset, missingPaths: [] },
+    {
+      inspection,
+      isCancelled: () => false,
+      prevOutputPath: "D:\\prev.iso",
+      scanners,
+    }
+  );
+  assert.ok(importedLegacy !== null);
+  assert.equal(importedLegacy.queues.postSetupQueue.elevateFirstLogon, true);
 
   // Cancellation during import returns null
   const cancelled = await presetImporter.importPresetQueues(

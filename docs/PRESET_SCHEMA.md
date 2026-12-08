@@ -303,7 +303,8 @@
     ],
     "firstLogonMode": "runOnce",
     "cleanupTempFiles": true,
-    "waitForNetwork": true
+    "waitForNetwork": true,
+    "elevateFirstLogon": true
   },
   "output": {
     "target": "iso",
