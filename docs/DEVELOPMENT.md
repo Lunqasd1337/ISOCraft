@@ -22,7 +22,7 @@
 - **C++ Build Tools:** Visual Studio Build Tools с рабочей нагрузкой «Desktop development with C++» (требуется для линковки Win32/Tauri на Windows).
 - **Node.js:** v22+ (рекомендуется v24 LTS) и `npm`.
 - **WebView2 Runtime:** встроен в Windows 11.
-- **Системные утилиты Windows:** `dism.exe`, `curl.exe`, `powershell.exe` (модули `Dism` и `Storage`), `tar.exe` (встроен в `System32`, нужен скрипту `fetch-tools.ps1` для распаковки `.zip` и `.tar.zst`).
+- **Системные утилиты Windows:** `dism.exe`, `pnputil.exe`, `curl.exe`, `powershell.exe` (модули `Dism` и `Storage`), `tar.exe` (встроен в `System32`, используется для распаковки `source2.msix` и в `fetch-tools.ps1` для `.zip`/`.tar.zst`), `winsqlite3.dll` (встроен в `System32`, нужен для чтения локального индекса Winget).
 - **Опционально:** Windows ADK (Deployment Tools — `oscdimg.exe`) для тестирования сборки ISO через ADK.
 
 > [!IMPORTANT]
@@ -81,7 +81,7 @@ npm run tauri build -- --no-bundle
 | :--- | :--- | :--- |
 | Версии | `node scripts/sync-version.mjs --check` | Совпадение версии во всех 7 файлах проекта с `package.json`. |
 | Словари i18n | `npm run check:i18n` | Скрипт [`scripts/check-i18n.mjs`](../scripts/check-i18n.mjs): паритет базовых ключей `ru.json` / `en.json`, полноту плюрализаций (RU: `one`/`few`/`many`; EN: `one`/`other`), совпадение `{{placeholder}}`, отсутствие пропущенных ключей в `src/**/*.{ts,tsx}` и неиспользуемых ключей (с учётом динамических префиксов `screens.build.missingKinds.` и `screens.build.steps.`). |
-| Юнит-тесты фронтенда | `npm run test:frontend` | Скрипт [`scripts/test-frontend.mjs`](../scripts/test-frontend.mjs): собирает `destinationValidation`, `win11Version`, `format`, `backendErrors`, `i18n` через `esbuild` в Node и тестирует их вместе с `sync-version.mjs`. |
+| Юнит-тесты фронтенда | `npm run test:frontend` | Скрипт [`scripts/test-frontend.mjs`](../scripts/test-frontend.mjs): собирает через `esbuild` в Node и тестирует 17 модулей фронтенда (`destinationValidation`, `win11Version`, `format`, `driverCategories`, `id`, `backendErrors`, `contextMenu`, `buildPlan`, `presetSerializer`, `presetImporter`, `presetRelinker`, `useLogStore`, `useVariableVirtualList`, `buildProgressStore`, `appUpdaterStore`, `motion`, `i18n`), проверяет полноту правил `@media (prefers-reduced-motion: reduce)` в [`src/index.css`](../src/index.css) и тестирует `sync-version.mjs`. |
 | Типы и бандл | `npm run build` | Последовательно запускает `check:i18n`, `tsc --noEmit` и `vite build`. |
 | Форматирование Rust | `cd src-tauri; cargo fmt --all -- --check` | Соответствие кода стилю `rustfmt`. |
 | Линтер Rust | `cd src-tauri; cargo clippy --workspace --all-targets --locked -- -D warnings` | Отсутствие предупреждений Clippy во всех таргетах workspace. |
@@ -109,7 +109,7 @@ npm run tauri build -- --no-bundle
 node scripts/sync-version.mjs --check [version]
 
 # Обновить все 7 файлов до указанной SemVer-версии
-node scripts/sync-version.mjs 0.5.1
+node scripts/sync-version.mjs 0.6.2
 
 # Вычислить следующую версию по тегам git (используется в release.yml)
 node scripts/sync-version.mjs --resolve --git-tags --bump patch --prerelease auto
@@ -120,13 +120,13 @@ node scripts/sync-version.mjs --resolve --git-tags --bump patch --prerelease aut
 Релизный пайплайн выполняется в GitHub Actions окружении **`environment: release`** и работает в двух режимах:
 
 1. **Ручной запуск (`Actions → Release → Run workflow`)** строго из веток `main` или `master`:
-   - Вычисляет целевую версию (или берёт переданную вручную `version`, например `0.5.1` или `0.6.0-rc.1`) и проверяет, что тег `vX.Y.Z` ещё не существует.
+   - Вычисляет целевую версию (или берёт переданную вручную `version`, например `0.6.2` или `0.7.0-rc.1`) и проверяет, что тег `vX.Y.Z` ещё не существует.
    - Обновляет и проверяет все 7 файлов версии через `sync-version.mjs`.
    - Прогоняет полный набор проверок (`check:i18n`, `test:frontend`, `build`, `cargo fmt`, `cargo clippy`, `cargo check`, `cargo test --lib`).
    - Загружает и верифицирует `wimlib-imagex` + `xorriso` через `.\scripts\fetch-tools.ps1`.
    - При включённом `commit_version` создаёт коммит `chore(release): vX.Y.Z [skip ci]`, ставит аннотированный тег `vX.Y.Z` и пушит его.
    - Собирает NSIS-установщик и подписывает артефакты (`tauri-apps/tauri-action` с `TAURI_SIGNING_PRIVATE_KEY` и `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), формируя GitHub Release (по умолчанию Draft, с `generateReleaseNotes: true` и `updaterJsonPreferNsis: true`) с `latest.json` для автообновлений.
-2. **Push тега `v*`** (например, `v0.5.1`): проверяет соответствие версии тега всем 7 файлам, прогоняет проверки и создаёт GitHub Release в статусе **Draft** (`releaseDraft: true`).
+2. **Push тега `v*`** (например, `v0.6.2`): проверяет соответствие версии тега всем 7 файлам, прогоняет проверки и создаёт GitHub Release в статусе **Draft** (`releaseDraft: true`).
 
 ---
 
@@ -136,13 +136,15 @@ node scripts/sync-version.mjs --resolve --git-tags --bump patch --prerelease aut
 
 1. **Инспекция и одноредакционный экспорт:** открыть многоредакционный ISO Windows 11 x64, выбрать одну редакцию и убедиться, что в итоговом `sources\install.wim` / `install.esd` остался ровно 1 индекс (`Index 1`).
 2. **Приложения и компоненты:** проверить удаление Provisioned Appx и добавление `.msix`/`.appxbundle` с `x64`/`neutral` зависимостями, а также включение `NetFx3` из `sources\sxs` и из вручную указанной папки `sxs`.
-3. **Обновления 24H2+:** интегрировать папку с парой *Checkpoint CU + Target LCU* и проверить загрузку пакета из встроенного Microsoft Update Catalog.
-4. **Драйверы:** выполнить инъекцию `.inf` в `install.wim` и `boot.wim` (**Index 2**), убедиться, что установщик Windows в VM видит контроллер/диск.
-5. **Оффлайн-реестр (`.reg`):** применить `.reg`-файл, затрагивающий `HKCU` (`Users\Default\NTUSER.DAT`), `HKLM\SYSTEM\CurrentControlSet` (`ControlSet001`) и удаление защищённого `TrustedInstaller`-ключа (`[-Key]`), убедиться, что кусты корректно выгружены до `Unmount-Image /Commit`.
-6. **Пользовательские файлы:** проверить копирование в `install.wim` (например, `Windows\Setup\Scripts\SetupComplete.cmd`) и в корень ISO (`iso_root`), а также блокировку системных путей.
-7. **Пресеты и перепривязка:** сохранить JSON-пресет, переместить один из локальных файлов, загрузить пресет и проверить карточку **«Отсутствующие пути»** с действием **«Указать путь...»**.
-8. **Загрузка в VM и установка:** проверить загрузку и установку собранного ISO в Hyper-V / VMware / QEMU:
+3. **Службы (`Services`):** изменить тип запуска оффлайн-службы, убедиться в блокировке отключения критических служб (`RpcSs` и др.) и проверить фактические значения `Start` / `DelayedAutostart` в установленной Windows.
+4. **Обновления 24H2+:** интегрировать папку с парой *Checkpoint CU + Target LCU* и проверить загрузку пакета из встроенного Microsoft Update Catalog.
+5. **Драйверы:** выполнить инъекцию `.inf` в `install.wim` и `boot.wim` (**Index 2**), проверить экспорт драйверов с текущего ПК (с авторазделением `Storage`/`NVMe`) и удаление интегрированного `oem<N>.inf`, убедиться, что установщик Windows в VM видит контроллер/диск.
+6. **Оффлайн-реестр (`.reg`):** применить `.reg`-файл, затрагивающий `HKCU` (`Users\Default\NTUSER.DAT`), `HKLM\SYSTEM\CurrentControlSet` (`ControlSet001`) и удаление защищённого `TrustedInstaller`-ключа (`[-Key]`), убедиться, что кусты корректно выгружены до `Unmount-Image /Commit`.
+7. **Пользовательские файлы:** проверить копирование в `install.wim` (например, `Windows\Setup\Scripts\SetupComplete.cmd`) и в корень ISO (`iso_root`), а также блокировку системных путей.
+8. **Постустановка (Post-Setup):** проверить выполнение фазы `Before Logon` (`SetupComplete.cmd` / `before_logon.cmd`) и фазы `First Logon` (режимы `RunOnce` и `autounattend.xml` `<FirstLogonCommands>`), включая установку пакета Winget и очистку временных файлов `Payload`.
+9. **Пресеты и перепривязка:** сохранить JSON-пресет, переместить один из локальных файлов, загрузить пресет и проверить карточку **«Отсутствующие пути»** с действием **«Указать путь...»**.
+10. **Загрузка в VM и установка:** проверить загрузку и установку собранного ISO в Hyper-V / VMware / QEMU:
    - в режиме **UEFI** (`efisys_noprompt.bin`);
    - в режиме **Legacy BIOS** (`etfsboot.com`);
    - со сжатием `install.esd` и файлом ответов `autounattend.xml` (при проверке `xorriso` и `oscdimg`).
-9. **Отмена и аварийное восстановление:** прервать активную сборку кнопкой отмены (и отдельно проверить `CloseGuardModal` при попытке закрыть окно), убедиться в отсутствии висящих процессов `dism.exe`/`wimlib-imagex.exe` и в чистом откате `workspace_state.json`.
+11. **Отмена и аварийное восстановление:** прервать активную сборку кнопкой отмены (и отдельно проверить `CloseGuardModal` при попытке закрыть окно), убедиться в отсутствии висящих процессов `dism.exe`/`wimlib-imagex.exe` и в чистом откате `workspace_state.json`.
