@@ -390,22 +390,33 @@ fn next_sentinel() -> String {
     format!("__ISOCRAFT_META_{pid}_{nonce}__")
 }
 
-/// Parses `\n<sentinel>\n<http_code>\n<url_effective>` from the end of curl's stdout.
-/// Fails closed if the sentinel or `url_effective` is missing or empty.
+/// Parses `\n<sentinel>\n<http_code>\n<url_effective>` (or Windows CRLF `\r\n<sentinel>\r\n...`)
+/// from the end of curl's stdout. Fails closed if the sentinel or `url_effective` is missing or empty.
 pub(crate) fn parse_curl_meta_trailer<'a>(
     raw: &'a [u8],
     sentinel: &str,
 ) -> Result<(&'a [u8], u16, String), String> {
-    let marker = format!("\n{sentinel}\n");
-    let marker_bytes = marker.as_bytes();
+    let crlf_marker = format!("\r\n{sentinel}\r\n");
+    let lf_marker = format!("\n{sentinel}\n");
+    let mixed_marker = format!("\n{sentinel}\r\n");
     let search_start = raw.len().saturating_sub(16 * 1024);
-    let rel = raw[search_start..]
-        .windows(marker_bytes.len())
-        .rposition(|w| w == marker_bytes)
-        .ok_or_else(|| "Missing curl metadata trailer.".to_string())?;
+    let tail = &raw[search_start..];
+
+    let best_match = [&crlf_marker, &lf_marker, &mixed_marker]
+        .into_iter()
+        .filter_map(|marker| {
+            let bytes = marker.as_bytes();
+            tail.windows(bytes.len())
+                .rposition(|w| w == bytes)
+                .map(|rel| (rel, bytes.len()))
+        })
+        .max_by_key(|&(rel, len)| (rel + len, len));
+
+    let (rel, marker_len) =
+        best_match.ok_or_else(|| "Missing curl metadata trailer.".to_string())?;
     let marker_pos = search_start + rel;
     let payload = &raw[..marker_pos];
-    let trailer_bytes = &raw[marker_pos + marker_bytes.len()..];
+    let trailer_bytes = &raw[marker_pos + marker_len..];
     let trailer_str = String::from_utf8_lossy(trailer_bytes);
     let mut lines = trailer_str.lines();
     let code_str = lines
@@ -557,7 +568,11 @@ pub(crate) async fn https_fetch_bounded(
         }
 
         let (payload, status, effective_url) = parse_curl_meta_trailer(&out.stdout, &sentinel)
-            .map_err(|_| HttpsError::BlockedRedirect(current_url.clone()))?;
+            .map_err(|err| {
+                HttpsError::Io(format!(
+                    "Failed parsing curl metadata trailer for '{current_url}': {err}"
+                ))
+            })?;
         if !is_allowed_microsoft_host(&effective_url) {
             return Err(HttpsError::BlockedRedirect(effective_url));
         }
@@ -753,10 +768,12 @@ where
 
         let (_, status, effective_url) = match parse_curl_meta_trailer(&out.stdout, &sentinel) {
             Ok(parsed) => parsed,
-            Err(_) => {
+            Err(err) => {
                 let _ = tokio::fs::remove_file(part_path).await;
                 let _ = tokio::fs::remove_file(hdr_path).await;
-                return Err(HttpsError::BlockedRedirect(current_url.clone()));
+                return Err(HttpsError::Io(format!(
+                    "Failed parsing curl metadata trailer for '{current_url}': {err}"
+                )));
             }
         };
         if !is_allowed_microsoft_host(&effective_url) {
@@ -1001,9 +1018,46 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(eff, "https://microsoft.com/");
 
+        // Windows curl.exe `-o <file>` text-mode stdout converts LF in `-w` to CRLF.
+        let win_download_trailer =
+            format!("\r\n{sentinel}\r\n200\r\nhttps://cdn.winget.microsoft.com/cache/source2.msix");
+        let (payload, status, eff) =
+            parse_curl_meta_trailer(win_download_trailer.as_bytes(), sentinel).unwrap();
+        assert_eq!(payload, b"");
+        assert_eq!(status, 200);
+        assert_eq!(eff, "https://cdn.winget.microsoft.com/cache/source2.msix");
+
+        // CRLF trailer after payload.
+        let crlf_with_payload =
+            format!("HTTP/1.1 200 OK\r\n\r\nbody\r\n{sentinel}\r\n200\r\nhttps://microsoft.com/");
+        let (payload, status, eff) =
+            parse_curl_meta_trailer(crlf_with_payload.as_bytes(), sentinel).unwrap();
+        assert_eq!(payload, b"HTTP/1.1 200 OK\r\n\r\nbody");
+        assert_eq!(status, 200);
+        assert_eq!(eff, "https://microsoft.com/");
+
+        // Binary payload ending in '\r' before an LF trailer must preserve the trailing '\r'.
+        let binary_cr_before_lf =
+            format!("HTTP/1.1 200 OK\r\n\r\nbody\r\n{sentinel}\n200\nhttps://microsoft.com/");
+        let (payload, status, eff) =
+            parse_curl_meta_trailer(binary_cr_before_lf.as_bytes(), sentinel).unwrap();
+        assert_eq!(payload, b"HTTP/1.1 200 OK\r\n\r\nbody\r");
+        assert_eq!(status, 200);
+        assert_eq!(eff, "https://microsoft.com/");
+
+        // Mixed `\n<sentinel>\r\n` trailer.
+        let mixed =
+            format!("HTTP/1.1 200 OK\r\n\r\nbody\n{sentinel}\r\n200\r\nhttps://microsoft.com/");
+        let (payload, status, eff) = parse_curl_meta_trailer(mixed.as_bytes(), sentinel).unwrap();
+        assert_eq!(payload, b"HTTP/1.1 200 OK\r\n\r\nbody");
+        assert_eq!(status, 200);
+        assert_eq!(eff, "https://microsoft.com/");
+
         assert!(parse_curl_meta_trailer(b"body without sentinel", sentinel).is_err());
         let empty_eff = format!("body\n{sentinel}\n200\n   ");
         assert!(parse_curl_meta_trailer(empty_eff.as_bytes(), sentinel).is_err());
+        let empty_eff_crlf = format!("\r\n{sentinel}\r\n200\r\n   \r\n");
+        assert!(parse_curl_meta_trailer(empty_eff_crlf.as_bytes(), sentinel).is_err());
     }
 
     #[test]
